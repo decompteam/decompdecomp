@@ -371,7 +371,6 @@ def test_a_vanished_caches_lock_is_let_go(tmp_path, no_temp_vars):
     assert held.closed and len(compiler._CACHE_HELD) == 1
 
 
-@pytest.mark.skipif(os.name == "nt", reason="a symlink needs admin rights on Windows, and /dev/shm is Linux's")
 def test_a_link_named_like_a_cache_is_left_alone(tmp_path, monkeypatch, no_temp_vars):
     """Anyone can put one in /dev/shm (on Windows a junction): what it leads to isn't ours to lock or remove."""
     chosen = _chosen(tmp_path, "ram")
@@ -382,7 +381,7 @@ def test_a_link_named_like_a_cache_is_left_alone(tmp_path, monkeypatch, no_temp_
     locked, real_lock = [], compiler._lock
     monkeypatch.setattr(compiler, "_lock", lambda path, create: locked.append(path.parent) or real_lock(path, create))
     assert _compile().ok
-    assert locked and link not in locked
+    assert locked and not any(folder.samefile(tmp_path / "theirs") for folder in locked)
     assert link.samefile(tmp_path / "theirs") and (tmp_path / "theirs" / ".lock").is_file()
 
 
