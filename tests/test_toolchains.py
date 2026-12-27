@@ -878,3 +878,88 @@ def test_agbcc_build_stops_when_the_built_compiler_writes_no_assembly(asm, tmp_p
     with pytest.raises(toolchains.ToolchainError, match="wrote no Thumb assembly"):
         toolchains._build_agbcc(tmp_path / "s.tar.gz", dest, {"program": "agbcc"}, lambda _: None)
     assert not (dest / "bin" / "agbcc").exists()
+
+
+def test_download_falls_back_to_mirror_for_pinned_open_source_archives(tmp_path, monkeypatch):
+    """When an upstream host fails for a pinned open-source archive, the downloader falls back to the
+    content-addressed mirror URL (unquoting percent-encoded '+' in filenames to match R2 keys)."""
+    import urllib.error
+
+    calls = []
+
+    def fake_download(url, dest, log):
+        calls.append(url)
+        if url.startswith("https://archive.archlinux.org/"):
+            raise urllib.error.URLError("upstream 503")
+        dest.write_bytes(b"mirrored-bytes")
+
+    monkeypatch.setattr(toolchains, "_download", fake_download)
+    monkeypatch.delenv("DECOMPNET_MIRROR_URL", raising=False)
+    sha = "a" * 64
+    dest = tmp_path / "pkg.tar.zst"
+    toolchains._download_with_mirror(
+        "https://archive.archlinux.org/packages/l/lib32-glibc/lib32-glibc-2.44%2Br50-1.pkg.tar.zst",
+        dest,
+        lambda _: None,
+        sha256=sha,
+        proprietary=False,
+    )
+    assert dest.read_bytes() == b"mirrored-bytes"
+    assert calls == [
+        "https://archive.archlinux.org/packages/l/lib32-glibc/lib32-glibc-2.44%2Br50-1.pkg.tar.zst",
+        f"{toolchains.MIRROR_URL}/toolchains/sha256/{sha}/lib32-glibc-2.44+r50-1.pkg.tar.zst",
+    ]
+
+
+def test_proprietary_and_unpinned_downloads_never_use_mirror(tmp_path, monkeypatch):
+    """Proprietary packs, unpinned archives, and disabled DECOMPNET_MIRROR_URL never fall back to the mirror."""
+    import urllib.error
+
+    calls = []
+
+    def always_fail(url, dest, log):
+        calls.append(url)
+        raise urllib.error.URLError("upstream down")
+
+    monkeypatch.setattr(toolchains, "_download", always_fail)
+    monkeypatch.delenv("DECOMPNET_MIRROR_URL", raising=False)
+    sha = "b" * 64
+    with pytest.raises(urllib.error.URLError, match="upstream down"):
+        toolchains._download_with_mirror(
+            "https://example.invalid/prop.zip", tmp_path / "prop.zip", lambda _: None, sha256=sha, proprietary=True
+        )
+    with pytest.raises(urllib.error.URLError, match="upstream down"):
+        toolchains._download_with_mirror(
+            "https://example.invalid/unpinned.zip", tmp_path / "u.zip", lambda _: None, sha256="", proprietary=False
+        )
+    monkeypatch.setenv("DECOMPNET_MIRROR_URL", "")
+    with pytest.raises(urllib.error.URLError, match="upstream down"):
+        toolchains._download_with_mirror(
+            "https://example.invalid/disabled.zip", tmp_path / "d.zip", lambda _: None, sha256=sha, proprietary=False
+        )
+    assert calls == [
+        "https://example.invalid/prop.zip",
+        "https://example.invalid/unpinned.zip",
+        "https://example.invalid/disabled.zip",
+    ]
+
+
+def test_mirror_failure_raises_original_upstream_error(tmp_path, monkeypatch):
+    """If both upstream and the mirror fail, the original upstream error is surfaced rather than a mirror 404."""
+    import urllib.error
+
+    def fail_both(url, dest, log):
+        if url.startswith(toolchains.MIRROR_URL):
+            raise urllib.error.URLError("mirror 404")
+        raise urllib.error.URLError("upstream timeout")
+
+    monkeypatch.setattr(toolchains, "_download", fail_both)
+    monkeypatch.delenv("DECOMPNET_MIRROR_URL", raising=False)
+    with pytest.raises(urllib.error.URLError, match="upstream timeout"):
+        toolchains._download_with_mirror(
+            "https://example.invalid/tool.tar.gz",
+            tmp_path / "tool.tar.gz",
+            lambda _: None,
+            sha256="c" * 64,
+            proprietary=False,
+        )
