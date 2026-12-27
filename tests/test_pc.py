@@ -6631,6 +6631,8 @@ def test_an_agent_can_suggest_a_compiler_by_its_id_its_name_or_its_version(tmp_p
     pc = consoles.get("pc")
     assert pc.compiler_asked("Visual C++ 9.0 SP1", pc.compilers) == "MSVC/9.0SP1"
     assert pc.compiler_asked("9.0 SP1", pc.compilers) is None
+    assert pc.compiler_asked("Microsoft Visual C++ 9.0 SP1", pc.compilers) == "MSVC/9.0SP1"
+    assert pc.compiler_asked("MS Visual C++ 7.1", pc.compilers) == "MSVC/7.1"
     assert pc.compiler_asked("not Visual C++ 7.1", pc.compilers) is None
 
 

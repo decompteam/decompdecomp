@@ -46,6 +46,7 @@ packs: build.py 10.0SP1). Older projects' configs say "win32" (decomp.dev's id):
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from ...kits.visualcpp import missing_copy_name, pack_name
@@ -191,7 +192,7 @@ class WindowsPC(Console):
     def compiler_asked(self, asked: str, compilers: list[Compiler]) -> str | None:
         """By its version alone too, "Visual C++ 9.0 SP1" for MSVC/9.0SP1: its name before it had its product's."""
         name = asked.strip().lower()
-        version = name.removeprefix("visual c++ ")
+        version = re.sub(r"^(?:microsoft |ms )?visual c\+\+ ", "", name)
         return super().compiler_asked(asked, compilers) or (
             super().compiler_asked(f"MSVC/{version.replace(' ', '')}", compilers) if version != name else None)
 
