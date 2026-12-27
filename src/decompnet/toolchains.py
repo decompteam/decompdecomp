@@ -45,7 +45,7 @@ INSTALLED_FROM = ("requires", "git", "commit", "pip_extra")
 LINUX = "linux-x86_64"
 # Parts for WSL: Linux programs packed in a format Windows can unpack (a .deb, not a .zst)
 WSL_PLATFORM = "wsl-x86_64"
-# Fallback mirror for pinned open-source archives (never used for proprietary packs).
+# Primary mirror for pinned open-source archives (never used for proprietary packs); upstream is the fallback.
 MIRROR_URL = "https://files.decompdecomp.xyz"
 
 
@@ -452,7 +452,7 @@ def _download(url: str, dest: Path, log) -> None:
 
 
 def _mirror_url(url: str, sha256: str, filename: str | None = None) -> str | None:
-    """Content-addressed fallback URL on files.decompdecomp.xyz for pinned open-source archives.
+    """Content-addressed mirror URL on files.decompdecomp.xyz for pinned open-source archives.
     Disabled when DECOMPNET_MIRROR_URL is empty, for non-HTTP URLs (tests' file://), or without a sha256."""
     base = os.environ.get("DECOMPNET_MIRROR_URL", MIRROR_URL).strip().rstrip("/")
     if not base or not sha256:
@@ -475,19 +475,21 @@ def _download_with_mirror(
     filename: str | None = None,
     proprietary: bool = False,
 ) -> None:
-    """Download `url` into `dest`, falling back to the open-source mirror if upstream fails.
-    Proprietary toolchains never fall back to the mirror; callers still verify the pinned sha256."""
-    try:
+    """Download `url` into `dest`, trying the open-source mirror first and falling back to upstream.
+    Proprietary toolchains, unpinned archives, and non-HTTP URLs go straight to `url`."""
+    mirror = None if proprietary else _mirror_url(url, sha256, filename)
+    if not mirror:
         _download(url, dest, log)
-    except (urllib.error.URLError, TimeoutError, OSError) as upstream_error:
-        mirror = None if proprietary else _mirror_url(url, sha256, filename)
-        if not mirror:
-            raise
-        log(f"  upstream download failed ({upstream_error}); trying mirror {mirror}")
-        try:
-            _download(mirror, dest, log)
-        except (urllib.error.URLError, TimeoutError, OSError):
-            raise upstream_error from None
+        return
+    try:
+        _download(mirror, dest, log)
+        if _sha256(dest) == sha256:
+            return
+        log(f"  mirror checksum mismatch for {mirror}; falling back to upstream {url}")
+        dest.unlink(missing_ok=True)
+    except (urllib.error.URLError, TimeoutError, OSError) as mirror_error:
+        log(f"  mirror unavailable ({mirror_error}); falling back to upstream {url}")
+    _download(url, dest, log)
 
 
 def _deb_data(deb: Path, out: Path) -> Path:

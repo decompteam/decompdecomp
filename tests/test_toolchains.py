@@ -880,22 +880,21 @@ def test_agbcc_build_stops_when_the_built_compiler_writes_no_assembly(asm, tmp_p
     assert not (dest / "bin" / "agbcc").exists()
 
 
-def test_download_falls_back_to_mirror_for_pinned_open_source_archives(tmp_path, monkeypatch):
-    """When an upstream host fails for a pinned open-source archive, the downloader falls back to the
-    content-addressed mirror URL (unquoting percent-encoded '+' in filenames to match R2 keys)."""
-    import urllib.error
+def test_download_uses_mirror_first_for_pinned_open_source_archives(tmp_path, monkeypatch):
+    """Pinned open-source archives try the content-addressed mirror first (unquoting '%2B' to '+' to match R2 keys)
+    and do not touch upstream when the mirror serves bytes matching the pinned sha256."""
+    import hashlib
 
+    payload = b"mirrored-bytes"
+    sha = hashlib.sha256(payload).hexdigest()
     calls = []
 
     def fake_download(url, dest, log):
         calls.append(url)
-        if url.startswith("https://archive.archlinux.org/"):
-            raise urllib.error.URLError("upstream 503")
-        dest.write_bytes(b"mirrored-bytes")
+        dest.write_bytes(payload)
 
     monkeypatch.setattr(toolchains, "_download", fake_download)
     monkeypatch.delenv("DECOMPNET_MIRROR_URL", raising=False)
-    sha = "a" * 64
     dest = tmp_path / "pkg.tar.zst"
     toolchains._download_with_mirror(
         "https://archive.archlinux.org/packages/l/lib32-glibc/lib32-glibc-2.44%2Br50-1.pkg.tar.zst",
@@ -904,15 +903,63 @@ def test_download_falls_back_to_mirror_for_pinned_open_source_archives(tmp_path,
         sha256=sha,
         proprietary=False,
     )
-    assert dest.read_bytes() == b"mirrored-bytes"
+    assert dest.read_bytes() == payload
     assert calls == [
-        "https://archive.archlinux.org/packages/l/lib32-glibc/lib32-glibc-2.44%2Br50-1.pkg.tar.zst",
         f"{toolchains.MIRROR_URL}/toolchains/sha256/{sha}/lib32-glibc-2.44+r50-1.pkg.tar.zst",
     ]
 
 
+def test_download_falls_back_to_upstream_when_mirror_misses_or_mismatches(tmp_path, monkeypatch):
+    """If the mirror returns 404 (e.g., a newly bumped tool or >300 MB archive) or wrong bytes, the downloader
+    falls back cleanly to the upstream URL."""
+    import hashlib
+    import urllib.error
+
+    payload = b"upstream-bytes"
+    sha = hashlib.sha256(payload).hexdigest()
+
+    # Case 1: mirror 404 -> upstream
+    calls = []
+
+    def mirror_404(url, dest, log):
+        calls.append(url)
+        if url.startswith(toolchains.MIRROR_URL):
+            raise urllib.error.URLError("404 not found")
+        dest.write_bytes(payload)
+
+    monkeypatch.setattr(toolchains, "_download", mirror_404)
+    monkeypatch.delenv("DECOMPNET_MIRROR_URL", raising=False)
+    dest = tmp_path / "tool.tar.gz"
+    toolchains._download_with_mirror(
+        "https://example.invalid/tool.tar.gz", dest, lambda _: None, sha256=sha, proprietary=False
+    )
+    assert dest.read_bytes() == payload
+    assert calls == [
+        f"{toolchains.MIRROR_URL}/toolchains/sha256/{sha}/tool.tar.gz",
+        "https://example.invalid/tool.tar.gz",
+    ]
+
+    # Case 2: mirror corrupted bytes -> fallback to upstream
+    calls.clear()
+
+    def mirror_bad_bytes(url, dest, log):
+        calls.append(url)
+        dest.write_bytes(b"corrupt" if url.startswith(toolchains.MIRROR_URL) else payload)
+
+    monkeypatch.setattr(toolchains, "_download", mirror_bad_bytes)
+    dest2 = tmp_path / "tool2.tar.gz"
+    toolchains._download_with_mirror(
+        "https://example.invalid/tool2.tar.gz", dest2, lambda _: None, sha256=sha, proprietary=False
+    )
+    assert dest2.read_bytes() == payload
+    assert calls == [
+        f"{toolchains.MIRROR_URL}/toolchains/sha256/{sha}/tool2.tar.gz",
+        "https://example.invalid/tool2.tar.gz",
+    ]
+
+
 def test_proprietary_and_unpinned_downloads_never_use_mirror(tmp_path, monkeypatch):
-    """Proprietary packs, unpinned archives, and disabled DECOMPNET_MIRROR_URL never fall back to the mirror."""
+    """Proprietary packs, unpinned archives, and disabled DECOMPNET_MIRROR_URL skip the mirror completely."""
     import urllib.error
 
     calls = []
@@ -944,8 +991,8 @@ def test_proprietary_and_unpinned_downloads_never_use_mirror(tmp_path, monkeypat
     ]
 
 
-def test_mirror_failure_raises_original_upstream_error(tmp_path, monkeypatch):
-    """If both upstream and the mirror fail, the original upstream error is surfaced rather than a mirror 404."""
+def test_mirror_and_upstream_failure_raises_upstream_error(tmp_path, monkeypatch):
+    """If both the mirror and upstream fail, the upstream error is surfaced to the user."""
     import urllib.error
 
     def fail_both(url, dest, log):
