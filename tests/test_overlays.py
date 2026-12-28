@@ -332,3 +332,108 @@ def test_parse_function_drops_dlabel_data_with_jlabel(tmp_path):
         encoding="utf-8",
     )
     assert split.parse_function(collided, "ovl_area", big_endian=False) is None
+
+
+@pytest.mark.parametrize("base", [0x80040000, 0x00100000])
+def test_merge_switch_cases_keeps_whole_functions_listed_in_another_table(base):
+    """Whole functions listed in another function's jump table must stay separate (never merged into a plain
+    function or a switch function before them), even when the tables sit back-to-back or non-pointer words
+    exceed a low load address, while a function's own switch and nested-switch cases still merge."""
+    rom_base = 0x1000
+    offset = rom_base - base
+
+    def make_fn(name: str, vram: int, ops: list[str], piece: bool = False) -> split.RomFunction:
+        lines = [split.AsmLine(vram + offset + 4 * i, vram + 4 * i, JR_RA if i == len(ops) - 1 else NOP,
+                               "jr" if i == len(ops) - 1 else "lui", op) for i, op in enumerate(ops)]
+        return split.RomFunction(name, vram, vram + offset, "main", lines, Path(f"{name}.s"), piece=piece)
+
+    # Contiguous functions: plain -> w1, w2, w3 -> sw_head + sw_case1 (nested switch) + sw_case2 -> w4, w5, w6 -> disp
+    t_sw = base              # 2 entries: sw_head's switch table
+    t_funcs = base + 0x08    # 6 entries: dispatcher's table of whole functions, immediately after t_sw (no gap!)
+    t_nested = base + 0x20   # 1 entry: sw_case1's nested switch table, followed by a float word then w4's address
+    code = base + 0x40
+    v_plain = code
+    v_w1, v_w2, v_w3 = code + 0x10, code + 0x20, code + 0x30
+    v_sw, v_c1, v_c2 = code + 0x40, code + 0x50, code + 0x60
+    v_w4, v_w5, v_w6 = code + 0x70, code + 0x80, code + 0x90
+    v_disp = code + 0xA0
+
+    image = bytearray(rom_base + 0x200)
+    struct.pack_into("<2I", image, t_sw + offset, v_sw + 8, v_c1)
+    struct.pack_into("<6I", image, t_funcs + offset, v_w1, v_w2, v_w3, v_w4, v_w5, v_w6)
+    # 0x3F800000 (1.0f) is > 0x00100000 and 4-byte aligned, followed by v_w4: must stop at the float word.
+    struct.pack_into("<3I", image, t_nested + offset, v_c2, 0x3F800000, v_w4)
+
+    data = [
+        split.DataSymbol(f"jtbl_{t_sw:08X}", t_sw, t_sw + offset, 8, "jtbl"),
+        split.DataSymbol(f"jtbl_{t_funcs:08X}", t_funcs, t_funcs + offset, 24, "jtbl"),
+        split.DataSymbol(f"jtbl_{t_nested:08X}", t_nested, t_nested + offset, 4, "jtbl"),
+    ]
+    funcs = [
+        make_fn("fn_plain", v_plain, ["$zero", "", "", "$ra"]),
+        make_fn("fn_w1", v_w1, ["", "", "", "$ra"]),
+        make_fn("fn_w2", v_w2, ["", "", "", "$ra"]),
+        make_fn("fn_w3", v_w3, ["", "", "", "$ra"]),
+        make_fn("fn_switch", v_sw, [f"$v0, %hi(jtbl_{t_sw:08X})", f"$v0, %lo(jtbl_{t_sw:08X})($v0)", "", "$ra"]),
+        make_fn("fn_case1", v_c1, [f"$v0, %hi(jtbl_{t_nested:08X})", f"$v0, %lo(jtbl_{t_nested:08X})($v0)", "", "$ra"],
+                piece=True),
+        make_fn("fn_case2", v_c2, ["", "", "", "$ra"], piece=True),
+        make_fn("fn_w4", v_w4, ["", "", "", "$ra"]),
+        make_fn("fn_w5", v_w5, ["", "", "", "$ra"]),
+        make_fn("fn_w6", v_w6, ["", "", "", "$ra"]),
+        make_fn("fn_dispatch", v_disp, [f"$v0, %hi(jtbl_{t_funcs:08X})", f"$v0, %lo(jtbl_{t_funcs:08X})($v0)", "", "$ra"]),
+    ]
+
+    merged = split.merge_switch_cases(funcs, data, bytes(image), big_endian=False)
+    assert [(f.name, f.vram, f.size) for f in merged] == [
+        ("fn_plain", v_plain, 0x10),
+        ("fn_w1", v_w1, 0x10),
+        ("fn_w2", v_w2, 0x10),
+        ("fn_w3", v_w3, 0x10),
+        ("fn_switch", v_sw, 0x30),
+        ("fn_w4", v_w4, 0x10),
+        ("fn_w5", v_w5, 0x10),
+        ("fn_w6", v_w6, 0x10),
+        ("fn_dispatch", v_disp, 0x10),
+    ]
+    sw = next(f for f in merged if f.name == "fn_switch")
+    assert {v_c1, v_c2} <= sw.labels
+
+
+def test_merge_switch_cases_reads_cut_overlay_table_and_skips_unimported_table():
+    """An overlay's own switch table reads past a cut left by another overlay's label, while a reference to an
+    unimported table (absent from that overlay's data symbols) never reads into a neighboring segment."""
+    vram_tbl, vram_code = 0x80040000, 0x80040020
+    # Put ovl_b at ROM 0x200 and ovl_c at ROM 0x400; place vram_code+0x10 at 0x3E0 (before ovl_c's code)
+    # where `vram_tbl + offset_c` would point if ovl_c's unimported table were read unchecked.
+    off_b = 0x200 - vram_tbl
+    off_c = 0x400 - vram_code
+    image = bytearray(0x600)
+    # ovl_b's 4-entry table at vram_tbl..vram_tbl+0x10, cut in half at vram_tbl+0x08 by another overlay's label
+    struct.pack_into("<4I", image, vram_tbl + off_b, vram_code + 8, vram_code + 0x10, vram_code + 0x20, vram_code + 0x30)
+    # Bytes at vram_tbl + off_c (= 0x3E0) intentionally equal vram_code + 0x10 to catch unchecked reads.
+    struct.pack_into("<I", image, vram_tbl + off_c, vram_code + 0x10)
+
+    def make_fn(seg: str, name: str, vram: int, off: int, ops: list[str], piece: bool = False) -> split.RomFunction:
+        lines = [split.AsmLine(vram + off + 4 * i, vram + 4 * i, NOP, "lui", op) for i, op in enumerate(ops)]
+        return split.RomFunction(name, vram, vram + off, seg, lines, Path(f"{name}.s"), piece=piece)
+
+    data = [
+        split.DataSymbol(f"jtbl_{vram_tbl:08X}", vram_tbl, vram_tbl + off_b, 8, "jtbl"),
+        split.DataSymbol(f"jtbl_{vram_tbl + 8:08X}", vram_tbl + 8, vram_tbl + 8 + off_b, 8, "jtbl"),
+    ]
+    funcs = [
+        make_fn("ovl_b", "b_sw", vram_code, off_b, [f"$v0, %hi(jtbl_{vram_tbl:08X})", "", "", ""]),
+        make_fn("ovl_b", "b_c1", vram_code + 0x10, off_b, ["", "", "", ""], piece=True),
+        make_fn("ovl_b", "b_c2", vram_code + 0x20, off_b, ["", "", "", ""], piece=True),
+        make_fn("ovl_b", "b_c3", vram_code + 0x30, off_b, ["", "", "", ""], piece=True),
+        make_fn("ovl_c", "c_head", vram_code, off_c, [f"$v0, %hi(jtbl_{vram_tbl:08X})", "", "", ""]),
+        make_fn("ovl_c", "c_next", vram_code + 0x10, off_c, ["", "", "", ""]),
+    ]
+
+    merged = split.merge_switch_cases(funcs, data, bytes(image), big_endian=False)
+    assert [(f.segment, f.name, f.vram, f.size) for f in merged] == [
+        ("ovl_b", "b_sw", vram_code, 0x40),
+        ("ovl_c", "c_head", vram_code, 0x10),
+        ("ovl_c", "c_next", vram_code + 0x10, 0x10),
+    ]

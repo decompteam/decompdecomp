@@ -234,6 +234,89 @@ def test_splat_two_overlays_at_one_address_with_different_table_lengths(tmp_path
     assert ovl_b_fns == [(code_at, 124, False)]
 
 
+def test_splat_jump_table_listing_whole_functions_keeps_them_separate(tmp_path):
+    """Real splat split where one function's jump table lists several whole functions placed one after another:
+    they must not be merged into the function before them, including when that preceding function has its own
+    switch (and adjacent jump table)."""
+    from decompnet.rom import Picked, split
+
+    main_code = _overlay(LOAD, 12)
+    main_exe = _exe(main_code.ljust(0x20000, b"\0"), load=LOAD)
+    (tmp_path / "game.exe").write_bytes(main_exe)
+
+    ovl_addr = 0x80040000
+
+    def _switch_head(tbl: int) -> list[int]:
+        hi = (tbl + 0x8000) >> 16
+        lo = tbl & 0xFFFF
+        return [
+            0x3C020000 | hi,             # lui v0, %hi(tbl)
+            0x00041880,                  # sll v1, a0, 2
+            0x00431021,                  # addu v0, v0, v1
+            0x8C420000 | (lo & 0xFFFF),  # lw v0, %lo(tbl)(v0)
+            0x00000000,                  # nop
+            0x00400008,                  # jr v0
+            0x00000000,                  # nop
+        ]
+
+    def _whole_func(tag: int) -> list[int]:
+        return [
+            0x27BDFFE8,                  # addiu sp, sp, -0x18
+            0xAFBF0014,                  # sw ra, 0x14(sp)
+            0x0C000000 | ((LOAD >> 2) & 0x03FFFFFF),  # jal LOAD
+            0x24040000 | tag,            # addiu a0, zero, tag
+            0x8FBF0014,                  # lw ra, 0x14(sp)
+            0x27BD0018,                  # addiu sp, sp, 0x18
+            0x03E00008,                  # jr ra
+            0x00000000,                  # nop
+        ]
+
+    # Code layout: fn_plain -> w0, w1, w2 -> fn_switch (head + 3 returning cases) -> w3, w4, w5 -> dispatcher
+    # Followed by a data subsegment holding fn_switch's table and dispatcher's table back-to-back (as PS1 games do:
+    # tables in data keep their targets as real glabel functions while still emitting jtbl_ symbols).
+    fn_size = 32
+    v_plain = ovl_addr
+    v_first = [v_plain + fn_size * (i + 1) for i in range(3)]
+    v_switch = v_first[-1] + fn_size
+    case_addrs = [v_switch + 28 + 12 * i for i in range(3)]
+    switch_size = 28 + 12 * 3  # 64 bytes
+    v_second = [v_switch + switch_size + fn_size * i for i in range(3)]
+    v_disp = v_second[-1] + fn_size
+    data_at = v_disp + 28
+    t_sw = data_at            # 3 entries (12 bytes): fn_switch's own switch table
+    t_funcs = data_at + 12    # 6 entries (24 bytes): dispatcher's table of whole functions, immediately after t_sw
+
+    code_words = (
+        _whole_func(0)
+        + _whole_func(1) + _whole_func(2) + _whole_func(3)
+        + _switch_head(t_sw)
+        + [w for i in range(3) for w in (0x24020000 | i, 0x03E00008, 0)]
+        + _whole_func(4) + _whole_func(5) + _whole_func(6)
+        + _switch_head(t_funcs)
+    )
+    code_bytes = struct.pack(f"<{len(code_words)}I", *code_words)
+    data_bytes = struct.pack("<3I", *case_addrs) + struct.pack("<6I", *v_first, *v_second)
+    ovl = code_bytes + data_bytes
+    picked = Picked("ps", main_exe, "game.exe", {}, False, overlays=[
+        ("dispatch", ovl, ovl_addr, 0, [(0, "c"), (len(code_bytes), "data")]),
+    ])
+    res = split.split_rom(tmp_path, "game.exe", PS1, picked, log=lambda *_: None)
+
+    ovl_seg = next(s for s in res.segments if s.name == "ovl_dispatch")
+    jtbls = sorted((s.vram, s.size) for s in res.data
+                   if s.kind == "jtbl" and s.rom is not None and ovl_seg.rom_start <= s.rom < ovl_seg.rom_end)
+    assert jtbls == [(t_sw, 12), (t_funcs, 24)]
+
+    ovl_fns = [(f.vram, f.size, f.piece) for f in res.functions if f.segment == "ovl_dispatch"]
+    assert ovl_fns == [
+        (v_plain, fn_size, False),
+        *((v, fn_size, False) for v in v_first),
+        (v_switch, switch_size, False),
+        *((v, fn_size, False) for v in v_second),
+        (v_disp, 28, False),
+    ]
+
+
 def test_an_overlay_in_the_programs_trailing_zero_padding_is_kept():
     """A PS-X EXE can end with zero padding running past the start of an overlay's load address. Leaving trailing
     zeros out of the occupied range keeps that overlay while still rejecting one that overlaps non-zero bytes."""
