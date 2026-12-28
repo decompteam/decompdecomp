@@ -32,7 +32,7 @@ def test_every_psp_compiler_installs_on_a_mac_the_gccs_through_the_linux_vm(monk
     monkeypatch.setattr(toolchains, "current_platform", lambda: host)
     monkeypatch.setattr(linuxvm, "wanted", lambda: True)
     monkeypatch.setattr(toolchains.wsl, "wanted", lambda: False)
-    packs = [toolchains.get(c.id) for c in consoles.get("psp").compilers]
+    packs = [toolchains.get(c.id) for c in consoles.get("psp").fixed_compilers]  # (not your own copies)
     assert len(packs) == 14 and all(tc.supported for tc in packs)
     assert {tc.id for tc in packs if tc.via_vm} == {"psp-gcc-1.3.1", "psp-gcc-1.7.1"}
     for tc in packs:
