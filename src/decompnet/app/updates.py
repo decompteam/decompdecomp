@@ -26,7 +26,7 @@ from pathlib import Path
 from decompnet.hostenv import NO_WINDOW, find_uv
 
 from .. import __version__, toolchains
-from . import edition, window
+from . import edition, site_config, window
 
 REPO = "decompteam/decompdecomp"
 RECHECK = {"release": 3 * 3600, "branch": 15 * 60}  # GitHub allows 60 unauthenticated API calls an hour
@@ -105,8 +105,16 @@ def _check_release(cur: dict) -> dict:
     latest = m.group(1)
     newer = version_key(latest) > version_key(cur["version"])
     spec = f"decompnet @ https://github.com/{cur['repo']}/archive/refs/tags/v{latest}.tar.gz"
+    notes: list[str] = []
+    link = f"https://github.com/{cur['repo']}/commits/main"
+    if newer:
+        upd = site_config.latest_update()
+        if upd and upd.get("version") and version_key(upd["version"]) == version_key(latest):
+            notes = list(upd.get("notes") or [])
+            if upd.get("url"):
+                link = upd["url"]
     return {"available": newer, "latest": {"version": latest, "commit": "", "date": None},
-            "notes": [], "link": f"https://github.com/{cur['repo']}/commits/main", "spec": spec}
+            "notes": notes, "link": link, "spec": spec}
 
 
 def _branch_version(repo: str, sha: str) -> str:

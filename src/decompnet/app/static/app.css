@@ -199,6 +199,11 @@ a.ghost, a.primary { text-decoration: none; }
 .plat-status.recommended, .plat-status.supported { border-color: var(--match); }
 .plat-status.new { border-color: var(--work); }
 .plat-status.beta b, .plat-status.new b, .chip-s.beta, .chip-s.new { color: var(--work); }
+.catalog-browse-bar { margin-top: 12px; align-items: center; gap: 10px; }
+.catalog-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 12px; }
+.catalog-card { display: grid; gap: 6px; text-align: left; padding: 12px 14px; border-radius: var(--r); border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; }
+.catalog-card:hover { border-color: var(--match); }
+.catalog-card-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 #compilerNote { margin-top: -6px; }
 .drop-title { font-size: 19px; font-weight: 600; letter-spacing: -.01em; margin-top: 16px; }
 .cart { width: 92px; height: 70px; margin: 0 auto; border-radius: var(--r) 10px 6px 6px; background: var(--bg-alt); border: 1.5px solid var(--line); position: relative; }

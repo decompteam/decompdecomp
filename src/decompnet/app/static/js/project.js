@@ -786,6 +786,39 @@ $("repoFork").onclick = () => {
   if (repoProblem(url)) return checkRepo();
   openForkDialog({ name: url.replace(/\/+$/, "").split("/").pop().replace(/\.git$/, ""), repo_url: url, platform: "", platform_name: "", id: url });
 };
+if ($("catalogBrowse")) {
+  $("catalogBrowse").onclick = async () => {
+    const btn = $("catalogBrowse"), status = $("catalogStatus"), list = $("catalogList");
+    btn.disabled = true;
+    status.textContent = "Loading community showcase…";
+    try {
+      const data = await api("/api/community-projects");
+      if (data.error) { status.textContent = data.error; list.hidden = true; return; }
+      const rows = Array.isArray(data.projects) ? data.projects : [];
+      if (!rows.length) { status.textContent = "No community projects listed yet."; list.hidden = true; return; }
+      status.textContent = `${rows.length} project${rows.length === 1 ? "" : "s"} from decompdecomp.xyz`;
+      list.hidden = false;
+      list.innerHTML = rows.map((p, i) => `<button type="button" class="catalog-card" data-cidx="${i}">
+        <span class="catalog-card-top"><b>${esc(p.title)}</b><span class="chip-s">${esc(p.platform_name || p.platform || "?")}</span>${p.match_percent != null ? `<span class="chip-s mono">${esc(String(p.match_percent))}%</span>` : ""}</span>
+        ${p.description ? `<span class="muted small">${esc(p.description)}</span>` : ""}
+      </button>`).join("");
+      list.querySelectorAll("[data-cidx]").forEach((el) => {
+        el.onclick = () => {
+          const p = rows[Number(el.dataset.cidx)];
+          if (!p) return;
+          $("repoUrl").value = p.repo_url;
+          checkRepo();
+          openForkDialog({ name: p.title, repo_url: p.repo_url, platform: p.platform || "", platform_name: p.platform_name || "", id: p.repo_url });
+        };
+      });
+    } catch (e) {
+      status.textContent = e.message || "Couldn't load community projects.";
+      list.hidden = true;
+    } finally {
+      btn.disabled = false;
+    }
+  };
+}
 
 /* What the project's own files say about AI, word for word, before anything is cloned. */
 function policyHtml(pol) {

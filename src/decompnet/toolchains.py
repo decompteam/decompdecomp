@@ -485,7 +485,8 @@ def _mirror_url(url: str, sha256: str, filename: str | None = None) -> str | Non
 
 def _extra_mirror_urls(url: str, sha256: str) -> list[str]:
     """Additional https:// mirror URLs advertised by live site_config for an exact pinned sha256."""
-    if not sha256 or os.environ.get("DECOMPNET_MIRROR_URL") == "":
+    env_base = os.environ.get("DECOMPNET_MIRROR_URL")
+    if not sha256 or (env_base is not None and not env_base.strip()):
         return []
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https"):

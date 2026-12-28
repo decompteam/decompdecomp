@@ -1,18 +1,19 @@
-"""Live advisory config from decompdecomp.xyz (/api/app-config).
+"""Live advisory config from decompdecomp.xyz (/api/app-config) and on-demand community catalog (/api/projects).
 
-Lets maintainers update console status badges/notes, publish an optional announcement banner, and advertise extra
-open-source mirror URLs without waiting for an app release.
+Lets maintainers publish optional announcement banners, release highlights ("What's new"), deliberate console status
+overrides/notes, and verified open-source mirror URLs without waiting for an app release.
 
 Safety and offline rules:
-- Strictly non-blocking: startup triggers a background refresh with a short timeout; reads always come from the
-  in-memory / on-disk cache and return {} when offline or disabled (DECOMP_SITE_CONFIG=off).
+- Strictly non-blocking: refreshed from life.watch_updates() when "Look for updates" is enabled; reads always come
+  from the in-memory / on-disk cache and return {} when offline or disabled (DECOMP_SITE_CONFIG=off).
 - Strictly advisory: never installs code, never bypasses proprietary compiler consent, and never relaxes SHA-256
   verification (toolchains.py verifies every downloaded mirror archive against its local pinned sha256).
-- Only https:// URLs are accepted for announcement links and mirrors.
+- Only https:// URLs are accepted for announcement links, release links, community repos, and mirrors.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
@@ -26,6 +27,7 @@ from pathlib import Path
 from .. import __version__, toolchains
 
 DEFAULT_URL = "https://decompdecomp.xyz/api/app-config"
+DEFAULT_PROJECTS_URL = "https://decompdecomp.xyz/api/projects"
 TTL = 3600  # refresh at most once an hour unless asked explicitly
 TIMEOUT = 6  # short timeout so a slow network never stalls anything
 SCHEMA_VERSION = 1
@@ -40,7 +42,6 @@ _CACHE: dict | None = None
 _CACHE_PATH: Path | None = None
 _FETCHED_AT: float = 0.0
 _REFRESHING: bool = False
-_LAST_ERROR: str = ""
 
 
 def enabled() -> bool:
@@ -62,6 +63,17 @@ def config_url() -> str:
     return raw
 
 
+def projects_url() -> str:
+    """The public community showcase URL (override with DECOMP_SITE_PROJECTS_URL)."""
+    raw = os.environ.get("DECOMP_SITE_PROJECTS_URL", DEFAULT_PROJECTS_URL).strip()
+    if not raw:
+        return ""
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme != "https" or not parsed.netloc:
+        return ""
+    return raw
+
+
 def cache_file() -> Path:
     """Where the last good response lives on disk (outside uv's tool venv, beside install.json)."""
     return toolchains.data_dir() / "site_config.json"
@@ -69,13 +81,12 @@ def cache_file() -> Path:
 
 def reset_cache() -> None:
     """Clear the in-memory cache (for tests switching DECOMP_HOME / DECOMPNET_DATA)."""
-    global _CACHE, _CACHE_PATH, _FETCHED_AT, _REFRESHING, _LAST_ERROR
+    global _CACHE, _CACHE_PATH, _FETCHED_AT, _REFRESHING
     with _LOCK:
         _CACHE = None
         _CACHE_PATH = None
         _FETCHED_AT = 0.0
         _REFRESHING = False
-        _LAST_ERROR = ""
 
 
 def _safe_https_url(raw: object) -> str | None:
@@ -123,7 +134,6 @@ def _sanitize(raw: object) -> dict | None:
                 "status_kind": kind,
                 "status_label": label,
                 "note": note,
-                "visible": entry.get("visible") is not False,
             }
 
     announcement: dict | None = None
@@ -145,6 +155,26 @@ def _sanitize(raw: object) -> dict | None:
                 "tone": tone,
             }
 
+    latest_update: dict | None = None
+    raw_upd = raw.get("latest_update")
+    if isinstance(raw_upd, dict):
+        title = str(raw_upd.get("title") or "").strip()[:140]
+        url = _safe_https_url(raw_upd.get("url"))
+        raw_notes = raw_upd.get("notes")
+        notes = [
+            str(n).strip()[:140]
+            for n in (raw_notes if isinstance(raw_notes, list) else [])
+            if isinstance(n, str) and n.strip()
+        ][:6]
+        version = str(raw_upd.get("version") or "").strip().lstrip("vV")[:40]
+        if title and (notes or url):
+            latest_update = {
+                "title": title,
+                "version": version,
+                "notes": notes,
+                "url": url,
+            }
+
     mirrors: list[dict] = []
     raw_mirrors = raw.get("mirrors")
     if isinstance(raw_mirrors, list):
@@ -152,31 +182,19 @@ def _sanitize(raw: object) -> dict | None:
             if not isinstance(item, dict):
                 continue
             url = _safe_https_url(item.get("url"))
-            if not url:
-                continue
             sha = str(item.get("sha256") or "").strip().lower()
-            if sha and not _HEX64.match(sha):
-                sha = ""
-            mirrors.append({
-                "name": str(item.get("name") or "").strip()[:80],
-                "category": str(item.get("category") or "compiler").strip()[:32],
-                "url": url,
-                "sha256": sha or None,
-                "license": str(item.get("license") or "").strip()[:48],
-                "notes": str(item.get("notes") or "").strip()[:200],
-            })
+            if not url or not _HEX64.match(sha):
+                continue
+            mirrors.append({"url": url, "sha256": sha})
 
     mirror_base = _safe_https_url(raw.get("mirror_base_url"))
-    site_url = _safe_https_url(raw.get("site_url")) or "https://decompdecomp.xyz"
-    updated = str(raw.get("updated_at") or "").strip()[:40]
 
     return {
         "schema_version": SCHEMA_VERSION,
-        "updated_at": updated,
-        "site_url": site_url.rstrip("/"),
         "mirror_base_url": mirror_base.rstrip("/") if mirror_base else None,
         "platforms": platforms,
         "announcement": announcement,
+        "latest_update": latest_update,
         "mirrors": mirrors,
     }
 
@@ -202,6 +220,12 @@ def _write_disk(path: Path, data: dict, fetched_at: float) -> None:
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _is_fresh(now: float, fetched_at: float) -> bool:
+    """Fresh only when fetched in the past within TTL: a future clock jump never blocks refreshes."""
+    age = now - fetched_at
+    return 0.0 <= age < TTL
 
 
 def load() -> dict:
@@ -234,7 +258,7 @@ def _fetch_bytes(url: str) -> bytes:
 
 def refresh(force: bool = False) -> dict:
     """Fetch fresh config when stale (or forced), atomically caching it on disk. Never raises."""
-    global _CACHE, _CACHE_PATH, _FETCHED_AT, _LAST_ERROR
+    global _CACHE, _CACHE_PATH, _FETCHED_AT
     if not enabled():
         return {}
     url = config_url()
@@ -244,7 +268,7 @@ def refresh(force: bool = False) -> dict:
     cached = load()
     now = time.time()
     with _LOCK:
-        if not force and _CACHE and (now - _FETCHED_AT) < TTL:
+        if not force and _CACHE and _is_fresh(now, _FETCHED_AT):
             return _CACHE
 
     try:
@@ -252,9 +276,7 @@ def refresh(force: bool = False) -> dict:
         clean = _sanitize(raw)
         if clean is None:
             raise ValueError("site config payload did not match schema v1")
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as err:
-        with _LOCK:
-            _LAST_ERROR = str(err)
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError):
         return cached
 
     path = cache_file()
@@ -266,7 +288,6 @@ def refresh(force: bool = False) -> dict:
         _CACHE = clean
         _CACHE_PATH = path
         _FETCHED_AT = now
-        _LAST_ERROR = ""
     return clean
 
 
@@ -279,7 +300,7 @@ def refresh_async(force: bool = False) -> None:
     with _LOCK:
         if _REFRESHING:
             return
-        if not force and _CACHE and (time.time() - _FETCHED_AT) < TTL:
+        if not force and _CACHE and _is_fresh(time.time(), _FETCHED_AT):
             return
         _REFRESHING = True
 
@@ -347,15 +368,10 @@ def announcement() -> dict | None:
     return dict(ann) if isinstance(ann, dict) else None
 
 
-def updated_at() -> str:
-    """ISO timestamp from the last loaded live config, or '' when none is cached."""
-    return str(load().get("updated_at") or "")
-
-
-def last_error() -> str:
-    """Diagnostic string from the most recent failed refresh, if any."""
-    with _LOCK:
-        return _LAST_ERROR
+def latest_update() -> dict | None:
+    """Return the latest published release highlight from site_config if cached, else None."""
+    upd = load().get("latest_update")
+    return dict(upd) if isinstance(upd, dict) else None
 
 
 def mirror_base_url() -> str | None:
@@ -383,4 +399,36 @@ def extra_mirrors(sha256: str) -> list[str]:
         if isinstance(url, str) and url.startswith("https://") and url not in seen:
             seen.add(url)
             out.append(url)
+    return out
+
+
+def fetch_community_projects() -> list[dict]:
+    """On-demand read of approved community decomp repositories from decompdecomp.xyz/api/projects."""
+    url = projects_url()
+    if not url:
+        return []
+    raw = json.loads(_fetch_bytes(url).decode("utf-8", "replace"))
+    items = raw.get("projects") if isinstance(raw, dict) else None
+    if not isinstance(items, list):
+        return []
+    out: list[dict] = []
+    for item in items[:200]:
+        if not isinstance(item, dict):
+            continue
+        repo_url = _safe_https_url(item.get("repo_url"))
+        title = str(item.get("title") or "").strip()[:120]
+        if not repo_url or not title:
+            continue
+        pct = item.get("match_percent")
+        out.append({
+            "slug": str(item.get("slug") or "").strip()[:80],
+            "title": title,
+            "platform": str(item.get("platform") or "").strip().lower()[:32],
+            "platform_name": str(item.get("platform_name") or "").strip()[:60],
+            "repo_url": repo_url,
+            "description": str(item.get("description") or "").strip()[:280],
+            "match_percent": round(float(pct), 2) if isinstance(pct, (int, float)) else None,
+            "status": str(item.get("status") or "active").strip()[:24],
+            "url": _safe_https_url(item.get("url")),
+        })
     return out

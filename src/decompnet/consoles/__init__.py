@@ -31,7 +31,6 @@ from ..rom import Picked, RomError
 
 # status: how ready a console is for a full decomp you can port and mod (the GUI and the README show it)
 RECOMMENDED = "recommended"  # the most tested path, from import to a project that builds the game
-SUPPORTED = "supported"  # supported target (also used by live site overrides)
 BETA = "beta"  # works, but no real game has been rebuilt with it whole yet
 PUBLIC = "public"  # only forks of public decomps: decompdecomp can't start its games from scratch
 # mode: how a game of it is decompiled (the module docstring says more)

@@ -28,7 +28,7 @@ from starlette.responses import JSONResponse, Response
 from .. import agents as kinds
 from .. import compiler, hostenv, wine
 from ..network import NetworkError
-from . import agents, collab, routes, saves, sessions, site_config, tools, updates, window
+from . import agents, collab, routes, saves, sessions, tools, updates, window
 from .engine import RomNetwork
 from .routes import forks, life, pages, projects, rooms, setup, state
 from .support import Jobs, Settings, session_options
@@ -256,7 +256,6 @@ def build(net: RomNetwork, home: Path, port: int, secret: str, pair: sessions.Se
         # doing it before uvicorn starts left the window waiting and repeat launches fighting for the database.
         # Finish route registration before any background sync can take the store lock, too.
         threading.Thread(target=consoles_start, daemon=True, name="consoles-start").start()
-        site_config.refresh_async()
         saves.Autosave(net).start()
         try:
             manager.resume()

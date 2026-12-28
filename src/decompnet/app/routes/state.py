@@ -55,8 +55,7 @@ def register(app: App) -> None:
                 "account_usage": manager.account_usage(), "api_presets": API_PRESETS, "settings": settings.public(), "mcp_url": mcp_url,
                 # every console: names, status (with live site_config overrides), compilers, layout, features
                 "consoles": [site_config.apply_console_overrides(c.describe()) for c in consoles.CONSOLES],
-                "site_announcement": site_config.announcement(),
-                "site_config_updated": site_config.updated_at()}
+                "site_announcement": site_config.announcement()}
 
     def autopilot(slug: str) -> None:
         """Free matches first, in the background, when the user wants that (the default): a game started from
@@ -109,19 +108,6 @@ def register(app: App) -> None:
     @mcp.custom_route("/api/state", methods=["GET"])
     async def api_state(request: Request) -> Response:
         return guard(request) or JSONResponse(await call(state))
-
-    @mcp.custom_route("/api/site-config/refresh", methods=["POST"])
-    async def api_site_config_refresh(request: Request) -> Response:
-        if (bad := guard(request, write=True)):
-            return bad
-        cfg = await call(site_config.refresh, True)
-        return JSONResponse({
-            "ok": bool(cfg) or not site_config.last_error(),
-            "updated_at": site_config.updated_at(),
-            "announcement": site_config.announcement(),
-            "platforms": len(cfg.get("platforms") or {}),
-            "error": site_config.last_error() or None,
-        })
 
     @mcp.custom_route('/api/agent-prompts', methods=['GET', 'POST'])
     async def agent_prompts(request: Request) -> Response:

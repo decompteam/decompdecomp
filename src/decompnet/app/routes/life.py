@@ -11,7 +11,7 @@ import time
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
-from .. import updates, window
+from .. import site_config, updates, window
 from . import App
 
 page_log = logging.getLogger("decompdecomp.page")
@@ -53,6 +53,8 @@ def register(app: App) -> None:
         if not refresh and not checking():  # the user turned checks off: only "Check now" asks
             return JSONResponse({"disabled": True, "available": False, "current": updates.installed(),
                                  "job": updater.job})
+        if refresh:
+            site_config.refresh_async(force=True)
         return JSONResponse(await call(lambda: updater.status(refresh)))
 
     def checking() -> bool:
@@ -65,6 +67,7 @@ def register(app: App) -> None:
             if not checking():
                 time.sleep(CHECK_EVERY_SECONDS)
                 continue
+            site_config.refresh_async()
             try:
                 install_by_itself(updater, manager, settings)
             except (ValueError, OSError):
