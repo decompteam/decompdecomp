@@ -42,7 +42,6 @@ API_TRIM_FACTOR = 0.6
 API_TIMEOUT, API_CONNECT_TIMEOUT = 300, 15
 PROPS_TIMEOUT = 5  # asking a llama.cpp server its context
 MIN_CONTEXT = 2048
-MIN_BUDGET = 512  # floor for the conversation budget after schema / trim retries so fit() never gets <= 0
 MIN_WORK_TOKENS = 2048  # room left for the first claim before omitting up-front guides on tight contexts
 LOCAL_CONTEXT = 16384  # what a local server runs when it doesn't say (they often run small contexts)
 REMOTE_CONTEXT = 128000
@@ -129,7 +128,7 @@ class Api(Agent):
         with httpx.Client(timeout=httpx.Timeout(API_TIMEOUT, connect=API_CONNECT_TIMEOUT)) as client:
             window = context_window(client, base, s.options)
             s.push("info", f"session {s.runs}: {model} via {base} ({window // 1000}K tokens of context)")
-            budget = max(MIN_BUDGET, int(window * API_CONTEXT_SHARE) - _tokens(schema))  # room for reply and tools
+            budget = int(window * API_CONTEXT_SHARE) - _tokens(schema)  # room for the reply and the tools' definitions
             if _tokens(system_text) > budget - MIN_WORK_TOKENS:
                 # Omit the embedded up-front guides on tight contexts (the helper can still call guide()), without
                 # ever truncating the core prompt, shared knowledge, user instructions or claim order.
@@ -148,7 +147,7 @@ class Api(Agent):
                     r = _complete(client, base, headers, request, s.stop, native)
                     if r.status_code == 200 or not _too_long(r):
                         break
-                    budget = max(MIN_BUDGET, int(budget * API_TRIM_FACTOR))  # server counts differently: trim more
+                    budget = int(budget * API_TRIM_FACTOR)  # the server counts differently, or knows better: trim more
                 if r.status_code == STOPPED and s.stop.is_set():  # (a proxy may answer 499 itself)
                     return True
                 if r.status_code != 200:

@@ -1866,3 +1866,27 @@ def test_tight_contexts_omit_up_front_guides_without_cutting_instructions_or_kno
     assert up_front_text not in sys8 and "call guide()" in sys8
     assert long_instructions in sys8 and "KEEP-SHARED-KNOWLEDGE-END" in sys8
     assert "closest" in sys8.lower()
+
+
+def test_fit_handles_zero_and_negative_budgets_identically():
+    """fit() trims older tool/assistant messages down to TRIM_TO and preserves the prefix and latest exchange even
+    when the remaining budget is zero or negative (no floor constant needed)."""
+    from decompnet.agents import api
+
+    def sample():
+        return [
+            {"role": "system", "content": "rules " * 200},
+            {"role": "user", "content": api.SESSION_START},
+            {"role": "assistant", "content": "reasoning 0 " * 80},
+            {"role": "tool", "tool_call_id": "0", "content": "assembly 0 " * 200},
+            {"role": "assistant", "content": "reasoning 1 " * 80},
+            {"role": "tool", "tool_call_id": "1", "content": "assembly 1 " * 200},
+        ]
+
+    zero_msgs, neg_msgs = sample(), sample()
+    zero_after = api.fit(zero_msgs, 0, keep=2)
+    neg_after = api.fit(neg_msgs, -500, keep=2)
+    assert zero_msgs == neg_msgs and zero_after == neg_after
+    assert zero_msgs[0]["content"] == "rules " * 200 and zero_msgs[1]["content"] == api.SESSION_START
+    assert "trimmed" in zero_msgs[2]["content"] and "trimmed" in zero_msgs[3]["content"]
+    assert zero_msgs[4]["content"] == "reasoning 1 " * 80 and zero_msgs[5]["content"] == "assembly 1 " * 200

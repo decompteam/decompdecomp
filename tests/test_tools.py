@@ -106,13 +106,14 @@ def test_task_scoped_tool_names_narrow_each_helpers_schema(platform, fork):
     assert tools.POLISH_ONLY.isdisjoint(work_tools)
     assert {"claim_function", "compile_and_diff", "release_function"} <= work_tools
 
-    assert {"project_info", "get_function", "last_diff", "release_function", "claim_readable", "make_readable",
-            "rename_symbol", "read_data", "add_note", "search_notes", "share_knowledge", "guide"} <= readable_tools
+    assert {"project_info", "get_function", "compile_and_diff", "last_diff", "release_function",
+            "claim_readable", "make_readable", "rename_symbol", "read_data", "add_note", "search_notes",
+            "share_knowledge", "guide"} <= readable_tools
     if fork:
         assert {"read_file", "search_code", "edit_file", "file_status", "tidy_done"} <= readable_tools
     else:
         assert {"get_context", "edit_context"} <= readable_tools
-    decompile_only = {"claim_function", "compile_and_diff", "function_brief",
+    decompile_only = {"claim_function", "function_brief",
                       "compile_patch", "try_recipes", "redraft", "split_function", "split_file", "join_functions",
                       "report_boundary", "compiler_map", "search_flags", "try_compiler", "suggest", "standins_for"}
     assert decompile_only.isdisjoint(readable_tools)
@@ -157,8 +158,8 @@ def test_project_tools_infers_a_managed_helpers_task_and_keeps_manual_mcp_full(t
 
     assert "claim_function" in work_names and tools.POLISH_ONLY.isdisjoint(work_names)
     assert {"claim_readable", "make_readable", "tidy_done", "rename_symbol",
-            "release_function", "last_diff"} <= polish_names
-    assert {"claim_function", "compile_and_diff", "search_flags", "join_functions", "report_boundary",
+            "compile_and_diff", "release_function", "last_diff"} <= polish_names
+    assert {"claim_function", "search_flags", "join_functions", "report_boundary",
             "compile_patch", "try_recipes"}.isdisjoint(polish_names)
     assert {"claim_function", "claim_readable", "make_readable", "tidy_done"} <= manual_names
 
@@ -192,10 +193,59 @@ def test_tool_policy_presets_contain_only_real_tools():
         assert set(tool_policy.preset_disabled(preset)) <= real
 
 
-def test_project_info_deduplicates_knowledge_and_keeps_live_instructions_for_managed_helpers(tmp_path):
-    """Manager.prompt already sends shared knowledge at session start; managed helpers calling project_info get a
-    short pointer for shared knowledge instead of duplicating kilobytes, while live project instructions (including
-    mid-session edits) are always returned and manual MCP / direct calls keep the full text."""
+def test_a_polishing_helper_can_release_a_reopened_function_with_only_readable_tools(tmp_path, monkeypatch):
+    """If a matched function held by a polishing helper is reopened, _push_back refuses release_function until the
+    helper has compiled it once since the claim: READABLE_TOOLS must offer compile_and_diff alongside
+    release_function so the helper can release it and move on using only its offered tools."""
+    from types import SimpleNamespace
+
+    net = RomNetwork(tmp_path / "app.db", tmp_path / "ws")
+    with net.store.tx() as db:
+        pid = db.execute("INSERT INTO projects(slug,name,description,arch,big_endian,root,config) VALUES(?,?,?,?,?,?,?)",
+                         ("rom", "ROM", "", "mips", 1, str(tmp_path), json.dumps({
+                             "kind": "rom", "platform": "n64",
+                             "compiler": {"toolchain": "gcc-2.7.2-kmc", "flags": []},
+                             "rom": {"title": "ROM", "game_code": "NROM", "region": "E", "size": 1024}}))).lastrowid
+        db.execute("INSERT INTO context_versions(project_id, version, header, message, created_at) "
+                   "VALUES(?, 1, '', 'seed', 0)", (pid,))
+        for name, n_insns in (("func_a", 20), ("func_b", 12)):
+            db.execute("INSERT INTO functions(project_id,name,size,n_insns,status,unit,matched_source) "
+                       "VALUES(?,?,?,?,?,?,?)",
+                       (pid, name, n_insns * 4, n_insns, "matched", "u", f"int {name}(void) {{ return 0; }}"))
+    manager = agents.Manager(net, tmp_path, "http://127.0.0.1:1/mcp")
+    polisher = manager._record("rom", "claude", "claude-polish-1", "p", {"task": "readable"})
+    polish_agent, _ = net.local_agent(polisher.agent_name)
+
+    offered = set(tools.project_tools(net, "rom", polish_agent))
+    assert offered <= tools.READABLE_TOOLS
+
+    def call_offered(name: str, args: dict) -> str:
+        assert name in offered and name in tools.READABLE_TOOLS
+        return tools.call(net, polish_agent, "rom", name, args)
+
+    assert "MAKE READABLE: func_a" in call_offered("claim_readable", {})
+    with net.store.tx() as db:  # reopened while held (e.g. a check-again or header change)
+        db.execute("UPDATE functions SET status='open', readable=0 WHERE name='func_a'")
+
+    assert "match it or release_function it first" in call_offered("claim_readable", {})
+    assert "compile_and_diff it first" in call_offered("make_readable",
+                                                       {"function": "func_a", "source": "/* clean */\nint func_a(void) { return 0; }"})
+    assert call_offered("release_function", {"function": "func_a", "notes": "reopened"}).startswith(
+        "Not released yet: you haven't compiled func_a since you claimed it")
+    # Still refused without a compile, however often asked.
+    assert call_offered("release_function", {"function": "func_a", "notes": "reopened"}).startswith("Not released yet")
+
+    monkeypatch.setattr(net, "_compile", lambda *args, **kwargs: SimpleNamespace(ok=False, obj=b"", log="syntax error"))
+    assert "COMPILE ERROR" in call_offered("compile_and_diff", {"function": "func_a", "source": "int func_a(void) { return 1; }"})
+    assert call_offered("release_function", {"function": "func_a", "notes": "reopened while polishing"}).startswith(
+        "Released func_a")
+    assert net.store.one("SELECT 1 FROM claims WHERE agent_id=?", polish_agent.id) is None
+    assert "MAKE READABLE: func_b" in call_offered("claim_readable", {})
+
+
+def test_project_info_returns_live_knowledge_and_instructions_for_managed_helpers(tmp_path):
+    """project_info always includes shared knowledge and project instructions for managed helpers too, so knowledge
+    accepted or instructions edited after the session started are immediately visible."""
     net = RomNetwork(tmp_path / "app.db", tmp_path / "ws")
     with net.store.tx() as db:
         pid = db.execute("INSERT INTO projects(slug,name,description,arch,big_endian,root,config) VALUES(?,?,?,?,?,?,?)",
@@ -210,7 +260,6 @@ def test_project_info_deduplicates_knowledge_and_keeps_live_instructions_for_man
     managed_agent, _ = net.local_agent(helper.agent_name)
     manual_agent, _ = net.local_agent("manual-abcd")
 
-    # Without knowledge or instructions, managed project_info adds no pointer line.
     plain_managed = tools.call(net, managed_agent, "rom", "project_info", {})
     assert "already in your session prompt" not in plain_managed and "ROM (NROM, E)" in plain_managed
 
@@ -224,19 +273,21 @@ def test_project_info_deduplicates_knowledge_and_keeps_live_instructions_for_man
     manual = tools.call(net, manual_agent, "rom", "project_info", {})
     managed = tools.call(net, managed_agent, "rom", "project_info", {})
 
-    for full in (direct, manual):
-        assert "Player velocity is stored in fixed-point Q16.16." in full
-        assert "Prefer clean structs for player state." in full
-    assert "Player velocity is stored in fixed-point Q16.16." not in managed
-    assert "Shared knowledge is already in your session prompt." in managed
-    assert "Prefer clean structs for player state." in managed
-    assert "ROM (NROM, E)" in managed
+    for info in (direct, manual, managed):
+        assert "Player velocity is stored in fixed-point Q16.16." in info
+        assert "Prefer clean structs for player state." in info
+        assert "already in your session prompt" not in info
+        assert "ROM (NROM, E)" in info
 
-    # Mid-session instruction edits are picked up immediately by managed helpers calling project_info.
+    # Knowledge accepted and instructions edited mid-session are picked up immediately by managed helpers.
     net.set_instructions("rom", "Switch focus to audio helpers next.")
+    said2 = net.knowledge.share(proposer, "rom", "Audio sample pointers are 16-byte aligned.")
+    kid2 = int(said2.split("#")[1].split(".")[0])
+    net.knowledge.decide("rom", kid2, accept=True)
     updated_managed = tools.call(net, managed_agent, "rom", "project_info", {})
-    assert "Player velocity is stored in fixed-point Q16.16." not in updated_managed
-    assert "Shared knowledge is already in your session prompt." in updated_managed
+    assert "Player velocity is stored in fixed-point Q16.16." in updated_managed
+    assert "Audio sample pointers are 16-byte aligned." in updated_managed
+    assert "already in your session prompt" not in updated_managed
     assert "Switch focus to audio helpers next." in updated_managed
     assert "Prefer clean structs for player state." not in updated_managed
 

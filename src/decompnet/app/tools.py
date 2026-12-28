@@ -248,8 +248,7 @@ def _fork(net: RomNetwork, slug: str, what: str) -> str:
     return slug
 
 
-def project_info(net: RomNetwork, slug: str, agent: Agent | None = None) -> str:
-    managed = bool(_helper_task(net, slug, agent))
+def project_info(net: RomNetwork, slug: str) -> str:
     wish = net.instructions(slug)
     text = _project_info(net, slug)
     open_ = net.overview(slug).get("suggestions") or []
@@ -258,14 +257,8 @@ def project_info(net: RomNetwork, slug: str, agent: Agent | None = None) -> str:
             f"- {s['toolchain'] or '(setup)'} {' '.join(s['flags'])}"
             + "".join(f" 0x{a:X}-0x{b:X}" for a, b in s.get("ranges", [])) + f": {s['text'][:200]} [{len(s['agents'])} agree"
             + (f"; {s['check']}" if s["check"] else "") + "]" for s in open_)
-    known = "" if net.fork_slug(slug) else net.knowledge.for_prompt(slug)
-    if known:
-        if managed:
-            # Manager.prompt already sends shared knowledge at session start; repeating it in project_info
-            # duplicated several kilobytes on turn 1. Project instructions stay here so mid-session edits show up.
-            text += "\n(Shared knowledge is already in your session prompt.)\n"
-        else:
-            text += "\n" + known + "\n"
+    if not net.fork_slug(slug) and (known := net.knowledge.for_prompt(slug)):
+        text += "\n" + known + "\n"
     if (order := net.claim_order(slug)):
         text += (f"\nThe project's owner chose the order helpers take functions in: {CLAIM_ORDERS[order]}. "
                  "claim_function without a function follows it; name a function to get that one.\n")
@@ -323,7 +316,7 @@ def _add_note(net: RomNetwork, agent: Agent, slug: str, text: str, function: str
 
 
 HANDLERS: dict[str, Callable[..., str]] = {
-    "project_info": lambda net, agent, slug: project_info(net, slug, agent),
+    "project_info": lambda net, agent, slug: project_info(net, slug),
     "claim_function": lambda net, agent, slug, function="", strategy="", count=1:
         _claim(net, agent, slug, function, strategy, count),
     "get_function": lambda net, agent, slug, function, asm_start=0:
@@ -390,10 +383,12 @@ FORK_ONLY = {"read_file", "search_code", "edit_file", "file_status", "split_file
              "standins_for", "function_brief", "compile_patch", "try_recipes"}
 LTCG_ONLY = {"standins_for"}  # only projects of games built with link-time code generation have harness/ files
 # Polishing and decompiling helpers use disjoint workflows: sending every schema on every turn wastes prompt
-# tokens and invites helpers to call tools outside their task.
+# tokens and invites helpers to call tools outside their task. Polishing helpers still keep compile_and_diff,
+# last_diff and release_function so a function reopened while held can be compiled once and released (_push_back
+# refuses a release with no compile since the claim).
 POLISH_ONLY = frozenset({"claim_readable", "make_readable", "tidy_done"})
 READABLE_TOOLS = frozenset({
-    "project_info", "get_function", "last_diff", "release_function",
+    "project_info", "get_function", "compile_and_diff", "last_diff", "release_function",
     "get_context", "edit_context", "rename_symbol",
     "read_data", "get_class", "guess_struct", "list_functions", "add_note",
     "share_knowledge", "claim_readable", "make_readable", "tidy_done",

@@ -210,8 +210,9 @@ def test_agent_tools_route_scopes_helper_tool_lists_by_task(tmp_path):
     assert work_names == set(tools.project_tools(net, 'pc', work_agent, include_disabled=True))
     assert polish_names == set(tools.project_tools(net, 'pc', polish_agent, include_disabled=True))
     assert 'claim_function' in work_names and tools.POLISH_ONLY.isdisjoint(work_names)
-    assert {'claim_readable', 'make_readable', 'tidy_done', 'release_function', 'last_diff'} <= polish_names
-    assert {'claim_function', 'compile_and_diff', 'search_flags', 'join_functions', 'report_boundary',
+    assert {'claim_readable', 'make_readable', 'tidy_done', 'compile_and_diff',
+            'release_function', 'last_diff'} <= polish_names
+    assert {'claim_function', 'search_flags', 'join_functions', 'report_boundary',
             'compile_patch', 'try_recipes'}.isdisjoint(polish_names)
     # Disabled tools remain visible (with enabled=False) in settings so the user can turn them back on.
     assert next(t for t in polish_resp['tools'] if t['name'] == 'guide')['enabled'] is False
