@@ -7,6 +7,7 @@ sandbox mounts that directory (and any runtime it requires) read-only.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -22,9 +23,8 @@ import tempfile
 import threading
 import time
 import tomllib
-import urllib.error
-import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -45,8 +45,6 @@ INSTALLED_FROM = ("requires", "git", "commit", "pip_extra")
 LINUX = "linux-x86_64"
 # Parts for WSL: Linux programs packed in a format Windows can unpack (a .deb, not a .zst)
 WSL_PLATFORM = "wsl-x86_64"
-# Primary mirror for pinned open-source archives (never used for proprietary packs); upstream is the fallback.
-MIRROR_URL = "https://files.decompdecomp.xyz"
 
 
 class ToolchainError(RuntimeError):
@@ -242,8 +240,7 @@ def spaceless(folder: Path) -> Path:
         import ctypes
 
         short = ctypes.create_unicode_buffer(32768)  # (the longest path Windows has)
-        length = ctypes.windll.kernel32.GetShortPathNameW(str(folder), short, len(short))
-        return Path(short.value) if 0 < length < len(short) else folder  # (0: it failed; more: the room it needs)
+        return Path(short.value) if ctypes.windll.kernel32.GetShortPathNameW(str(folder), short, len(short)) else folder
     if sys.platform != "darwin":
         return folder
     target = folder.absolute()
@@ -451,47 +448,6 @@ def _download(url: str, dest: Path, log) -> None:
         part.unlink(missing_ok=True)
 
 
-def _mirror_url(url: str, sha256: str, filename: str | None = None) -> str | None:
-    """Content-addressed mirror URL on files.decompdecomp.xyz for pinned open-source archives.
-    Disabled when DECOMPNET_MIRROR_URL is empty, for non-HTTP URLs (tests' file://), or without a sha256."""
-    base = os.environ.get("DECOMPNET_MIRROR_URL", MIRROR_URL).strip().rstrip("/")
-    if not base or not sha256:
-        return None
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or url.startswith(base + "/"):
-        return None
-    name = filename or urllib.parse.unquote(parsed.path.rsplit("/", 1)[-1])
-    if not name:
-        return None
-    return f"{base}/toolchains/sha256/{sha256}/{urllib.parse.quote(name, safe='._-+')}"
-
-
-def _download_with_mirror(
-    url: str,
-    dest: Path,
-    log,
-    *,
-    sha256: str = "",
-    filename: str | None = None,
-    proprietary: bool = False,
-) -> None:
-    """Download `url` into `dest`, trying the open-source mirror first and falling back to upstream.
-    Proprietary toolchains, unpinned archives, and non-HTTP URLs go straight to `url`."""
-    mirror = None if proprietary else _mirror_url(url, sha256, filename)
-    if not mirror:
-        _download(url, dest, log)
-        return
-    try:
-        _download(mirror, dest, log)
-        if _sha256(dest) == sha256:
-            return
-        log(f"  mirror checksum mismatch for {mirror}; falling back to upstream {url}")
-        dest.unlink(missing_ok=True)
-    except (urllib.error.URLError, TimeoutError, OSError) as mirror_error:
-        log(f"  mirror unavailable ({mirror_error}); falling back to upstream {url}")
-    _download(url, dest, log)
-
-
 def _deb_data(deb: Path, out: Path) -> Path:
     """The data.tar.* inside a Debian package (an `ar` archive), written to `out`."""
     with open(deb, "rb") as f:
@@ -508,6 +464,24 @@ def _deb_data(deb: Path, out: Path) -> Path:
     raise ToolchainError(f"{deb.name} has no data.tar")
 
 
+@contextlib.contextmanager
+def _staging_dir(parent: Path):
+    """A temporary folder under `parent` that inherits `parent`'s permissions.
+
+    On Windows, Python 3.12.4+ creates tempfile.TemporaryDirectory with a
+    private ACL (SYSTEM, Administrators, OWNER RIGHTS); files moved from it
+    keep that ACL, so an install run as administrator becomes unreadable to
+    the same account without elevation. A plain mkdir inherits normally.
+    """
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp = parent / f".extract-{os.getpid()}-{uuid.uuid4().hex}"
+    tmp.mkdir()
+    try:
+        yield str(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def _extract(archive: Path, dest: Path, subdir: str | None, keep: dict[str, str] | None = None) -> None:
     """Unpack an archive (or its `subdir`) into `dest`. `keep`: {path in it: where it goes in dest}, and nothing else:
     a compiler's archive is often a whole install (its IDE, libraries, the C runtime's sources: 700 MB for Visual C++
@@ -519,9 +493,9 @@ def _extract(archive: Path, dest: Path, subdir: str | None, keep: dict[str, str]
         name = name.rstrip("/")
         return wanted is None or any(name == w or name.startswith(w + "/") for w in wanted)
 
-    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+    with _staging_dir(dest.parent) as tmp:
         if archive.name.endswith(".deb"):
-            with tempfile.TemporaryDirectory(dir=dest.parent) as raw:
+            with _staging_dir(dest.parent) as raw:
                 with tarfile.open(_deb_data(archive, Path(raw))) as t:
                     t.extractall(tmp, filter="data")
         elif archive.name.endswith(".zip"):
@@ -728,14 +702,7 @@ def _install(tid: str, *, accept_license: bool, force: bool, log, linux: bool | 
         for part in parts:
             archive = downloads / (part.get("file") or Path(part["url"]).name)  # file: when two urls share a name
             if not archive.exists() or (part.get("sha256") and _sha256(archive) != part["sha256"]):
-                _download_with_mirror(
-                    part["url"],
-                    archive,
-                    log,
-                    sha256=part.get("sha256", ""),
-                    filename=part.get("file"),
-                    proprietary=tc.proprietary,
-                )
+                _download(part["url"], archive, log)
             digest = _sha256(archive)
             if part.get("sha256") and digest != part["sha256"]:
                 archive.unlink()
@@ -920,14 +887,7 @@ def _build_psx_gcc_263(archive: Path, dest: Path, part: dict, log) -> None:
         inputs = {}
         for url_key, hash_key, filename in build_inputs:
             path = downloads / filename
-            _download_with_mirror(
-                part[url_key],
-                path,
-                log,
-                sha256=part[hash_key],
-                filename=filename,
-                proprietary=False,
-            )
+            _download(part[url_key], path, log)
             actual = _sha256(path)
             if actual != part[hash_key]:
                 raise ToolchainError(f"checksum mismatch for {part[url_key]}: expected {part[hash_key]}, got {actual}")
@@ -1248,12 +1208,20 @@ def status() -> list[dict]:
     its downloads are pinned. For Compilers & tools."""
     rows = []
     for tc in registry().values():
-        m = installed(tc.id)
-        rows.append({"id": tc.id, "name": tc.name, "kind": tc.kind, "platform": tc.platform, "license": tc.license,
-                     "source": tc.source,  # (where it comes from: the install's confirmation says)
-                     "installed": m is not None, "supported": tc.supported, "description": tc.description,
-                     # installed from an entry that has changed since: Compilers & tools offers to install it again
-                     "changed": m is None and _manifest(tc.id) is not None,
-                     "wsl": tc.via_wsl, "linux_vm": tc.via_vm, "local": tc.local, **(_local_status(tc, m) if tc.local and m else {}),
-                     "pinned": all(p.get("sha256") for p in tc.parts) or bool(tc.commit)})
+        row = {"id": tc.id, "name": tc.name, "kind": tc.kind, "platform": tc.platform, "license": tc.license,
+               "source": tc.source,  # (where it comes from: the install's confirmation says)
+               "installed": False, "supported": tc.supported, "description": tc.description,
+               "changed": False, "wsl": tc.via_wsl, "linux_vm": tc.via_vm, "local": tc.local,
+               "pinned": all(p.get("sha256") for p in tc.parts) or bool(tc.commit)}
+        try:
+            m = installed(tc.id)
+            row["installed"] = m is not None
+            # installed from an entry that has changed since: Compilers & tools offers to install it again
+            row["changed"] = m is None and _manifest(tc.id) is not None
+            if tc.local and m:
+                row.update(_local_status(tc, m))
+        except OSError as error:
+            unreadable = error.filename or str(path(tc.id))
+            row["error"] = f"Can't read {unreadable}: {error.strerror or error}"
+        rows.append(row)
     return rows

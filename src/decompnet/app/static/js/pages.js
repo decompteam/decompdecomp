@@ -153,7 +153,13 @@ $("agRefresh").onclick = async event => {
 let toolFilter = "";
 async function showToolsPage() {
   show("toolsPage");
-  await loadState();
+  try {
+    await loadState();
+  } catch (e) {
+    $("toolChips").innerHTML = "";
+    $("toolGrid").innerHTML = `<p class="muted small">Couldn't load compilers and tools: ${esc(e.message)}</p>`;
+    return;
+  }
   renderTools();
 }
 function renderTools() {
@@ -173,12 +179,14 @@ function renderTools() {
   $("toolGrid").innerHTML = vmCard + rows.map((t) => `<div class="tool-card ${t.installed ? "ok" : ""}">
       <div class="tc-top"><b>${esc(t.name)}</b>${t.license === "proprietary" ? `<span class="chip-s warn">proprietary</span>` : ""}${t.platform ? `<span class="chip-s">${esc(t.platform)}</span>` : ""}${t.linux_vm ? `<span class="chip-s">Linux VM</span>` : ""}</div>
       <p class="muted small">${esc(t.use)}</p>
+      ${t.error ? `<p class="muted small">${esc(t.error)}</p>` : ""}
       ${(t.copies || []).map((c) => `<div class="row copy"><span class="grow copy-text"><span class="ok-mark">✓ ${esc(c.build || "your copy")}</span>`
         + `${c.verified ? `<span class="muted small">${esc(c.verified)}</span>` : ""}`
         // (the folder's last parts: a full path is long; it's on hover)
         + `<span class="muted small copy-path" title="${esc(c.folder)}">…/${esc(c.folder.split(/[\\/]/).slice(-3).join("/"))}</span></span>`
         + `<button class="ghost small-btn" data-remove="${esc(t.id)}" data-folder="${esc(c.folder)}" type="button">Remove</button></div>`).join("")}
       <div class="row">${!t.supported ? `<span class="muted small">not available for this computer</span>`
+        : t.error ? `<span class="muted small">can't be read</span>`
         : t.local ? `<span class="grow"></span><button class="ghost small-btn" data-local="${esc(t.id)}" type="button">${t.installed ? "Add a copy" : "Choose your folder"}</button>`
         : t.installed ? `<span class="ok-mark">✓ installed</span>`
         : `${t.changed ? `<span class="muted small grow">changed since you installed it</span>` : ""}`
