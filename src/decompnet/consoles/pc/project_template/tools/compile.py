@@ -4,7 +4,6 @@ With --no-rename a file is only compiled: a harness build's (tools/ltcg.py), who
 unit's functions as the sources do, and which tools/dll2coff.py finds by those names in the link's map."""
 
 import argparse
-import importlib.util
 import os
 import shutil
 import subprocess
@@ -153,36 +152,6 @@ def compile_file(compiler: str, includes: list[str], output: str, source: str, f
     return result.returncode
 
 
-def _rename_symbols(config: str, output: str) -> int:
-    """Run sibling tools/names.py in-process instead of spawning a second Python interpreter on every compile.
-
-    Saves and restores sys.argv so tests or custom names.py scripts that read sys.argv at top level behave the same
-    as when run as a script."""
-    names_path = Path(__file__).with_name("names.py")
-    saved_argv = sys.argv
-    sys.argv = [str(names_path), config, output]
-    try:
-        spec = importlib.util.spec_from_file_location("_pc_tools_names", names_path)
-        if spec is None or spec.loader is None:
-            return 1
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        if hasattr(mod, "rename_object"):
-            mod.rename_object(config, output)
-        elif hasattr(mod, "main"):
-            mod.main()
-    except SystemExit as exc:
-        if exc.code is None:
-            return 0
-        if isinstance(exc.code, int):
-            return exc.code
-        sys.stderr.write(f"{exc.code}\n")
-        return 1
-    finally:
-        sys.argv = saved_argv
-    return 0
-
-
 def main() -> int:
     """Keep the compiler's arguments intact, and never rename symbols after a failed compile."""
     parser = argparse.ArgumentParser()
@@ -202,7 +171,10 @@ def main() -> int:
         return code
     if args.no_rename:
         return 0
-    return _rename_symbols(args.config, args.output)
+    import names  # (tools/names.py)
+
+    names.rename_object(args.config, args.output)
+    return 0
 
 
 if __name__ == "__main__":

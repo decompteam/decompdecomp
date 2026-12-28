@@ -128,21 +128,19 @@ def map_path_for(config: Path) -> Path | None:
 
 
 def load_tables(config: Path) -> tuple[dict[bytes, bytes], dict[bytes, bytes], bool]:
-    """(wanted, real_names, wide) for `config`: reads configure.py's compact build/<version>/names_map.json when it
-    is at least as new as `config` (and matches its mtime and size when recorded), avoiding re-parsing a multi-MB
-    functions.json on every compile. Falls back to `config` when the map is missing, stale, or unreadable."""
+    """(wanted, real_names, wide) for `config`: reads configure.py's compact build/<version>/names_map.json when its
+    recorded config mtime and size match `config`, avoiding re-parsing a multi-MB functions.json on every compile.
+    Falls back to `config` when the map is missing, stale, or unreadable."""
     map_path = map_path_for(config)
     if map_path is not None:
         try:
             cfg_stat = config.stat()
-            map_stat = map_path.stat()
-            if map_stat.st_mtime_ns >= cfg_stat.st_mtime_ns:
-                cached = json.loads(map_path.read_text(encoding="utf-8"))
-                if (isinstance(cached, dict) and isinstance(cached.get("wanted"), dict)
-                        and ("config_mtime_ns" not in cached or cached["config_mtime_ns"] == cfg_stat.st_mtime_ns)
-                        and ("config_size" not in cached or cached["config_size"] == cfg_stat.st_size)):
-                    table = {k.encode(): v.encode() for k, v in cached["wanted"].items()}
-                    return table, real_names(cached), x64(cached)
+            cached = json.loads(map_path.read_text(encoding="utf-8"))
+            if (isinstance(cached, dict) and isinstance(cached.get("wanted"), dict)
+                    and cached.get("config_mtime_ns") == cfg_stat.st_mtime_ns
+                    and cached.get("config_size") == cfg_stat.st_size):
+                table = {k.encode(): v.encode() for k, v in cached["wanted"].items()}
+                return table, real_names(cached), x64(cached)
         except (OSError, ValueError, TypeError, AttributeError):
             pass  # missing, corrupt, or mid-write compact map: fall back to functions.json
     info = json.loads(config.read_text(encoding="utf-8"))
@@ -157,9 +155,8 @@ def rename_object(config: str | Path, obj: str | Path) -> None:
     obj_path.write_bytes(rename(data, table, real, wide))
 
 
-def main(argv: list[str] | None = None) -> None:
-    args = sys.argv[1:] if argv is None else argv
-    rename_object(args[0], args[1])
+def main() -> None:
+    rename_object(sys.argv[1], sys.argv[2])
 
 
 if __name__ == "__main__":

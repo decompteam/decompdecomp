@@ -147,11 +147,17 @@ def test_compile_py_renames_symbols_in_process_without_spawning_names_subprocess
 
     monkeypatch.setattr(compile_py.subprocess, "run", fake_run)
     monkeypatch.chdir(proj)
+    monkeypatch.syspath_prepend(str(proj / "tools"))
+    monkeypatch.delitem(sys.modules, "names", raising=False)
     monkeypatch.setattr(sys, "argv", [
         "compile.py", "--compiler", "cl.exe", "--config", "config/TEST/functions.json",
         "--source", "src/auto/u.cpp", "--output", str(obj), "--", "/c",
     ])
-    assert compile_py.main() == 0
+    try:
+        assert compile_py.main() == 0
+        assert Path(sys.modules["names"].__file__).resolve() == (proj / "tools" / "names.py").resolve()
+    finally:
+        sys.modules.pop("names", None)
     assert len(spawned) == 1 and spawned[0][0] == "cl.exe"
     assert _coff_names(obj.read_bytes()) == [b"@func_00401000@8", b"_D_00405000", b"_other_symbol"]
 
@@ -200,6 +206,9 @@ def test_configure_writes_compact_names_map_and_names_py_uses_it_or_falls_back(t
     subprocess.run([sys.executable, str(proj / "tools" / "configure.py"), "TEST", "--msvc", str(msvc_root)],
                    cwd=proj, check=True, capture_output=True, timeout=30)
 
+    ninja = (proj / "build.ninja").read_text(encoding="utf-8")
+    assert "tools/names.py" in ninja.split("build build.ninja: configure", 1)[1].split("\ndefault ", 1)[0]
+
     map_path = proj / "build" / "TEST" / "names_map.json"
     assert map_path.is_file()
     compact = json.loads(map_path.read_text(encoding="utf-8"))
@@ -236,6 +245,14 @@ def test_configure_writes_compact_names_map_and_names_py_uses_it_or_falls_back(t
     updated = {**info, "names": {**info["names"], "func_00401000": "Town::Tick"}}
     cfg.write_text(json.dumps(updated, indent=2), encoding="utf-8")
     obj_tick = _coff([b"?Tick@Town@@QAEXXZ", b"??0CFoo@@QAE@XZ", b"?D_00405000@@3HA", b"_keep_me"])
+    obj.write_bytes(obj_tick)
+    names_mod.rename_object(cfg, obj)
+    assert cfg.resolve() in read_paths
+    assert _coff_names(obj.read_bytes()) == [b"@func_00401000@8", b"_func_00401020", b"_D_00405000", b"_keep_me"]
+
+    # Unstamped map (missing config_mtime_ns / config_size): rejected strictly, falls back to functions.json.
+    read_paths.clear()
+    map_path.write_text(json.dumps({"wanted": compact["wanted"], "names": compact["names"]}), encoding="utf-8")
     obj.write_bytes(obj_tick)
     names_mod.rename_object(cfg, obj)
     assert cfg.resolve() in read_paths

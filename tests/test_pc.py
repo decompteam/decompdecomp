@@ -98,9 +98,13 @@ def _template_project(tmp_path, monkeypatch, root: Path) -> tuple[Path, Path, Pa
                             'out.parent.mkdir(parents=True, exist_ok=True)\nout.write_text("object")\n')
         compiler.chmod(0o755)
     # Only command routing is under test: no fake object ever reaches the real judge.
-    (root / "tools/names.py").write_text('import sys\nfrom pathlib import Path\n'
-                                        'out = Path(sys.argv[2])\nassert out.read_text() == "object"\n'
-                                        'out.with_suffix(".named").write_text("processed")\n')
+    (root / "tools/names.py").write_text(
+        'from pathlib import Path\n'
+        'def wanted(info): return {}\n'
+        'def rename_object(config, obj):\n'
+        '    out = Path(obj)\n'
+        '    assert out.read_text() == "object"\n'
+        '    out.with_suffix(".named").write_text("processed")\n')
     return source, config, compiler_root
 
 
@@ -279,7 +283,7 @@ def test_visual_cpp_2017_files_build_through_wine_with_windows_paths(tmp_path, m
     compilers.write_text("{}\n")
     (root / ".decomp.wtf.json").write_text(json.dumps({"created": "from scratch", "platform": "pc"}))
     (root / "include").mkdir()
-    (root / "tools/names.py").write_text("")
+    (root / "tools/names.py").write_text("def wanted(info): return {}\ndef rename_object(config, obj): pass\n")
     packs = tmp_path / "Compiler & tools"
     for version in ("6.0", "14.16"):
         (packs / version / "Bin").mkdir(parents=True)
@@ -407,6 +411,8 @@ def _template_tool(name: str):
 def test_a_compiler_without_sdk_headers_can_build_from_the_project_header(tmp_path, monkeypatch):
     """A copy with no SDK Include folders gives configure.py no --include for its files: compile.py still compiles
     them against the project's own include/, then renames the object's symbols."""
+    from types import SimpleNamespace
+
     compile_py = _template_tool("compile")
     (tmp_path / "sample.c").write_text("int sample(void) { return 0; }\n")
     monkeypatch.chdir(tmp_path)
@@ -420,7 +426,7 @@ def test_a_compiler_without_sdk_headers_can_build_from_the_project_header(tmp_pa
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(compile_py.subprocess, "run", run)
-    monkeypatch.setattr(compile_py, "_rename_symbols", lambda cfg, out: renamed.append((cfg, out)) or 0)
+    monkeypatch.setitem(sys.modules, "names", SimpleNamespace(rename_object=lambda cfg, out: renamed.append((cfg, out))))
     assert compile_py.main() == 0
     assert calls == [["cl.exe", "/c", "/Iinclude", "/Fosample.obj", "sample.c"]]
     assert renamed == [("functions.json", "sample.obj")]
@@ -1696,7 +1702,8 @@ def test_a_file_built_with_visual_cpp_2017_reads_the_windows_headers_of_its_sdk(
     14.16 finds windows.h in it, through the folder's includes.txt, with the tools decompdecomp gives the build."""
     root = tmp_path / "project"
     shutil.copytree(Path(scratch_pe.__file__).with_name("project_template") / "tools", root / "tools")
-    (root / "tools/names.py").write_text("")  # (only what the compiler made is under test)
+    (root / "tools/names.py").write_text(
+        "def wanted(info): return {}\ndef rename_object(config, obj): pass\n")  # (only what the compiler made is under test)
     (root / "include").mkdir()
     source = root / "src/auto/text_00401000.cpp"
     source.parent.mkdir(parents=True)

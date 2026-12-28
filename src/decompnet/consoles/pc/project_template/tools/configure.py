@@ -24,6 +24,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import names
 import ninja_syntax
 
 # Settings (decompdecomp wrote these for this game; change them if the game was built differently)
@@ -64,7 +65,6 @@ FILE_FLAGS = CONFIG.parent / "file_flags.json"  # {"src/auto/text_00401000.cpp":
 BUILD = Path("build") / VERSION
 FACTS = BUILD / "configure.facts"
 NAMES_MAP = BUILD / "names_map.json"
-DATA_REF = re.compile(r"D_[0-9A-Fa-f]{8,16}")
 
 
 def q(argv: list[str]) -> str:
@@ -180,19 +180,10 @@ def write_facts(text: str) -> None:
 def names_map_payload(info: dict, config_stat: os.stat_result) -> dict:
     """Minimal rename tables tools/names.py reads (wanted, real names, machine) without functions.json's relocation
     arrays, tagged with functions.json's mtime and size so names.py ignores a stale copy."""
-    table: dict[str, str] = {}
-    for functions in info.get("units", {}).values():
-        for fn in functions:
-            table[f"func_{fn['addr']:08X}"] = fn["name"]
-            for _, _, name, _ in fn["relocs"]:
-                if name:
-                    bare = name.lstrip("_")
-                    if bare.startswith("D_") and DATA_REF.fullmatch(bare):
-                        table[bare] = name
     payload: dict[str, object] = {
         "config_mtime_ns": config_stat.st_mtime_ns,
         "config_size": config_stat.st_size,
-        "wanted": table,
+        "wanted": {k.decode(): v.decode() for k, v in names.wanted(info).items()},
         "names": info.get("names") or {},
     }
     if "machine" in info:
@@ -294,7 +285,7 @@ def main() -> None:
             n.build(p, "phony")
         n.build(FACTS.as_posix(), "facts", looked_at, implicit=["tools/configure.py"])
         # (the harness files stay: configure reads what's in them, a driver's HarnessEntry and HARNESS-LINK lines)
-        n.build("build.ninja", "configure", ["tools/configure.py", CONFIG.as_posix(), FACTS.as_posix(),
+        n.build("build.ninja", "configure", ["tools/configure.py", "tools/names.py", CONFIG.as_posix(), FACTS.as_posix(),
                                              *[p.as_posix() for p in (FILE_COMPILERS, FILE_FLAGS) if p.exists()],
                                              *harness_files])
         n.default(["prepare"])
