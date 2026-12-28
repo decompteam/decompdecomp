@@ -1,16 +1,18 @@
-// Exercise the real restore handlers with delayed requests and a drawer that is rebuilt on every visit.
+// Exercise the real restore handlers with delayed requests, project-folder inspection, and a drawer rebuilt on each visit.
 "use strict";
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
-let elements = {}, requests = [], opening, polling, rejectCancel = false;
+let elements = {}, requests = [], opening, polling, rejectCancel = false, inspectMap = {}, toasts = [];
 const ctx = {
   $: (id) => elements[id] || null,
+  esc: (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]),
   S: {}, location: {}, JOB_POLL_MS: 1,
   dialog() {
-    elements = Object.fromEntries(["rsSource", "rsGame", "rsOwn", "rsGo", "rsCancel", "rsWork", "rsStatus", "rsLog", "dialogBody"]
-      .map((id) => [id, { value: "", checked: false, textContent: "" }]));
+    elements = Object.fromEntries(["rsSource", "rsGame", "rsOwn", "rsGameField", "rsOwnRow", "rsInfo",
+      "rsGo", "rsCancel", "rsWork", "rsStatus", "rsLog", "dialogBody"]
+      .map((id) => [id, { value: "", checked: false, textContent: "", innerHTML: "", hidden: false, className: "" }]));
     elements.dialogBody.querySelector = (s) => elements[s.slice(1)];
     elements.dialogBody.querySelectorAll = () => [];
     ctx.S.dialogKind = "restore";
@@ -21,10 +23,16 @@ const ctx = {
     el.error = message;
     if (message && !el.textContent.includes(message)) el.textContent += `\n${message}`;
   },
-  toast() {}, loadNav() {}, plural: () => "",
+  toast(msg) { toasts.push(msg); }, loadNav() {}, plural: (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`,
   sleep: () => new Promise(() => {}),
   api(url, options) {
     requests.push([url, options]);
+    if (url === "/api/saves/inspect") {
+      const hit = inspectMap[options?.body?.source];
+      if (hit instanceof Error) return Promise.reject(hit);
+      if (hit) return Promise.resolve(hit);
+      return Promise.resolve({ kind: "rom", needs_rom: true, remote: false, title: "Save", matched: 1, best: 0 });
+    }
     if (url === "/api/restore") return new Promise((resolve) => { opening = resolve; });
     if (url === "/api/job/cancel") return rejectCancel ? Promise.reject(new Error("Try again")) : Promise.resolve({});
     return new Promise((resolve) => { polling = resolve; });
@@ -40,11 +48,14 @@ async function main() {
   assert.equal(elements.rsWork.hidden, true);
   elements.rsSource.value = "save";
   elements.rsSource.oninput();
+  await tick();
   elements.rsGame.value = "game";
   elements.rsGame.oninput();
   reopen();
   assert.equal(elements.rsSource.value, "save");
   assert.equal(elements.rsGame.value, "game");
+  assert.equal(elements.rsGameField.hidden, false);
+  assert.equal(elements.rsOwnRow.hidden, false);
   assert.equal(elements.rsOwn.checked, false);
   assert.equal(elements.rsGo.disabled, true);
   elements.rsOwn.checked = true;
@@ -92,5 +103,46 @@ async function main() {
   ctx.openRestore();
   assert.equal(elements.rsSource.value, "");
   assert.equal(elements.rsOwn.checked, false);
+
+  // #400: an existing project-mode folder hides the game-file and ownership inputs, shows its summary, and opens in place.
+  inspectMap["/decomp/main-dol"] = {
+    kind: "project", needs_rom: false, folder: "/decomp/main-dol", title: "Demo <GC>",
+    origin: "scratch", platform: "gc", platform_name: "GameCube", version: "GCDE01",
+    compiler: "GC/1.3.2", has_objdiff: true, units: 12, error: null, warning: null,
+  };
+  inspectMap["/decomp/already-open"] = {
+    kind: "project", needs_rom: false, folder: "/decomp/already-open", title: "Opened Game",
+    origin: "scratch", platform: "pc", platform_name: "Windows PC", has_objdiff: true, units: 4,
+    error: "This folder is already open in decompdecomp as Opened Game (opened-game).", warning: null,
+  };
+  elements.rsSource.value = "/decomp/already-open";
+  elements.rsSource.oninput();
+  await tick();
+  assert.equal(elements.rsGameField.hidden, true);
+  assert.equal(elements.rsOwnRow.hidden, true);
+  assert.equal(elements.rsGo.disabled, true);
+  assert.match(elements.rsInfo.innerHTML, /already open/);
+
+  elements.rsSource.value = "/decomp/main-dol";
+  elements.rsSource.oninput();
+  await tick();
+  reopen();
+  assert.equal(elements.rsGameField.hidden, true);
+  assert.equal(elements.rsOwnRow.hidden, true);
+  assert.equal(elements.rsInfo.hidden, false);
+  assert.match(elements.rsInfo.innerHTML, /Demo &lt;GC&gt;/);
+  assert.match(elements.rsInfo.innerHTML, /GameCube/);
+  assert.match(elements.rsInfo.innerHTML, /Opens in place/);
+  assert.equal(elements.rsGo.disabled, false);
+  const projectOpen = elements.rsGo.onclick();
+  assert.equal(elements.rsWork.hidden, false);
+  const restoreCalls = requests.filter(([url]) => url === "/api/restore");
+  assert.deepEqual(JSON.parse(JSON.stringify(restoreCalls[restoreCalls.length - 1][1].body)), { source: "/decomp/main-dol" });
+  opening({ job: "third" });
+  await tick();
+  polling({ id: "third", state: "done", log: ["done"], result: { slug: "main-dol", kind: "project", matched: 7, functions: 12, ready: true } });
+  await projectOpen;
+  assert.equal(ctx.location.hash, "#/p/main-dol");
+  assert.match(toasts[toasts.length - 1], /7 matched functions of 12/);
 }
 main().catch((e) => { console.error(e); process.exitCode = 1; });

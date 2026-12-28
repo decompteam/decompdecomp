@@ -904,6 +904,24 @@ class ForkEngine:
             slug, n = f"{base}-{n}", n + 1
         return slug
 
+    def _free_slug_for(self, base: str, root: Path) -> str:
+        """A slug not taken in the database or by another folder in the workspace: this folder itself keeps its name."""
+        target = root.resolve()
+        slug, n = base, 2
+        while True:
+            if self.net.store.one("SELECT 1 FROM projects WHERE slug=?", slug):
+                slug, n = f"{base}-{n}", n + 1
+                continue
+            candidate = self.net.workspace / slug
+            try:
+                if candidate.exists() and candidate.resolve() != target:
+                    slug, n = f"{base}-{n}", n + 1
+                    continue
+            except OSError:
+                slug, n = f"{base}-{n}", n + 1
+                continue
+            return slug
+
     def _register(self, slug: str, title: str, description: str, root: Path, cfg: dict, event: str) -> None:
         with self.net.store.tx() as db:
             pid = db.execute("INSERT INTO projects(slug,name,description,arch,big_endian,root,config) VALUES(?,?,?,?,?,?,?)",
@@ -911,6 +929,99 @@ class ForkEngine:
             db.execute("INSERT INTO context_versions(project_id,version,header,agent_id,message,created_at,unit) "
                        "VALUES(?,?,?,?,?,?,?)", (pid, 1, "", None, "projects keep their headers in the tree", time.time(), ""))
             self.net._event(db, pid, None, "fork", event)
+
+    def open_existing(self, folder: Path, log=print) -> dict:
+        """Re-register an existing project-mode folder on disk in place (#400): GameCube, Wii, DS, PC, Xbox, PS4, or
+        a public decomp fork. Nothing in src/, orig/ or git is copied or overwritten; objdiff measures the project
+        and populates decomp.db."""
+        path = Path(folder).expanduser()
+        if not path.is_dir():
+            raise NetworkError(f"no folder at {folder}")
+        root = path.resolve()
+        info = ForkProject.detect(root)
+        if info is None:
+            raise NetworkError(f"{folder} isn't a decompdecomp project folder (no objdiff.json or .decomp.wtf.json)")
+        for row in self.net.store.all("SELECT slug, name, root FROM projects"):
+            if not row["root"]:
+                continue
+            try:
+                if Path(row["root"]).resolve() == root:
+                    raise NetworkError(
+                        f"This folder is already open in decompdecomp as {row['name']} ({row['slug']}). "
+                        "Open that project from the sidebar instead."
+                    )
+            except OSError:
+                continue
+        getattr(log, "check_cancel", lambda: None)()
+        fp = ForkProject(root, info["platform"])
+        scratch = info["origin"] == "scratch"
+        repo_url = None
+        if not scratch:
+            ok, out = fp.git("config", "--get", "remote.origin.url")
+            if ok and (m := _REPO.match(out.strip())):
+                repo_url = m.group(1)
+        slug = self._free_slug_for(_slug(root.name), root)
+        cfg = {
+            "kind": "fork",
+            "origin": "scratch" if scratch else None,
+            "repo_url": repo_url,
+            "platform": info["platform"],
+            "version": info["version"],
+            "fork_kind": info["fork_kind"],
+            "ready": False,
+            "legal": {
+                "basis": "personal-copy",
+                "license": "personal use only" if scratch else "the project's own license",
+            },
+        }
+        if info.get("compiler"):
+            cfg["compiler"] = info["compiler"]
+        if info.get("program_sha1"):
+            cfg["program_sha1"] = info["program_sha1"]
+        description = (f"{consoles.name(info['platform']) or 'Project'} game {info['version'] or root.name}, "
+                       "from scratch") if scratch else (f"fork of {repo_url}" if repo_url else f"project in {root.name}")
+        self._register(slug, info["title"], description, root, cfg, f"opened existing folder {root.name}")
+        log(f"registered {info['title']} ({slug}) from {shown_path(root)}")
+        try:
+            getattr(log, "check_cancel", lambda: None)()
+            if not info["has_objdiff"]:
+                if info["game_present"] and info["auto_setup"]:
+                    log("objdiff.json is missing; running the project's setup")
+                    fp.setup(info["version"], log=log)
+                else:
+                    log("no objdiff.json yet; open the project to finish setup")
+                    return {"slug": slug, "kind": "project", "matched": 0, "functions": 0, "ready": False}
+            elif not info["targets_present"]:
+                if info["game_present"] and info["auto_setup"]:
+                    log("target objects are missing; running the project's setup")
+                    fp.setup(info["version"], log=log)
+                else:
+                    log("target objects aren't built yet; open the project to finish setup")
+                    return {"slug": slug, "kind": "project", "matched": 0, "functions": 0, "ready": False}
+            if (why := fp.build_problem()) is not None:
+                log(f"{slug}: {why}; running its setup's configure step again")
+                try:
+                    ok, tail = fp.reconfigure(info["version"], log=log)
+                except (ForkError, toolchains.ToolchainError) as e:
+                    ok, tail = False, str(e)
+                if not ok:
+                    log(f"configure step failed (continuing with existing objects): {_tail(tail, 4)}")
+            getattr(log, "check_cancel", lambda: None)()
+            measures = self.check(slug, log=log, build=False)
+            return {
+                "slug": slug,
+                "kind": "project",
+                "matched": int(measures.get("matched_functions") or 0),
+                "functions": int(measures.get("total_functions") or 0),
+                "ready": True,
+            }
+        except BaseException:
+            # Never delete or alter the user's existing project folder on disk: only undo the DB row we just added.
+            try:
+                self.net.remove_project(slug)
+            except Exception:  # cleanup must not hide the error that stopped opening
+                logging.getLogger("decompdecomp").exception("could not remove project row %s after failed open", slug)
+            raise
 
     def create_scratch(self, game: Path, console: consoles.Console, *, compiler: str | None = None, log=print,
                        scope: str | None = None, options: dict | None = None) -> str:

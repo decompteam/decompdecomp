@@ -258,14 +258,14 @@ def test_a_save_whose_manifest_cannot_be_read_says_so(tmp_path, text):
 
 
 @pytest.mark.parametrize("marker", [".decomp.wtf.json", ".decomp-wtf/"])
-def test_a_project_mode_folder_says_its_work_is_not_a_save(tmp_path, marker):
-    """#400: a GameCube project's folder has no save in it, whichever folder is picked. A project made from scratch
-    has a manifest of its own; a public decomp only decompdecomp's state folder."""
+def test_an_incomplete_project_folder_without_objdiff_or_manifest_is_refused(tmp_path, marker):
+    """#400: a folder with only an empty manifest or state directory (no objdiff.json and no project manifest keys)
+    is refused with an actionable message naming both decompdecomp.json and objdiff.json."""
     if marker.endswith("/"):
         (tmp_path / marker).mkdir()
     else:
         (tmp_path / marker).write_text("{}")
-    with pytest.raises(NetworkError, match="isn't kept as a save.*own source files and git history"):
+    with pytest.raises(NetworkError, match=r"decompdecomp\.json.*objdiff\.json"):
         saves.restore(None, str(tmp_path), ROM, log=lambda *_: None)
 
 
