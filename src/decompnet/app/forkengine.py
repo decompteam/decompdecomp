@@ -3862,7 +3862,7 @@ class ForkEngine:
 
             def check_landed(landed: bool) -> None:
                 if not landed:
-                    refusal = _overwritten(path, unit.source, f"the file without {fn['name']}")
+                    refusal = _overwritten(path, unit.source, f"{fn['name']}'s removal")
                     self._build_unit(proj, fp, unit)
                     raise refusal
 
@@ -3902,8 +3902,9 @@ class ForkEngine:
             # The database before git: when the app is stopped in between, the function is open and the next sync
             # measures its file. The other way round it stayed matched, with no definition left to unmatch.
             with self.net.store.tx() as db:
-                db.execute("DELETE FROM claims WHERE function_id=?", (fn["id"],))
                 changed = db.execute(update + " AND status='matched'", (*cleared.values(), fn["id"])).rowcount
+                if changed:
+                    db.execute("DELETE FROM claims WHERE function_id=?", (fn["id"],))
             try:
                 self._commit(proj, fp, unit.source, f"Unmatch {meta.get('demangled') or symbol}\n\n"
                                                     "Unmatched by you with decompdecomp.")
