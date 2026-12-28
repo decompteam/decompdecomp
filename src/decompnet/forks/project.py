@@ -1204,11 +1204,6 @@ class ForkProject:
         return out
 
     def units(self) -> list[Unit]:
-        cfg_fn = type(self).objdiff_config
-        if ("objdiff_config" in self.__dict__
-                or getattr(cfg_fn, "__qualname__", None) != "ForkProject.objdiff_config"
-                or getattr(cfg_fn, "__module__", None) != __name__):
-            return self._units_of(self.objdiff_config())
         return list(self._config_entry()[3])
 
     def unit(self, name: str) -> Unit:
@@ -1220,14 +1215,6 @@ class ForkProject:
     def units_for(self, rel: str) -> list[Unit]:
         """The units whose source file is `rel` (relative to the project root)."""
         want = Path(rel).as_posix()
-        fn = type(self).units
-        cfg_fn = type(self).objdiff_config
-        if ("units" in self.__dict__ or "objdiff_config" in self.__dict__
-                or getattr(fn, "__qualname__", None) != "ForkProject.units"
-                or getattr(fn, "__module__", None) != __name__
-                or getattr(cfg_fn, "__qualname__", None) != "ForkProject.objdiff_config"
-                or getattr(cfg_fn, "__module__", None) != __name__):
-            return [u for u in self.units() if u.source and Path(u.source).as_posix() == want]
         return list(self._config_entry()[4].get(want, ()))
 
     def diff_options(self, unit: Unit) -> dict:

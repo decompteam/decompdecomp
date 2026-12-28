@@ -1,13 +1,14 @@
-"""Tests for SQLite trigger/index performance, ForkProject unit caching, objdiff ops skipping, and job cancellation."""
+"""Tests for SQLite trigger/index performance, ForkProject unit caching, and job cancellation."""
 
 import json
 import os
 import sqlite3
 import threading
 import time
+from types import SimpleNamespace
 
+from decompnet.app.knowledge import Knowledge
 from decompnet.app.support import Jobs
-from decompnet.forks import objdiff
 from decompnet.forks.project import ForkProject, Unit
 from decompnet.store import SCHEMA, Store
 
@@ -218,11 +219,6 @@ def test_fork_project_units_and_units_for_cache_and_invalidate_on_objdiff_change
     assert fp.units_for("src/other.c") == []
     assert len(builds) == 2
 
-    # Monkeypatching ForkProject.units still flows through units_for().
-    custom = [Unit("patched", None, None, "src/patched.c", False, None)]
-    monkeypatch.setattr(ForkProject, "units", lambda self: custom)
-    assert fp.units_for("src/patched.c") == custom
-
 
 def test_jobs_cancel_stops_inside_progress_with_generic_error():
     """Cancelling any background job stops at log.progress() and records a generic cancellation message."""
@@ -254,53 +250,81 @@ def test_jobs_cancel_stops_inside_progress_with_generic_error():
     assert not continued
 
 
-def test_objdiff_diff_can_skip_building_ops(tmp_path, monkeypatch):
-    """diff(..., include_ops=False) skips building the unit-wide mnemonic dictionary while keeping all other fields."""
-    data = {
-        "left": {
-            "symbols": [
-                {
-                    "name": "fn_a", "kind": "SYMBOL_FUNCTION", "size": "8", "address": "4096",
-                    "match_percent": 100.0,
-                    "instructions": [
-                        {"instruction": {"formatted": "addiu $sp, $sp, -0x10", "size": 4}},
-                        {"instruction": {"formatted": "jr $ra", "size": 4}},
-                    ],
-                },
-                {
-                    "name": "fn_b", "kind": "SYMBOL_FUNCTION", "size": "4", "address": "4104",
-                    "match_percent": 50.0,
-                    "instructions": [{"instruction": {"formatted": "nop", "size": 4}}],
-                },
-            ]
-        },
-        "right": {
-            "symbols": [
-                {
-                    "name": "fn_a", "kind": "SYMBOL_FUNCTION", "size": "8", "match_percent": 100.0,
-                    "instructions": [
-                        {"instruction": {"formatted": "addiu $sp, $sp, -0x10", "size": 4}},
-                        {"instruction": {"formatted": "jr $ra", "size": 4}},
-                    ],
-                },
-                {
-                    "name": "fn_b", "kind": "SYMBOL_FUNCTION", "size": "4", "match_percent": 50.0,
-                    "instructions": [{"instruction": {"formatted": "nop", "size": 4}}],
-                },
-            ]
-        },
-    }
-    monkeypatch.setattr(objdiff, "_run", lambda *args, **kwargs: json.dumps(data))
+def test_knowledge_triggers_upgrade_from_json_extract_and_mark_rom_projects_dirty(tmp_path):
+    """Existing databases with legacy json_extract knowledge triggers upgrade cleanly to projects.kind='rom' and mark
+    ROM projects dirty on insert, update, and delete."""
+    db_path = tmp_path / "legacy_knowledge.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(SCHEMA)
+    rom_id = conn.execute(
+        "INSERT INTO projects(slug,name,root,config) VALUES('rom-p','ROM','/r',?)",
+        (json.dumps({"kind": "rom", "platform": "ps2"}),),
+    ).lastrowid
+    fork_id = conn.execute(
+        "INSERT INTO projects(slug,name,root,config) VALUES('fork-p','Fork','/f',?)",
+        (json.dumps({"kind": "fork", "platform": "pc"}),),
+    ).lastrowid
+    conn.executescript("""
+        CREATE TABLE knowledge(
+          id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL,
+          created_at REAL NOT NULL, decided_at REAL);
+        CREATE TRIGGER progress_dirty_knowledge_insert AFTER INSERT ON knowledge
+        WHEN EXISTS (SELECT 1 FROM projects WHERE id=NEW.project_id
+                     AND CASE WHEN json_valid(config) THEN json_extract(config,'$.kind') END='rom')
+        BEGIN
+          INSERT OR IGNORE INTO progress_dirty(project_id) VALUES(NEW.project_id);
+          UPDATE progress_dirty SET token=lower(hex(randomblob(16))), metadata=1 WHERE project_id=NEW.project_id;
+        END;
+        CREATE TRIGGER progress_dirty_knowledge_update
+        AFTER UPDATE OF project_id,text,status ON knowledge
+        WHEN EXISTS (SELECT 1 FROM projects WHERE id=NEW.project_id
+                     AND CASE WHEN json_valid(config) THEN json_extract(config,'$.kind') END='rom')
+        BEGIN
+          INSERT OR IGNORE INTO progress_dirty(project_id) VALUES(NEW.project_id);
+          UPDATE progress_dirty SET token=lower(hex(randomblob(16))), metadata=1 WHERE project_id=NEW.project_id;
+        END;
+        CREATE TRIGGER progress_dirty_knowledge_delete AFTER DELETE ON knowledge
+        WHEN EXISTS (SELECT 1 FROM projects WHERE id=OLD.project_id
+                     AND CASE WHEN json_valid(config) THEN json_extract(config,'$.kind') END='rom')
+        BEGIN
+          INSERT OR IGNORE INTO progress_dirty(project_id) VALUES(OLD.project_id);
+          UPDATE progress_dirty SET token=lower(hex(randomblob(16))), metadata=1 WHERE project_id=OLD.project_id;
+        END;
+    """)
+    conn.commit()
+    conn.close()
 
-    full = objdiff.diff(None, None, "fn_a", cwd=tmp_path)
-    fast = objdiff.diff(None, None, "fn_a", cwd=tmp_path, include_ops=False)
-    assert full.ops == {"fn_a": ["addiu", "jr"], "fn_b": ["nop"]}
-    assert fast.ops == {}
-    assert fast.symbol == full.symbol
-    assert fast.match_percent == full.match_percent == 100.0
-    assert fast.rows == full.rows
-    assert fast.target_size == full.target_size
-    assert fast.unit_scores == full.unit_scores
-    assert fast.order == full.order
-    assert fast.renamed == full.renamed
-    assert fast.refs == full.refs
+    store = Store(db_path)
+    try:
+        Knowledge(SimpleNamespace(store=store))
+        trigs = store.all(
+            "SELECT name, sql FROM sqlite_master WHERE type='trigger' AND name LIKE 'progress_dirty_knowledge_%'"
+        )
+        assert len(trigs) == 3
+        for trig in trigs:
+            assert "json_extract" not in trig["sql"], trig["name"]
+            assert "kind='rom'" in trig["sql"], trig["name"]
+
+        with store.tx() as db:
+            rom_kid = db.execute(
+                "INSERT INTO knowledge(project_id,text,status,created_at) VALUES(?,'note','proposed',0)", (rom_id,)
+            ).lastrowid
+            fork_kid = db.execute(
+                "INSERT INTO knowledge(project_id,text,status,created_at) VALUES(?,'note','proposed',0)", (fork_id,)
+            ).lastrowid
+        assert store.one("SELECT metadata FROM progress_dirty WHERE project_id=?", rom_id)["metadata"] == 1
+        assert store.one("SELECT 1 FROM progress_dirty WHERE project_id=?", fork_id) is None
+
+        with store.tx() as db:
+            db.execute("DELETE FROM progress_dirty")
+            db.execute("UPDATE knowledge SET status='accepted' WHERE id IN (?,?)", (rom_kid, fork_kid))
+        assert store.one("SELECT metadata FROM progress_dirty WHERE project_id=?", rom_id)["metadata"] == 1
+        assert store.one("SELECT 1 FROM progress_dirty WHERE project_id=?", fork_id) is None
+
+        with store.tx() as db:
+            db.execute("DELETE FROM progress_dirty")
+            db.execute("DELETE FROM knowledge WHERE id IN (?,?)", (rom_kid, fork_kid))
+        assert store.one("SELECT metadata FROM progress_dirty WHERE project_id=?", rom_id)["metadata"] == 1
+        assert store.one("SELECT 1 FROM progress_dirty WHERE project_id=?", fork_id) is None
+    finally:
+        store.conn.close()

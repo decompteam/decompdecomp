@@ -36,17 +36,6 @@ def mnemonics(lines: list[str]) -> list[str]:
     return [l.split(None, 1)[0].lower() for l in lines if l.strip()]
 
 
-def _cosine(a: Counter, b: Counter, na: float | None = None) -> float:
-    if na is None:
-        na = math.sqrt(sum(v * v for v in a.values()))
-    nb = math.sqrt(sum(v * v for v in b.values()))
-    if not na or not nb:
-        return 0.0
-    small, big = (a, b) if len(a) <= len(b) else (b, a)
-    dot = sum(v * big[k] for k, v in small.items() if k in big)
-    return dot / (na * nb)
-
-
 def score(a: list[str], b: list[str]) -> float:
     """0..1, 1 = the same instruction sequence."""
     if not a or not b:
@@ -61,8 +50,6 @@ def rank(target: list[str], candidates: dict[str, list[str]], top: int = 5, floo
         return []
     th = Counter(target)
     na = math.sqrt(sum(v * v for v in th.values()))
-    if not na:
-        return []
     th_get = th.get
     inv_min_ratio = 1 / 0.6
     rough = []

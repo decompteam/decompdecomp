@@ -703,6 +703,37 @@ def test_an_install_made_before_fingerprints_is_judged_by_its_archives(tc_root):
     assert toolchains.changed("msvc2015", {"parts": old, "commit": None, "wsl": False})
 
 
+def test_changed_uses_single_entry_without_rebuilding_full_registry(tc_root, monkeypatch):
+    """changed() looks up one toolchain with _entry() instead of instantiating every entry in toolchains.toml."""
+    assert toolchains.registry is toolchains._REGISTRY
+    tc = toolchains.get("wibo")
+    manifest = {"id": "wibo", "fingerprint": toolchains.fingerprint(tc, False), "wsl": False}
+
+    entries = []
+    real_entry = toolchains._entry
+    created = []
+    real_cls = toolchains.Toolchain
+
+    def spy_entry(tid):
+        entries.append(tid)
+        return real_entry(tid)
+
+    def spy_cls(*args, **kwargs):
+        created.append(kwargs.get("id") or (args[0] if args else None))
+        return real_cls(*args, **kwargs)
+
+    monkeypatch.setattr(toolchains, "_entry", spy_entry)
+    monkeypatch.setattr(toolchains, "Toolchain", spy_cls)
+
+    assert not toolchains.changed("wibo", manifest)
+    assert entries == ["wibo"]
+    assert created == ["wibo"]  # one Toolchain constructed, not all 66+ from registry()
+
+    assert toolchains.changed("wibo", {**manifest, "fingerprint": "0" * 16})
+    assert entries == ["wibo", "wibo"]
+    assert created == ["wibo", "wibo"]
+
+
 def test_a_manifest_is_never_seen_half_written(tc_root, monkeypatch):
     """installed() can add the fingerprint to an older manifest while /api/state and builds read it: it's written to
     a file beside it and moved over it in one step, so a reader finds the old one or the new one, and nothing else
@@ -1010,82 +1041,3 @@ def test_mirror_and_upstream_failure_raises_upstream_error(tmp_path, monkeypatch
             sha256="c" * 64,
             proprietary=False,
         )
-
-
-def test_changed_uses_single_entry_without_rebuilding_full_registry(tc_root, monkeypatch):
-    """changed() looks up one toolchain with _entry() instead of instantiating every entry in toolchains.toml."""
-    assert toolchains.registry is toolchains._REGISTRY
-    tc = toolchains.get("wibo")
-    manifest = {"id": "wibo", "fingerprint": toolchains.fingerprint(tc, False), "wsl": False}
-
-    entries = []
-    real_entry = toolchains._entry
-    created = []
-    real_cls = toolchains.Toolchain
-
-    def spy_entry(tid):
-        entries.append(tid)
-        return real_entry(tid)
-
-    def spy_cls(*args, **kwargs):
-        created.append(kwargs.get("id") or (args[0] if args else None))
-        return real_cls(*args, **kwargs)
-
-    monkeypatch.setattr(toolchains, "_entry", spy_entry)
-    monkeypatch.setattr(toolchains, "Toolchain", spy_cls)
-
-    assert not toolchains.changed("wibo", manifest)
-    assert entries == ["wibo"]
-    assert created == ["wibo"]  # one Toolchain constructed, not all 66+ from registry()
-
-    assert toolchains.changed("wibo", {**manifest, "fingerprint": "0" * 16})
-    assert entries == ["wibo", "wibo"]
-    assert created == ["wibo", "wibo"]
-
-
-def test_installed_caches_manifests_by_stat_key_and_invalidates_on_change(tc_root, monkeypatch):
-    """installed() avoids re-reading and re-checking unchanged manifests, invalidates on disk edits, and skips the
-    cache when registry() is monkeypatched."""
-    tc = toolchains.get("wibo")
-    folder = toolchains.path("wibo")
-    folder.mkdir(parents=True)
-    mpath = folder / toolchains.MANIFEST
-    fp = toolchains.fingerprint(tc, False)
-    mpath.write_text(json.dumps({"id": "wibo", "fingerprint": fp, "wsl": False}), encoding="utf-8")
-
-    # Prime the cache once, then ensure a second lookup doesn't re-read the file.
-    first = toolchains.installed("wibo")
-    assert first is not None and first["fingerprint"] == fp
-    first["mutated"] = True  # callers cannot corrupt the cached copy
-
-    reads = []
-    real_read_text = Path.read_text
-
-    def spy_read_text(self, *args, **kwargs):
-        if self == mpath:
-            reads.append(self)
-        return real_read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", spy_read_text)
-    second = toolchains.installed("wibo")
-    assert second is not None and "mutated" not in second
-    assert reads == []
-
-    # Modifying the manifest on disk invalidates the cached stat key.
-    mpath.write_text(json.dumps({"id": "wibo", "fingerprint": "0" * 16, "wsl": False, "extra": 1}), encoding="utf-8")
-    st = mpath.stat()
-    os.utime(mpath, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
-    assert toolchains.installed("wibo") is None
-    assert len(reads) == 1
-
-    # Monkeypatching registry() bypasses the manifest cache.
-    mpath.write_text(json.dumps({"id": "wibo", "fingerprint": fp, "wsl": False}), encoding="utf-8")
-    assert toolchains.installed("wibo") is not None
-    reads.clear()
-    monkeypatch.setattr(toolchains, "registry", lambda: {"wibo": tc})
-    assert toolchains.installed("wibo") is not None
-    assert len(reads) == 1
-
-    # Removing the manifest reports not installed immediately.
-    mpath.unlink()
-    assert toolchains.installed("wibo") is None

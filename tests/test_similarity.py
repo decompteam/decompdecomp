@@ -1,4 +1,4 @@
-"""Tests for mnemonic similarity ranking and cosine precomputation."""
+"""Tests for mnemonic similarity ranking."""
 
 import math
 from collections import Counter
@@ -51,14 +51,3 @@ def test_rank_matches_exact_cosine_reference_across_cases():
 
 def test_rank_returns_empty_for_tiny_target():
     assert similarity.rank(["lw", "jr", "nop"], {"a": ["lw", "jr", "nop"]}) == []
-
-
-def test_cosine_with_and_without_precomputed_norm():
-    a = Counter(["lw", "lw", "sw", "addiu"])
-    b = Counter(["lw", "sw", "sw", "jr"])
-    na = math.sqrt(sum(v * v for v in a.values()))
-    expected = (2 * 1 + 1 * 2) / (math.sqrt(6) * math.sqrt(6))
-    assert math.isclose(similarity._cosine(a, b), expected)
-    assert math.isclose(similarity._cosine(a, b, na=na), expected)
-    assert similarity._cosine(Counter(), b) == 0.0
-    assert similarity._cosine(a, Counter()) == 0.0

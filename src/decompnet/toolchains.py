@@ -256,9 +256,7 @@ def spaceless(folder: Path) -> Path:
     return link
 
 
-_MANIFEST_LOCK = threading.Lock()
-_MANIFEST_CACHE: dict[str, tuple[tuple, dict, bool]] = {}  # manifest path -> (key, parsed, changed)
-_MANIFEST_CACHE_MAX = 256
+_FINGERPRINT_LOCK = threading.Lock()
 _FINGERPRINTS: dict[tuple[str, bool, str], str] = {}  # (tid, linux, platform) -> fingerprint
 
 
@@ -285,41 +283,10 @@ def installed(tid: str, linux: bool | None = None, *, vm: bool | None = None) ->
     changed since (changed()), or lacks a program its install builds (_unbuilt): every caller then offers to install
     it again, as for one never installed, and a free tool reinstalls by itself (ensure). Archives already downloaded
     aren't downloaded again (root()/.downloads)."""
-    where = path(tid, linux, vm=vm)
-    if (registry is _REGISTRY and fingerprint is _FINGERPRINT
-            and changed is _CHANGED and _manifest is _MANIFEST):
-        mpath = where / MANIFEST
-        try:
-            st = mpath.stat()
-        except OSError:
-            return {"own": True} if _own(tid) is not None else None
-        key = (str(mpath), st.st_mtime_ns, st.st_size, tid, linux, vm, current_platform())
-        with _MANIFEST_LOCK:
-            hit = _MANIFEST_CACHE.get(str(mpath))
-        if hit is not None and hit[0] == key:
-            manifest, is_changed = hit[1], hit[2]
-        else:
-            try:
-                manifest = json.loads(mpath.read_text(encoding="utf-8"))
-            except FileNotFoundError:
-                return {"own": True} if _own(tid) is not None else None
-            is_changed = changed(tid, manifest, where)
-            # Only cache manifests that already carry a fingerprint (changed() upgrades older ones in place).
-            if "fingerprint" in manifest:
-                with _MANIFEST_LOCK:
-                    if len(_MANIFEST_CACHE) >= _MANIFEST_CACHE_MAX:
-                        _MANIFEST_CACHE.clear()
-                    _MANIFEST_CACHE[str(mpath)] = (key, manifest, is_changed)
-        if is_changed or _unbuilt(tid, linux):
-            return None
-        headers = _registry_data().get(tid, {}).get("headers")
-        if headers and any(installed(h, linux, vm=vm) is None for h in headers):
-            return None  # (its compilers can't build without the headers: installing it brings them, install())
-        return dict(manifest)
     manifest = _manifest(tid, linux, vm=vm)
     if manifest is None and _own(tid) is not None:
         return {"own": True}  # (a compiler in a kit copy is there as long as the copy is: nothing was installed)
-    if manifest is None or changed(tid, manifest, where) or _unbuilt(tid, linux):
+    if manifest is None or changed(tid, manifest, path(tid, linux, vm=vm)) or _unbuilt(tid, linux):
         return None
     tc = _entry(tid)
     if tc is not None and any(installed(h, linux, vm=vm) is None for h in tc.headers):
@@ -330,9 +297,6 @@ def installed(tid: str, linux: bool | None = None, *, vm: bool | None = None) ->
 def _manifest(tid: str, linux: bool | None = None, *, vm: bool | None = None) -> dict | None:
     m = path(tid, linux, vm=vm) / MANIFEST
     return json.loads(m.read_text(encoding="utf-8")) if m.exists() else None
-
-
-_MANIFEST = _manifest
 
 
 # Ghidra's folder of native programs for each computer (ghidra.framework.Platform)
@@ -377,11 +341,11 @@ def _entry_fingerprint(tc: Toolchain, linux: bool) -> str:
     if registry is not _REGISTRY or fingerprint is not _FINGERPRINT:
         return fingerprint(tc, linux)
     key = (tc.id, linux, current_platform())
-    with _MANIFEST_LOCK:
+    with _FINGERPRINT_LOCK:
         hit = _FINGERPRINTS.get(key)
     if hit is None:
         hit = fingerprint(tc, linux)
-        with _MANIFEST_LOCK:
+        with _FINGERPRINT_LOCK:
             _FINGERPRINTS[key] = hit
     return hit
 
@@ -415,9 +379,6 @@ def changed(tid: str, manifest: dict, where: Path | None = None) -> bool:
     return False
 
 
-_CHANGED = changed
-
-
 def _write_manifest(folder: Path, manifest: dict) -> None:
     """An install's manifest, written whole or not at all: installed() reads it while /api/state, builds and other
     installs run, and changed() adds the fingerprint to an older one during such a read. Written to a file beside
@@ -426,8 +387,6 @@ def _write_manifest(folder: Path, manifest: dict) -> None:
     try:
         tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         os.replace(tmp, folder / MANIFEST)
-        with _MANIFEST_LOCK:
-            _MANIFEST_CACHE.pop(str(folder / MANIFEST), None)
     finally:
         tmp.unlink(missing_ok=True)
 

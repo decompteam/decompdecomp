@@ -334,13 +334,12 @@ def _renamed(left: dict | None, right: dict | None, lrows: list[dict], rrows: li
 
 
 def diff(target: Path | None, base: Path | None, symbol: str | None, cwd: Path, options: dict | None = None,
-         project: Path | None = None, unit: str | None = None, include_ops: bool = True) -> FunctionDiff:
+         project: Path | None = None, unit: str | None = None) -> FunctionDiff:
     """Diff one function between the target (expected) and base (yours) objects; symbol None measures the whole
     unit (unit_scores) without one function's rows.
 
     `options` are the settings to diff with (judge_options: the progress report's), so percentages agree with the
-    report. With `project` and `unit`, objdiff reads the unit from objdiff.json, symbol mappings included. Set
-    `include_ops=False` when the caller doesn't need per-function target mnemonics (skipping the unit-wide pass)."""
+    report. With `project` and `unit`, objdiff reads the unit from objdiff.json, symbol mappings included."""
     args = ["diff", "-o", "-", "--format", "json"]
     for key, value in (options or {}).items():
         args += ["-c", f"{key}={_option(value)}"]
@@ -382,9 +381,8 @@ def diff(target: Path | None, base: Path | None, symbol: str | None, cwd: Path, 
     scores = {s["name"]: (float(s["match_percent"]) if s.get("match_percent") is not None and s["name"] in built else None)
               for s in funcs}
     order = [s["name"] for s in sorted(funcs, key=lambda s: int(s.get("address") or 0))]
-    ops = ({s["name"]: [r["instruction"]["formatted"].split(None, 1)[0] for r in s.get("instructions", [])
-                        if r.get("instruction") and r["instruction"].get("formatted")] for s in funcs}
-           if include_ops else {})
+    ops = {s["name"]: [r["instruction"]["formatted"].split(None, 1)[0] for r in s.get("instructions", [])
+                       if r.get("instruction") and r["instruction"].get("formatted")] for s in funcs}
     renamed = _renamed(data.get("left"), data.get("right"), lrows, rrows) if right is not None else []
     wrong = []
     if (symbol is not None and pct is not None and float(pct) >= 100.0
