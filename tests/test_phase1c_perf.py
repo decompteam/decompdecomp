@@ -137,16 +137,51 @@ def test_rom_permuter_score_skips_progress_judging_on_discarded_variants(tmp_pat
     assert judging_calls == ["game"]
     assert net._function("f", "game")["best_score"] == 40
 
-    # 4. External disk edit not yet synced before compile is caught on entry to judging() and rejected.
+    # 4. External disk edit made before scoring: judging() syncs it and advances revisions[slug], so _score
+    #    re-compiles and re-scores that one variant inside judging() instead of dropping a valid improvement.
     folder = saves.default_folder(net, "game")
     manifest_path = folder / saves.MANIFEST
-    data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    data["instructions"] = "external contributor edit"
-    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+
+    def touch_instructions(text):
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        data["instructions"] = text
+        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+
+    # 4a. If the synced progress breaks the re-compile, the variant is discarded and not recorded.
+    touch_instructions("edit that breaks compile")
+    compiles = [0]
+
+    def fail_on_recompile(*_):
+        compiles[0] += 1
+        return SimpleNamespace(ok=compiles[0] == 1, obj=object() if compiles[0] == 1 else None, log="err")
+
+    monkeypatch.setattr(net, "_compile", fail_on_recompile)
     monkeypatch.setattr("decompnet.scoring.diff", lambda *_: DiffResult(10, 1000, [], False))
-    with pytest.raises(NetworkError, match="changed while this attempt compiled"):
-        net.permuter._score(agent, proj, fn, "stale_better", 40, None)
+    assert net.permuter._score(agent, proj, fn, "broken_after_sync", 40, None) is None
+    assert compiles[0] == 2 and net._function("f", "game")["best_score"] == 40
+
+    # 4b. If the synced progress changes the score so it no longer beats best, it is not recorded.
+    touch_instructions("edit that worsens score")
+    scores = iter([DiffResult(10, 1000, [], False), DiffResult(45, 1000, [], False)])
+    monkeypatch.setattr(net, "_compile", lambda *_: SimpleNamespace(ok=True, obj=object(), log=""))
+    monkeypatch.setattr("decompnet.scoring.diff", lambda *_: next(scores))
+    assert net.permuter._score(agent, proj, fn, "worse_after_sync", 40, None) == 45
     assert net._function("f", "game")["best_score"] == 40
+
+    # 4c. For a harmless edit (instructions only), re-compiling inside judging() still succeeds and records the match.
+    touch_instructions("external contributor edit")
+    compiles[0] = 0
+
+    def succeed_compile(*_):
+        compiles[0] += 1
+        return SimpleNamespace(ok=True, obj=object(), log="")
+
+    monkeypatch.setattr(net, "_compile", succeed_compile)
+    monkeypatch.setattr("decompnet.scoring.diff", lambda *_: DiffResult(0, 1000, [], True))
+    assert net.permuter._score(agent, proj, fn, "matched_after_sync", 40, None) == 0
+    assert compiles[0] == 2
+    fresh = net._function("f", "game")
+    assert fresh["status"] == "matched" and fresh["best_score"] == 0 and fresh["matched_source"] == "matched_after_sync"
 
 
 # ---------------------------------------------------------------------------
@@ -212,7 +247,7 @@ def _compile_rig(tmp_path, monkeypatch):
             percent = 80
         return SimpleNamespace(match_percent=percent, matched=percent == 100,
                                unit_scores={"work": percent, "neighbor": 100}, literals=[],
-                               render=lambda: "synthetic diff")
+                               rows=[], render=lambda: "synthetic diff")
 
     def attempt(agent, slug, name, source):
         state.placements.append(source)
@@ -477,6 +512,34 @@ def test_fork_try_compiler_and_search_flags_emit_compiler_event_and_clear_cooldo
     assert len(events) == 2 and "/Oy-" in events[-1]["detail"]
     assert net._generation.get(pid, 0) > gen_before
     assert net.claim_row(agent2, "proj")["name"] == "fn_a"
+
+
+def test_fork_compiler_and_flag_switch_still_bump_generation_if_commit_raises(tmp_path, monkeypatch):
+    net, pid, state = _fork_compiler_rig(tmp_path, monkeypatch)
+    agent, _ = net.local_agent("helper")
+
+    def boom(*_args, **_kwargs):
+        raise NetworkError("git commit failed")
+
+    monkeypatch.setattr(net.forks, "_commit", boom)
+
+    # try_compiler: kept is already set when _commit raises, so the new compiler stays and generation must bump.
+    gen_before = net._generation.get(pid, 0)
+    state.match_when = ("compiler", "cc-2")
+    with pytest.raises(NetworkError, match="git commit failed"):
+        net.forks.try_compiler(agent, "proj", "fn_b", "cc-2", source="void fn_b(void) {}")
+    assert state.compiler == "cc-2"
+    assert net._generation.get(pid, 0) > gen_before
+    assert net.store.all("SELECT * FROM events WHERE project_id=? AND kind='compiler'", pid) == []
+
+    # search_flags: same ordering guarantee when _commit raises after switching flags.
+    gen_before = net._generation.get(pid, 0)
+    state.match_when = ("flags", ("/O2", "/Oy-"))
+    with pytest.raises(NetworkError, match="git commit failed"):
+        net.forks.search_flags(agent, "proj", "fn_b", source="void fn_b(void) {}")
+    assert state.flags == ["/O2", "/Oy-"]
+    assert net._generation.get(pid, 0) > gen_before
+    assert net.store.all("SELECT * FROM events WHERE project_id=? AND kind='compiler'", pid) == []
 
 
 def test_fork_similar_queries_only_top_ranked_rows_not_whole_table(tmp_path):

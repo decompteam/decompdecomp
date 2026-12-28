@@ -3993,10 +3993,11 @@ class ForkEngine:
                             return f"{c}: {res['text']}\nThat's {unit.source}'s own compiler: nothing to switch."
                         if res["matched"]:
                             kept = c
+                            self.net.bump_generation(proj["id"])  # (earlier compiles of the file aren't repeats)
                             self._commit(proj, fp.save([]), rel, f"Build {unit.source} with {c}\n\n{fn['name']} matches with "
                                                         f"it (found by {agent.name} with decompdecomp).")
                             with self.net.store.tx() as db:
-                                # Also bumps generation (GENERATION_EVENTS) and clears model-family release cooldowns.
+                                # Clears model-family release cooldowns (and records the compiler switch in the feed).
                                 self.net._event(db, proj["id"], agent.id, "compiler", f"{unit.source}: {c}")
                             self.net.filecompilers.tried(slug, unit.source, c)  # (the range checks around it)
                             return f"{c}: {res['text']}\n{unit.source} is built with {c} from now on."
@@ -4069,10 +4070,11 @@ class ForkEngine:
                             return f"{res['text']}\nThat's with {unit.source}'s own flags: nothing to change."
                         if res["matched"]:
                             kept = variant
+                            self.net.bump_generation(proj["id"])  # (earlier compiles of the file aren't repeats)
                             self._commit(proj, fp.save([]), rel, f"Build {unit.source} with {shown(variant)}\n\n{fn['name']} "
                                                         f"matches with them (found by {agent.name} with decompdecomp).")
                             with self.net.store.tx() as db:
-                                # Also bumps generation (GENERATION_EVENTS) and clears model-family release cooldowns.
+                                # Clears model-family release cooldowns (and records the flag switch in the feed).
                                 self.net._event(db, proj["id"], agent.id, "compiler", f"{unit.source}: {shown(variant)}")
                             return f"{shown(variant)}: {res['text']}\n{unit.source} is built with them from now on."
                         why = "breaks the file's matched functions" if res.get("broken") else \
@@ -4547,14 +4549,10 @@ class ForkEngine:
         pid = proj["id"]
         objdiff_path = fp.root / "objdiff.json"
         mtime = objdiff_path.stat().st_mtime_ns if objdiff_path.exists() else 0
-        cache = getattr(self, "_data_idx", None)
-        if not isinstance(cache, OrderedDict):
-            cache = self._data_idx = OrderedDict()
-        lock = getattr(self, "_data_idx_lock", None)
-        with lock if lock is not None else nullcontext():
-            cached = cache.get(pid)
+        with self._data_idx_lock:
+            cached = self._data_idx.get(pid)
             if cached is not None and cached[0] == mtime:
-                cache.move_to_end(pid)
+                self._data_idx.move_to_end(pid)
                 return cached[1]
         index: dict[str, list[str]] = defaultdict(list)
         for unit in fp.units():
@@ -4569,11 +4567,11 @@ class ForkEngine:
             except Exception:
                 continue
         built = dict(index)
-        with lock if lock is not None else nullcontext():
-            cache[pid] = (mtime, built)
-            cache.move_to_end(pid)
-            while len(cache) > DATA_INDEX_PROJECTS:
-                cache.popitem(last=False)
+        with self._data_idx_lock:
+            self._data_idx[pid] = (mtime, built)
+            self._data_idx.move_to_end(pid)
+            while len(self._data_idx) > DATA_INDEX_PROJECTS:
+                self._data_idx.popitem(last=False)
         return built
 
     @staticmethod

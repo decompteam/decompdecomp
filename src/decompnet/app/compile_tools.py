@@ -31,7 +31,6 @@ HASH_CACHE_MAX = 16_384  # cached per-file input digests across projects
 RACY_NS = 2_000_000_000
 _hash_lock = threading.Lock()
 _hash_cache: OrderedDict[tuple[str, bool], tuple[int, int, int, bytes]] = OrderedDict()
-_batch = threading.local()
 # What the app writes into .decomp.wtf.json on its own (Check again's verdict and time, a PC game's analysis level and
 # Ghidra version): none of it selects a compiler or flag, and a revision must not go stale when it changes
 MANIFEST_BOOKKEEPING = frozenset({'rebuild', 'analysis', 'tools'})
@@ -276,8 +275,9 @@ def _score_diff(engine, proj, fp, unit, fn, diff):
         return {'text': 'Rejected: linked game differs.', 'score': None, 'matched': False}
     if diff.match_percent is None:
         return {'text': 'The compiled object does not define this function.', 'score': None, 'matched': False}
-    from .forkengine import scaled
+    from .forkengine import scaled, with_constant_values
 
+    diff.rows = with_constant_values(diff.rows, consoles.get(fp.platform), fp)
     score = max(1, len(diff.literals)) if diff.literals else scaled(diff.match_percent, fn['n_insns'])
     return {'text': f'{percent_text(diff.match_percent)} (score {score})\n' + diff.render(),
             'score': score, 'matched': diff.matched}
@@ -313,94 +313,74 @@ def _restore_unit(engine, proj, fp, unit, path, raw):
 
 @contextmanager
 def _trial_batch(engine, agent, slug, function, source, candidates):
-    """Build and diff the baseline once for a try_recipes batch, then restore and rebuild once at the end.
-    Each recipe still enters preview() so all candidate validation and test hooks stay intact."""
+    """Build and diff the baseline once for a batch of candidates, yielding (baseline_result, evaluate),
+    then restore the original file and rebuild once on exit if anything was written."""
     from .forkengine import _CHEAT, _strip_comments
 
     proj, fp, _ = engine.work(slug)
     fn = engine._fn(slug, function)
-    definition(engine, fn, source)
-    if _CHEAT.search(_strip_comments(source)):
-        raise NetworkError('Inline assembly and binary includes are not allowed.')
+    for src in (([source] if source is not None else []) + list(candidates)):
+        definition(engine, fn, src)
+        if _CHEAT.search(_strip_comments(src)):
+            raise NetworkError('Inline assembly and binary includes are not allowed.')
     unit = fp.unit(fn['unit'])
     symbol = engine._meta(fn).get('symbol') or fn['name']
     names = engine._names(engine._meta(fn), fn)
     _claim(engine, agent, fn)
-    _, _, path, before = engine._place(proj, fp, unit, fn, source, names)
+    _, first_after, path, before = engine._place(proj, fp, unit, fn,
+                                                 source if source is not None else candidates[0], names)
     raw = path.read_bytes()
     ok, log = _fresh_build(engine, proj, fp, unit)
     if not ok:
-        yield {'text': 'Baseline build failed; no trial applied.\n' + log[-1500:], 'score': None, 'matched': False}
+        yield {'text': 'Baseline build failed; no trial applied.\n' + log[-1500:], 'score': None, 'matched': False}, None
         return
     try:
         baseline = fp.diff(unit, symbol)
     except (ObjdiffError, ForkError) as exc:
-        yield {'text': f'Baseline comparison failed: {exc}', 'score': None, 'matched': False}
+        yield {'text': f'Baseline comparison failed: {exc}', 'score': None, 'matched': False}, None
         return
-    baseline_result = _score_diff(engine, proj, fp, unit, fn, baseline)
-    if baseline_result['score'] is None:
-        yield baseline_result
-        return
+    if source is not None:
+        baseline_result = _score_diff(engine, proj, fp, unit, fn, baseline)
+        parked = first_after != before  # in an #if the build leaves out: placed, it goes where the build sees it
+        if baseline_result['score'] is None and not parked:
+            yield baseline_result, None
+            return
+    else:
+        baseline_result, parked = None, False
     held = engine._held(proj, unit.name, before)
     protected = {n for n, pct in baseline.unit_scores.items() if pct is not None and pct >= 100 and n not in held}
-    # Place every recipe against the untouched original file before any candidate overwrites it.
-    placed = {cand: engine._place(proj, fp, unit, fn, cand, names)[1] for cand in candidates}
-    session = {'engine': engine, 'slug': slug, 'function': function, 'proj': proj, 'fp': fp, 'unit': unit,
-               'fn': fn, 'symbol': symbol, 'names': names, 'path': path, 'raw': raw, 'baseline': baseline,
-               'protected': protected, 'placed': placed, 'written': False}
-    previous = getattr(_batch, 'active', None)
-    _batch.active = session
+    # Place every candidate against the untouched original file before anything overwrites it.
+    if source is None:
+        placed = {candidates[0]: first_after,
+                  **{cand: engine._place(proj, fp, unit, fn, cand, names)[1] for cand in candidates[1:]}}
+    else:
+        placed = {cand: engine._place(proj, fp, unit, fn, cand, names)[1] for cand in candidates}
+    written = False
+
+    def mark_written():
+        nonlocal written
+        written = True
+
+    def evaluate(cand_source):
+        return _evaluate_candidate(engine, agent, proj, fp, unit, fn, symbol, path, placed[cand_source],
+                                   baseline, protected, on_write=mark_written)
+
     try:
-        yield baseline_result
+        if parked:
+            baseline_result = _evaluate_candidate(engine, agent, proj, fp, unit, fn, symbol, path, first_after,
+                                                  baseline, protected, on_write=mark_written)
+        yield baseline_result, evaluate
     finally:
-        _batch.active = previous
-        if session['written']:
+        if written:
             _restore_unit(engine, proj, fp, unit, path, raw)
 
 
 def preview(engine, agent, slug, function, source):
     """Measure without bookkeeping or publication, restoring source and outputs on every exit."""
-    from .forkengine import _CHEAT, _strip_comments
-
-    active = getattr(_batch, 'active', None)
-    if active is not None and active['engine'] is engine and active['slug'] == slug and active['function'] == function:
-        fn = active['fn']
-        definition(engine, fn, source)
-        if _CHEAT.search(_strip_comments(source)):
-            raise NetworkError('Inline assembly and binary includes are not allowed.')
-        after = active['placed'].get(source)
-        if after is None:
-            active['path'].write_bytes(active['raw'])
-            _, after, _, _ = engine._place(active['proj'], active['fp'], active['unit'], fn, source, active['names'])
-        return _evaluate_candidate(engine, agent, active['proj'], active['fp'], active['unit'], fn, active['symbol'],
-                                   active['path'], after, active['baseline'], active['protected'],
-                                   on_write=lambda: active.__setitem__('written', True))
-
-    proj, fp, _ = engine.work(slug)
-    fn = engine._fn(slug, function)
-    definition(engine, fn, source)
-    if _CHEAT.search(_strip_comments(source)):
-        raise NetworkError('Inline assembly and binary includes are not allowed.')
-    unit = fp.unit(fn['unit'])
-    symbol = engine._meta(fn).get('symbol') or fn['name']
-    with _locked(engine, slug, function):
-        _claim(engine, agent, fn)
-        _, after, path, before = engine._place(proj, fp, unit, fn, source,
-                                                engine._names(engine._meta(fn), fn))
-        raw = path.read_bytes()
-        ok, log = _fresh_build(engine, proj, fp, unit)
-        if not ok:
-            return {'text': 'Baseline build failed; no trial applied.\n' + log[-1500:], 'score': None, 'matched': False}
-        try:
-            baseline = fp.diff(unit, symbol)
-        except (ObjdiffError, ForkError) as exc:
-            return {"text": f"Baseline comparison failed: {exc}", "score": None, "matched": False}
-        held = engine._held(proj, unit.name, before)
-        protected = {n for n, pct in baseline.unit_scores.items() if pct is not None and pct >= 100 and n not in held}
-        try:
-            return _evaluate_candidate(engine, agent, proj, fp, unit, fn, symbol, path, after, baseline, protected)
-        finally:
-            _restore_unit(engine, proj, fp, unit, path, raw)
+    with _locked(engine, slug, function), _trial_batch(engine, agent, slug, function, None, [source]) as (baseline, evaluate):
+        if evaluate is None:
+            return baseline
+        return evaluate(source)
 
 
 def _compact(result, preview_only=False):
@@ -479,12 +459,12 @@ def try_recipes(net, agent, slug, function, revision, recipes, apply=False):
         _claim(engine, agent, fn)
         if (over := _hold(net, agent, fn, function, slug)):
             return over
-        with _trial_batch(engine, agent, slug, function, source, [cand for _, cand in variants]) as baseline:
-            judged = baseline['score'] is not None
+        with _trial_batch(engine, agent, slug, function, source, [cand for _, cand in variants]) as (baseline, evaluate):
+            judged = evaluate is not None and baseline['score'] is not None
             best, winner = baseline['score'], None
             rows = ['Baseline: ' + _compact(baseline, True)]
             for name, candidate in variants if judged else ():
-                result = preview(engine, agent, slug, function, candidate)
+                result = evaluate(candidate)
                 rows.append(name + ': ' + _compact(result, True))
                 if result['score'] is not None and result['score'] < best:
                     best, winner = result['score'], (name, candidate)
