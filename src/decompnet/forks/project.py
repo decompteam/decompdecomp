@@ -151,6 +151,95 @@ def _project_title(root: Path, manifest: dict | None, version: str | None, scrat
     return root.name
 
 
+def _validate_manifest(data: object) -> dict:
+    """Validate the shape of `.decomp.wtf.json` so malformed fields raise ValueError instead of AttributeError/TypeError."""
+    if not isinstance(data, dict):
+        raise ValueError("it isn't a JSON object")
+    for key in ("created", "platform", "version", "compiler", "title", "scope"):
+        val = data.get(key)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"'{key}' must be a string")
+    game = data.get("game")
+    if game is not None:
+        if not isinstance(game, dict):
+            raise ValueError("'game' must be a JSON object")
+        for key in ("path", "what", "sha1", "help"):
+            val = game.get(key)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"'game.{key}' must be a string")
+    setup = data.get("setup")
+    if setup is not None:
+        if not isinstance(setup, list) or not all(
+            isinstance(cmd, list) and all(isinstance(arg, str) for arg in cmd) for cmd in setup
+        ):
+            raise ValueError("'setup' must be a list of command lists")
+    return data
+
+
+def _validate_objdiff(data: object) -> dict:
+    """Validate the shape of `objdiff.json` so malformed fields raise ValueError instead of AttributeError/TypeError."""
+    if not isinstance(data, dict):
+        raise ValueError("it isn't a JSON object")
+    for key in ("target_dir", "base_dir", "custom_make"):
+        val = data.get(key)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"'{key}' must be a string")
+    for key in ("units", "objects"):
+        raw = data.get(key)
+        if raw is None:
+            continue
+        if not isinstance(raw, list):
+            raise ValueError(f"'{key}' must be a JSON list")
+        for unit in raw:
+            if not isinstance(unit, dict):
+                raise ValueError(f"entries in '{key}' must be JSON objects")
+            meta = unit.get("metadata")
+            if meta is not None:
+                if not isinstance(meta, dict):
+                    raise ValueError("unit 'metadata' must be a JSON object")
+                src = meta.get("source_path")
+                if src is not None and not isinstance(src, str):
+                    raise ValueError("unit 'metadata.source_path' must be a string")
+            for field in ("name", "path", "target_path", "base_path"):
+                val = unit.get(field)
+                if val is not None and not isinstance(val, str):
+                    raise ValueError(f"unit '{field}' must be a string")
+    return data
+
+
+def _objdiff_version(cfg: dict | None, known: list[str] | set[str]) -> str | None:
+    """Which known build version objdiff.json was generated for (from its build/<version>/ paths), or None."""
+    if not isinstance(cfg, dict) or not known:
+        return None
+    known_set = set(known)
+    paths: list[str] = []
+    for key in ("target_dir", "base_dir"):
+        val = cfg.get(key)
+        if isinstance(val, str):
+            paths.append(val)
+    raw_units = cfg.get("units") or cfg.get("objects")
+    if isinstance(raw_units, list):
+        for unit in raw_units:
+            if not isinstance(unit, dict):
+                continue
+            for key in ("target_path", "base_path"):
+                val = unit.get(key)
+                if isinstance(val, str):
+                    paths.append(val)
+            rel = unit.get("path")
+            if isinstance(rel, str):
+                for key in ("target_dir", "base_dir"):
+                    base = cfg.get(key)
+                    if isinstance(base, str):
+                        paths.append(f"{base}/{rel}")
+    for raw in paths:
+        parts = [p for p in re.split(r"[\\/]+", raw.strip()) if p and p != "."]
+        for idx, part in enumerate(parts[:-1]):
+            if part == "build" and parts[idx + 1] in known_set:
+                return parts[idx + 1]
+    return None
+
+
 class ForkError(NetworkError):
     """Shown to the user or agent as is."""
 
@@ -204,6 +293,9 @@ _CHECK = re.compile(r"^build (\S+[/\\]ok): check\b")  # dtk-template writes buil
 # build.ninja's top-level variables (`PY = /path/python`) and rules' commands (`  command = /path/tool ...`): the
 # program each runs first (build_problem)
 _NINJA_PROGRAM = re.compile(r"^(?:([A-Za-z_][\w.-]*)|\s+command)\s*=\s*(.*)$")
+# An absolute program path in build.ninja: POSIX `/dir/...` or Windows drive `C:\...` / `C:/...` (never an MSVC flag
+# like `/O2` or `/DNDEBUG`).
+_ABSOLUTE_PROGRAM = re.compile(r"^(?:/[^/\s]+/|[A-Za-z]:[\\/][^\\/\s])")
 # a line ending in an odd number of $ goes on, on the next line ($$ before it is a dollar): _ninja_lines
 _NINJA_CONTINUED = re.compile(r"(?<!\$)(?:\$\$)*\$$")
 # ninja's escapes for a space, a colon and a dollar ($PY and ${cc} are variables, left as they are)
@@ -802,7 +894,8 @@ class ForkProject:
             except (OSError, ValueError):
                 cfg = None
             if isinstance(cfg, dict):
-                for unit in cfg.get("units") or cfg.get("objects") or []:
+                raw_units = cfg.get("units") or cfg.get("objects")
+                for unit in raw_units if isinstance(raw_units, list) else ():
                     scratch = unit.get("scratch") if isinstance(unit, dict) else None
                     val = scratch.get("platform") if isinstance(scratch, dict) else None
                     if isinstance(val, str) and val.strip():
@@ -826,9 +919,7 @@ class ForkProject:
         manifest_path = root / ".decomp.wtf.json"
         if manifest_path.is_file():
             try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                if not isinstance(manifest, dict):
-                    raise ValueError("it isn't a JSON object")
+                manifest = _validate_manifest(json.loads(manifest_path.read_text(encoding="utf-8")))
             except (OSError, ValueError) as e:
                 raise ForkError(
                     f"the project's .decomp.wtf.json can't be read ({e}). "
@@ -838,9 +929,7 @@ class ForkProject:
         objdiff_path = root / "objdiff.json"
         if objdiff_path.is_file():
             try:
-                objdiff_cfg = json.loads(objdiff_path.read_text(encoding="utf-8"))
-                if not isinstance(objdiff_cfg, dict):
-                    raise ValueError("it isn't a JSON object")
+                objdiff_cfg = _validate_objdiff(json.loads(objdiff_path.read_text(encoding="utf-8")))
             except (OSError, ValueError) as e:
                 raise ForkError(
                     f"the project's objdiff.json can't be read ({e}). Fix or regenerate it, then try again"
@@ -857,7 +946,10 @@ class ForkProject:
         platform = fp.detect_platform()
         console = consoles.get(platform)
         versions = fp.versions()
-        version = (manifest or {}).get("version") or (versions[0] if versions else fp.default_game_version())
+        known_versions = versions or list(fp.fork_game_versions())
+        version = ((manifest or {}).get("version")
+                   or _objdiff_version(objdiff_cfg, known_versions)
+                   or (versions[0] if versions else fp.default_game_version()))
         compiler = (manifest or {}).get("compiler")
         game_info = (manifest or {}).get("game")
         program_sha1 = game_info.get("sha1") if scratch and isinstance(game_info, dict) else None
@@ -922,10 +1014,17 @@ class ForkProject:
                   "help": "This project has its own setup. Follow its README in a terminal, in the project folder; "
                           "once its build has produced objdiff.json, click Check again."}
         if kind == "manifest":
-            g = self.manifest.get("game", {})
-            path = self._inside(g.get("path", ""))
-            return {"what": g.get("what", "your copy of the game"), "path": path, "sha1": g.get("sha1"),
-                    "help": g.get("help", ""), "auto": path is not None}
+            try:
+                manifest = _validate_manifest(self.manifest)
+            except ValueError as e:
+                raise ForkError(
+                    f"the project's .decomp.wtf.json can't be read ({e}). "
+                    "If a git merge left conflicts in it, resolve them, then try again"
+                ) from None
+            g = manifest.get("game") or {}
+            path = self._inside(g.get("path") or "")
+            return {"what": g.get("what") or "your copy of the game", "path": path, "sha1": g.get("sha1"),
+                    "help": g.get("help") or "", "auto": path is not None}
         if kind == "dtk":
             v = version or (self.versions()[0] if self.versions() else "")
             return {"what": "your copy of the game's disc (ISO, GCM, RVZ, WIA, WBFS, CISO, NFS or GCZ)",
@@ -1255,8 +1354,7 @@ class ForkProject:
             if m is None:
                 continue
             prog = _command_program(m.group(2))
-            # (a folder path, /home/...: not an MSVC flag like /O2 or /DNDEBUG)
-            if re.match(r"^/[^/\s]+/", prog) and prog not in missing and not Path(prog).exists():
+            if _ABSOLUTE_PROGRAM.match(prog) and prog not in missing and not Path(prog).exists():
                 missing.append(prog)
         if missing:
             return (f"build.ninja runs {', '.join(missing[:3])}, which {'is' if len(missing) == 1 else 'are'} not on "
@@ -1310,6 +1408,12 @@ class ForkProject:
         return self._config_entry()[1]
 
     def _units_of(self, cfg: dict) -> list[Unit]:
+        try:
+            cfg = _validate_objdiff(cfg)
+        except ValueError as e:
+            raise ForkError(
+                f"the project's objdiff.json can't be read ({e}). Fix or regenerate it, then try again"
+            ) from None
         tdir, bdir = cfg.get("target_dir"), cfg.get("base_dir")
         out = []
         for u in cfg.get("units") or cfg.get("objects") or []:

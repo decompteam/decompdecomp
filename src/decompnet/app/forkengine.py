@@ -64,6 +64,7 @@ from ..network import (
 from ..rom import RomError
 from ..scoring import percent_text
 from ..textedit import replace_once
+from .saves import _existing_project_at
 
 _REPO = re.compile(r"^(https://(github\.com|gitlab\.com|codeberg\.org|git\.[\w.-]+)/[\w.-]+/[\w.-]+?)(\.git)?/?$")
 # What a failed import's config/ folder is kept of: the text the app and its tools write there, never the game's bytes.
@@ -898,29 +899,22 @@ class ForkEngine:
         log(f"cloned into {dest} ({kind} project)")
         return slug
 
-    def _free_slug(self, base: str) -> str:
-        slug, n = base, 2
-        while self.net.store.one("SELECT 1 FROM projects WHERE slug=?", slug) or (self.net.workspace / slug).exists():
-            slug, n = f"{base}-{n}", n + 1
-        return slug
-
-    def _free_slug_for(self, base: str, root: Path) -> str:
-        """A slug not taken in the database or by another folder in the workspace: this folder itself keeps its name."""
-        target = root.resolve()
+    def _free_slug(self, base: str, root: Path | None = None) -> str:
+        """A slug not taken in the database or by another folder in the workspace; when re-opening `root` in place,
+        its own folder in the workspace keeps its name."""
+        target = root.resolve() if root is not None else None
         slug, n = base, 2
         while True:
-            if self.net.store.one("SELECT 1 FROM projects WHERE slug=?", slug):
-                slug, n = f"{base}-{n}", n + 1
-                continue
-            candidate = self.net.workspace / slug
-            try:
-                if candidate.exists() and candidate.resolve() != target:
-                    slug, n = f"{base}-{n}", n + 1
-                    continue
-            except OSError:
-                slug, n = f"{base}-{n}", n + 1
-                continue
-            return slug
+            taken = bool(self.net.store.one("SELECT 1 FROM projects WHERE slug=?", slug))
+            if not taken:
+                candidate = self.net.workspace / slug
+                try:
+                    taken = candidate.exists() and (target is None or candidate.resolve() != target)
+                except OSError:
+                    taken = True
+            if not taken:
+                return slug
+            slug, n = f"{base}-{n}", n + 1
 
     def _register(self, slug: str, title: str, description: str, root: Path, cfg: dict, event: str) -> None:
         with self.net.store.tx() as db:
@@ -941,17 +935,11 @@ class ForkEngine:
         info = ForkProject.detect(root)
         if info is None:
             raise NetworkError(f"{folder} isn't a decompdecomp project folder (no objdiff.json or .decomp.wtf.json)")
-        for row in self.net.store.all("SELECT slug, name, root FROM projects"):
-            if not row["root"]:
-                continue
-            try:
-                if Path(row["root"]).resolve() == root:
-                    raise NetworkError(
-                        f"This folder is already open in decompdecomp as {row['name']} ({row['slug']}). "
-                        "Open that project from the sidebar instead."
-                    )
-            except OSError:
-                continue
+        if (existing := _existing_project_at(self.net, root)) is not None:
+            raise NetworkError(
+                f"This folder is already open in decompdecomp as {existing['name']} ({existing['slug']}). "
+                "Open that project from the sidebar instead."
+            )
         getattr(log, "check_cancel", lambda: None)()
         fp = ForkProject(root, info["platform"])
         scratch = info["origin"] == "scratch"
@@ -960,7 +948,7 @@ class ForkEngine:
             ok, out = fp.git("config", "--get", "remote.origin.url")
             if ok and (m := _REPO.match(out.strip())):
                 repo_url = m.group(1)
-        slug = self._free_slug_for(_slug(root.name), root)
+        slug = self._free_slug(_slug(root.name), root)
         cfg = {
             "kind": "fork",
             "origin": "scratch" if scratch else None,
@@ -1007,7 +995,8 @@ class ForkEngine:
                 if not ok:
                     log(f"configure step failed (continuing with existing objects): {_tail(tail, 4)}")
             getattr(log, "check_cancel", lambda: None)()
-            measures = self.check(slug, log=log, build=False)
+            # Skip linking on open so re-opening an existing folder never edits configure.py or commits on the user's branch.
+            measures = self.check(slug, log=log, build=False, link=False)
             return {
                 "slug": slug,
                 "kind": "project",
@@ -1482,11 +1471,12 @@ class ForkEngine:
         return {"slug": slug, "functions": agg["n"], "matched": agg["m"],
                 "said": said or "the new analysis changed nothing (or was taken back: the project's feed says why)"}
 
-    def check(self, slug: str, log=print, build: bool = False) -> dict:
+    def check(self, slug: str, log=print, build: bool = False, link: bool = True) -> dict:
         """After a manual setup (or to refresh): pick the project up once it has an objdiff.json. `build` (the
         project page's Re-measure and Check again): its build runs first, so sources changed outside decompdecomp (a
         rollback, an editor) are measured as they are; a measure reads build/ as it is, and a rolled-back Xbox game
-        measured its broken build again and again."""
+        measured its broken build again and again. `link`: false when re-opening an existing project folder in place,
+        so opening never modifies configure.py or commits on the user's current branch."""
         proj, fp, cfg = self.work(slug)
         if not (fp.root / "objdiff.json").exists():
             raise NetworkError("no objdiff.json yet. The project's build creates it (often `python configure.py` "
@@ -1500,7 +1490,7 @@ class ForkEngine:
 
         cfg["ready"] = True
         self._update_cfg(proj, prepare_check)
-        if fp.linkable() and self._link_trial_path(fp).is_file():
+        if link and fp.linkable() and self._link_trial_path(fp).is_file():
             with self._tree(proj).exclusive(), self._build_locks[proj["id"]]:
                 if self._restore_link_trial(fp):
                     log("restored configure.py from an interrupted link trial")
@@ -1514,7 +1504,7 @@ class ForkEngine:
             measures = self.sync(slug, log=log, rep=rep, broken=fp.failed_units(failed))
         else:
             measures = self.sync(slug, log=log)
-        if fp.linkable():
+        if link and fp.linkable():
             self.link_soon(slug)  # files that are finished but not linked yet (in the project as it came, too)
         return measures
 

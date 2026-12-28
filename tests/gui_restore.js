@@ -123,6 +123,41 @@ async function main() {
   assert.equal(elements.rsGo.disabled, true);
   assert.match(elements.rsInfo.innerHTML, /already open/);
 
+  // Re-picking the same path after fixing an inspect error (or clearing a warning) must re-inspect rather than
+  // keeping the stale error.
+  inspectMap["/decomp/fixable"] = new Error("the project's objdiff.json can't be read");
+  elements.rsSource.value = "/decomp/fixable";
+  elements.rsSource.oninput({ isTrusted: false });
+  await tick();
+  assert.match(elements.rsInfo.innerHTML, /objdiff\.json can&#39;t be read/);
+  assert.equal(elements.rsGo.disabled, true);
+  inspectMap["/decomp/fixable"] = {
+    kind: "project", needs_rom: false, folder: "/decomp/fixable", title: "Fixed Project",
+    origin: "scratch", platform: "gc", platform_name: "GameCube", has_objdiff: false, units: 0,
+    error: null, warning: "No objdiff.json in this folder yet.",
+  };
+  elements.rsSource.oninput({ isTrusted: false });
+  await tick();
+  assert.match(elements.rsInfo.innerHTML, /Fixed Project/);
+  assert.match(elements.rsInfo.innerHTML, /No objdiff\.json/);
+  assert.equal(elements.rsGo.disabled, false);
+  // Picking the same path again via Choose… refreshes even when the earlier check had no error.
+  inspectMap["/decomp/fixable"] = {
+    kind: "project", needs_rom: false, folder: "/decomp/fixable", title: "Fixed Project",
+    origin: "scratch", platform: "gc", platform_name: "GameCube", has_objdiff: true, units: 5,
+    error: null, warning: null,
+  };
+  elements.rsSource.oninput({ isTrusted: false });
+  await tick();
+  assert.doesNotMatch(elements.rsInfo.innerHTML, /No objdiff\.json/);
+  assert.match(elements.rsInfo.innerHTML, />5</);
+  // A plain blur/change after a clean inspection skips a redundant re-fetch so clicking Open stays enabled.
+  const inspectCountBeforeBlur = requests.filter(([url]) => url === "/api/saves/inspect").length;
+  elements.rsSource.onchange();
+  await tick();
+  assert.equal(requests.filter(([url]) => url === "/api/saves/inspect").length, inspectCountBeforeBlur);
+  assert.equal(elements.rsGo.disabled, false);
+
   elements.rsSource.value = "/decomp/main-dol";
   elements.rsSource.oninput();
   await tick();

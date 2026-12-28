@@ -514,19 +514,36 @@ def _render_partial(net, proj, folder: Path, names: list[str], *, headers: bool 
 
 def _save_best(net, proj, folder: Path) -> dict:
     """A project-mode game's save: each open function's closest attempt as best/<function>.c, with how close it is,
-    who wrote it and its source file in a comment at its top. Its matched C is in the project's own files."""
+    who wrote it and its source file in a comment at its top. Its matched C is in the project's own files.
+
+    When a project folder is re-opened after decomp.db was lost (#400), the new database has no saved best attempts
+    yet, so existing files in best/ for functions that are still open and have no best attempt in the database are
+    kept rather than deleted; matched functions and superseded attempts still clean up or update as usual."""
     names = {r["id"]: r["name"] for r in net.store.all("SELECT id, name FROM agents")}
-    rows = net.store.all("SELECT name, unit, n_insns, best_source, best_score, best_agent_id, meta FROM functions WHERE "
-                         "project_id=? AND status='open' AND size > 0 AND best_source IS NOT NULL "
-                         "AND best_score IS NOT NULL ORDER BY unit, name", proj["id"])
+    open_rows = net.store.all(
+        "SELECT name, unit, n_insns, best_source, best_score, best_agent_id, meta FROM functions WHERE "
+        "project_id=? AND status='open' AND size > 0 ORDER BY unit, name", proj["id"])
     folder.mkdir(parents=True, exist_ok=True)
+    best_dir = folder / "best"
+    if best_dir.is_symlink():
+        raise NetworkError("Progress paths cannot use symbolic links. Replace the link and try again.")
+    prior = {}
+    for path in best_dir.glob("*.c"):
+        if path.is_symlink() or not path.is_file():
+            raise NetworkError("Progress files must be regular files. Replace the conflicting path and try again.")
+        prior[path.relative_to(folder).as_posix()] = path.read_text(encoding="utf-8")
     files = {}
-    for r in rows:
-        pct = 100 * (1 - r["best_score"] / max(1, (r["n_insns"] or 1) * 100))
-        source = json.loads(r["meta"] or "{}").get("source") or r["unit"]
-        files[f"best/{_source_file(r['name'])}"] = (
-            f"/* {r['name']}: the closest attempt so far, {percent_text(pct)} match, by "
-            f"{names.get(r['best_agent_id'], '?')}; it belongs in {source} */\n\n" + r["best_source"].strip() + "\n")
+    for r in open_rows:
+        rel = f"best/{_source_file(r['name'])}"
+        if r["best_source"] and r["best_score"] is not None:
+            pct = 100 * (1 - r["best_score"] / max(1, (r["n_insns"] or 1) * 100))
+            source = json.loads(r["meta"] or "{}").get("source") or r["unit"]
+            files[rel] = (
+                f"/* {r['name']}: the closest attempt so far, {percent_text(pct)} match, by "
+                f"{names.get(r['best_agent_id'], '?')}; it belongs in {source} */\n\n"
+                + r["best_source"].strip() + "\n")
+        elif rel in prior:
+            files[rel] = prior[rel]
     readme = f"""# {proj['name']}: the closest attempts so far
 
 Saved by [decompdecomp](https://github.com/decompteam/decompdecomp). Each file in `best/` is the closest C an agent wrote
@@ -536,18 +553,10 @@ who wrote it and which source file it belongs in. They compile, but they're not 
 The matched functions aren't here: they're in the project's own source files (and its git history), where every
 match was judged byte for byte. No game data is in this folder.
 """
-    save_readme.update(net, proj, folder, readme, len(rows))
-    best_dir = folder / "best"
-    if best_dir.is_symlink():
-        raise NetworkError("Progress paths cannot use symbolic links. Replace the link and try again.")
-    prior = {}
-    for path in best_dir.glob("*.c"):
-        if path.is_symlink() or not path.is_file():
-            raise NetworkError("Progress files must be regular files. Replace the conflicting path and try again.")
-        prior[path.relative_to(folder).as_posix()] = path.read_text(encoding="utf-8")
+    save_readme.update(net, proj, folder, readme, len(files))
     if not _publish(folder, files, prior):
         raise NetworkError("The save folder changed while it was being written. Save again after the change finishes.")
-    return {"folder": str(folder), "matched": 0, "best": len(rows)}
+    return {"folder": str(folder), "matched": 0, "best": len(files)}
 
 
 REMOTE_PREFIXES = ("https://", "git@", "ssh://")
@@ -615,6 +624,27 @@ def _not_a_save_error(source: str, folder: Path, *, local: bool) -> NetworkError
     )
 
 
+def _validate_rom_manifest(data: object) -> dict:
+    """Validate the top-level fields read from a ROM save's manifest before touching them."""
+    if not isinstance(data, dict):
+        raise ValueError("it isn't a JSON object")
+    if data.get("functions") is not None and not isinstance(data["functions"], dict):
+        raise ValueError("'functions' must be a JSON object")
+    game = data.get("game")
+    if game is not None:
+        if not isinstance(game, dict):
+            raise ValueError("'game' must be a JSON object")
+        for key in ("sha1", "file"):
+            val = game.get(key)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"'game.{key}' must be a string")
+    for key in ("platform", "title"):
+        val = data.get(key)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"'{key}' must be a string")
+    return data
+
+
 def inspect_save(net, source: str) -> dict:
     """Inspect a saved ROM project (folder or git address) or an existing project-mode folder on disk (#400).
 
@@ -636,9 +666,7 @@ def inspect_save(net, source: str) -> dict:
     save_dir = folder / SAVE_FOLDER if not (folder / MANIFEST).exists() and (folder / SAVE_FOLDER / MANIFEST).exists() else folder
     if (save_dir / MANIFEST).exists():
         try:
-            manifest = json.loads((save_dir / MANIFEST).read_text(encoding="utf-8"))
-            if not isinstance(manifest, dict):
-                raise ValueError("it isn't a JSON object")
+            manifest = _validate_rom_manifest(json.loads((save_dir / MANIFEST).read_text(encoding="utf-8")))
         except (OSError, ValueError) as e:
             raise NetworkError(f"the save's {MANIFEST} can't be read ({e}). If a git merge left conflicts in it, "
                                "resolve them, then try again") from None
@@ -764,9 +792,9 @@ def restore(net, source: str, game: Path | None = None, log=print) -> dict:
             folder /= SAVE_FOLDER  # the project's folder was picked: the save, and the folder kept in step, is inside it
             log(f"the save is in its {SAVE_FOLDER} folder: {folder}")
         try:
-            manifest = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
-            if not isinstance(manifest, dict):
-                raise ValueError("it isn't a JSON object")
+            manifest = _validate_rom_manifest(json.loads((folder / MANIFEST).read_text(encoding="utf-8")))
+            if not isinstance(manifest.get("game"), dict) or not manifest["game"].get("sha1"):
+                raise ValueError("'game.sha1' is missing")
         except FileNotFoundError:
             if not local and ((folder / ".decomp.wtf.json").exists() or (folder / "objdiff.json").exists()
                               or (folder / STATE).is_dir()):

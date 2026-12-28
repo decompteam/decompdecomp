@@ -694,7 +694,7 @@ function clearRestoreInspect() {
   restoreInspected = null; restoreInspectError = ""; restoreInspectSource = "";
 }
 
-function inspectRestore(source, immediate = false) {
+function inspectRestore(source, immediate = false, force = false) {
   if (restoreInspectTimer && typeof clearTimeout === "function") clearTimeout(restoreInspectTimer);
   restoreInspectTimer = null;
   const trimmed = source.trim();
@@ -703,7 +703,9 @@ function inspectRestore(source, immediate = false) {
     renderRestore();
     return;
   }
-  if (trimmed === restoreInspectSource && (restoreInspected || restoreInspectError)) return;
+  // Skip only a redundant blur/change after a clean inspection of the same path (so clicking Open doesn't flash
+  // disabled); picking the same path again or re-checking after an error always re-inspects.
+  if (!force && trimmed === restoreInspectSource && restoreInspected && !restoreInspected.error && !restoreInspectError) return;
   const run = async () => {
     const seq = ++restoreInspectSeq;
     restoreInspectSource = trimmed;
@@ -821,11 +823,12 @@ function openRestore() {
   };
   $("rsSource").oninput = (e) => {
     remember();
-    inspectRestore(restoreInput.source, e?.isTrusted === false);
+    const pickedPath = e?.isTrusted === false;
+    inspectRestore(restoreInput.source, pickedPath, pickedPath);
   };
   $("rsSource").onchange = () => {
     remember();
-    inspectRestore(restoreInput.source, true);
+    inspectRestore(restoreInput.source, true, false);
   };
   $("rsGame").oninput = remember;
   $("rsOwn").onchange = remember;

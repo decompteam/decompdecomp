@@ -397,7 +397,10 @@ fingerprint, compiler, layout, names, notes and settings). The rest of the proje
 build files) is made from your copy of the game: keep it to yourself. To continue on another computer, copy the folder (or
 push it to git) and click **New project → Open a saved project**. The project's own folder works too: decompdecomp
 finds the `progress` folder in it. It checks that your copy is the same game, and judges every saved function again.
-GameCube, Wii and PC projects and public decomps keep their work in their own git repository.
+GameCube, Wii, DS, PC, Xbox and PS4 projects and public decomps keep their work in their own source files and git
+repository. To reopen an existing project folder on your computer — after a reinstall, a fresh database or moving the
+folder — click **New project → Open a saved project** and pick that folder. decompdecomp opens it in place without
+copying or overwriting its files, and measures its progress again.
 
 **Polish.** Matched C proves the code is right, but it starts raw: `func_80000A0C`, `D_8004AE30`, `arg0`, padded
 structs and raw offsets. Once half of a ROM project matches, **Start agents** offers a second task: **Polish matched
