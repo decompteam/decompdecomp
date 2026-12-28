@@ -220,3 +220,33 @@ def test_jtbl_asm_skips_unimported_table_covered_by_other_overlays():
         ".word .L80020008",
         ".word .L8002000C",
     ]
+
+
+def test_jtbl_asm_reads_jump_tables_over_1024_entries():
+    """_jtbl_asm must not cap large jump tables; scanning stops when an entry leaves the function or data ends."""
+    import struct
+
+    from decompnet.app.engine.briefs import BriefMixin
+    from decompnet.rom.symbols import Symbol, SymbolTable
+
+    count = 2700
+    fn_size = count * 4
+    tbl_vram = 0x80020000 + fn_size
+    entries = [0x80020000 + 4 * i for i in range(count)]
+    seg_bytes = bytes(fn_size) + struct.pack(f"<{count}I", *entries) + struct.pack("<I", 0)
+    net = object.__new__(Core)
+    net._roms = {1: (seg_bytes, [Segment("main", 0, len(seg_bytes), 0x80020000)])}
+    net.cfg = lambda proj: {"big_endian": False}
+    net.symbols = lambda pid: SymbolTable([Symbol(f"jtbl_{tbl_vram:08X}", tbl_vram, 4, "jtbl")])
+
+    fn = {
+        "vram": 0x80020000,
+        "size": fn_size,
+        "rom_offset": 0,
+        "asm": f"lui $at, %hi(jtbl_{tbl_vram:08X})\nlw $t0, %lo(jtbl_{tbl_vram:08X})($at)",
+    }
+    assert BriefMixin._jtbl_asm(net, {"id": 1}, fn) == [
+        ".section .rodata",
+        f"dlabel jtbl_{tbl_vram:08X}",
+        *(f".word .L{w:08X}" for w in entries),
+    ]

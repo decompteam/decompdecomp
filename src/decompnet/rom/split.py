@@ -494,7 +494,6 @@ def _complete_delay_slot(fn: RomFunction, rom: bytes, big_endian: bool = True) -
 
 
 _JTBL_REF = re.compile(r"\bjtbl_([0-9A-Fa-f]{8})\b")
-_DATA_REF = re.compile(r"\b(?:jtbl|D)_([0-9A-Fa-f]{8})\b")
 _SYM_REF = re.compile(r"%(?:hi|lo|gp_rel)\(([A-Za-z_]\w*)")
 
 
@@ -528,9 +527,6 @@ def merge_switch_cases(functions: list[RomFunction], data: list[DataSymbol], ima
         refs = own_refs.setdefault(offset, set())
         for ln in fn.lines:
             ops = ln.operands
-            if "jtbl_" in ops or "D_" in ops:
-                for m in _DATA_REF.findall(ops):
-                    refs.add(int(m, 16))
             if "%" in ops:
                 for tok in _SYM_REF.findall(ops):
                     if (addr := data_by_name.get((tok, offset))) is not None:

@@ -9,6 +9,7 @@ changes, the draft is made again: on the next brief, and in the background for e
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import logging
 import re
@@ -31,7 +32,6 @@ HEADERS_KEPT = 16  # header versions whose declarations are kept read
 STALE_BATCH = 500  # functions whose assembly is read at a time, looking for drafts to make again
 VTABLE_HEADER_BYTES = 8  # before a C++ vtable's functions: an offset and the type information (classes.py)
 MAX_SHOWN_FIELDS = 32  # of a class, in a method's draft (get_class has them all)
-MAX_JTBL_ENTRIES = 1024  # cap when scanning jump table entries without trusting a possibly truncated symbol size
 
 
 class BriefMixin:
@@ -231,7 +231,7 @@ class BriefMixin:
         for addr in sorted(starts):
             limit = next((s for s in own if s.contains(addr, 4)), None)
             words = []
-            for i in range(MAX_JTBL_ENTRIES):
+            for i in itertools.count():
                 at = addr + 4 * i
                 if i and at in starts or limit is not None and not limit.contains(at, 4):
                     break  # (the function's next table, or the end of its overlay)
