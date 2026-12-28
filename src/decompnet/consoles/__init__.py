@@ -31,6 +31,7 @@ from ..rom import Picked, RomError
 
 # status: how ready a console is for a full decomp you can port and mod (the GUI and the README show it)
 RECOMMENDED = "recommended"  # the most tested path, from import to a project that builds the game
+SUPPORTED = "supported"  # supported target (also used by live site overrides)
 BETA = "beta"  # works, but no real game has been rebuilt with it whole yet
 PUBLIC = "public"  # only forks of public decomps: decompdecomp can't start its games from scratch
 # mode: how a game of it is decompiled (the module docstring says more)
@@ -739,6 +740,35 @@ def name(platform: str | None) -> str:
 def startable() -> list[Console]:
     """The consoles whose games start from the user's own copy."""
     return [c for c in CONSOLES if c.mode]
+
+
+def site_manifest() -> dict:
+    """Deterministic console catalog for site/consoles.json and decompdecomp.xyz GitHub sync.
+
+    Uses fixed built-in compilers only (never user-installed local kits) so the output is identical on every computer.
+    """
+    items = []
+    for c in CONSOLES:
+        built_in = getattr(c, "fixed_compilers", c.compilers)
+        items.append({
+            "id": c.id,
+            "name": c.name,
+            "short": c.short or c.name,
+            "aliases": list(c.aliases),
+            "status": c.status,
+            "arch": c.arch,
+            "mode": c.mode,
+            "judge": c.judge,
+            "layout": c.layout,
+            "image_ext": c.image_ext if c.mode == ROM else "",
+            "import_note": c.import_note,
+            "features": sorted(c.features),
+            "compilers": [
+                {"id": comp.id, "name": comp.name, "built": comp.built, "target": comp.target}
+                for comp in built_in
+            ],
+        })
+    return {"schema_version": 1, "consoles": items}
 
 
 def identify(file: bytes | Path) -> Console:

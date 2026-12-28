@@ -206,26 +206,59 @@ function consoleOf(p) {
   const key = { gcwii: "gc", playstation: "ps2" }[p] || p;  // (a PlayStation disc not read yet: all are ROM consoles)
   return ((S.st && S.st.consoles) || []).find((c) => c.id === key || c.aliases.includes(key));
 }
-/* recommended | beta | "" for a platform key. */
+/* recommended | supported | new | beta | "" for a platform key. */
 function platformStatus(p) {
   const status = consoleOf(p)?.status;
-  return status === "recommended" || status === "beta" ? status : "";
+  return status === "recommended" || status === "supported" || status === "new" || status === "beta" ? status : "";
+}
+function platformStatusLabel(p) {
+  const con = consoleOf(p);
+  if (con?.status_label) return con.status_label;
+  const s = platformStatus(p);
+  return s ? s[0].toUpperCase() + s.slice(1) : "";
+}
+function platformStatusNote(p) {
+  return consoleOf(p)?.status_note || "";
 }
 function markPlatforms() {
   const any = ((S.st && S.st.consoles) || []).length;
+  let hasRec = false, hasBeta = false;
   document.querySelectorAll("#platRow [data-p]").forEach((s) => {
-    const rec = platformStatus(s.dataset.p) === "recommended";
-    s.classList.toggle("rec", rec);
-    s.title = rec ? "Recommended: the most tested path to a full decomp you can port and mod" : "Beta";
-    if (rec && !s.querySelector(".rec-mark")) s.insertAdjacentHTML("afterbegin", `<span class="rec-mark">★</span>`);
+    const status = platformStatus(s.dataset.p);
+    const label = platformStatusLabel(s.dataset.p);
+    const note = platformStatusNote(s.dataset.p);
+    const rec = status === "recommended";
+    const sup = status === "supported";
+    const isNew = status === "new";
+    if (rec) hasRec = true;
+    if (status === "beta") hasBeta = true;
+    s.classList.toggle("rec", rec || sup);
+    s.classList.toggle("new", isNew);
+    const mark = s.querySelector(".rec-mark");
+    if (rec && !mark) s.insertAdjacentHTML("afterbegin", `<span class="rec-mark">★</span>`);
+    else if (!rec && mark) mark.remove();
+    const baseTitle = rec
+      ? `${label || "Recommended"}: the most tested path to a full decomp you can port and mod`
+      : (label || "Beta");
+    s.title = note ? `${baseTitle} — ${note}` : baseTitle;
   });
-  $("platLegend").hidden = !any;
+  $("platLegend").hidden = !any || (!hasRec && !hasBeta);
+  if (!$("platLegend").hidden) {
+    $("platLegend").innerHTML = hasRec && hasBeta
+      ? `<span class="rec-mark">★</span> recommended: the most tested path to a full decomp you can port and mod · the rest are beta`
+      : hasRec
+        ? `<span class="rec-mark">★</span> recommended: the most tested path to a full decomp you can port and mod`
+        : `Platforms marked beta work and benefit from more games tested on them.`;
+  }
 }
 
 function renderHeader(ov) {
   const fork = ov.kind === "fork";
   const chips = [`<span class="plat">${esc(ov.platform_name || "?")}</span>`];
-  if (platformStatus(ov.platform) === "beta") chips.push(`<span class="chip-s beta" title="This platform works and needs more games tried on it: tell us how it goes">beta</span>`);
+  const pStatus = platformStatus(ov.platform);
+  const pNote = platformStatusNote(ov.platform);
+  if (pStatus === "beta") chips.push(`<span class="chip-s beta" title="${esc(pNote || "This platform works and needs more games tried on it: tell us how it goes")}">${esc(platformStatusLabel(ov.platform).toLowerCase() || "beta")}</span>`);
+  else if (pStatus === "new") chips.push(`<span class="chip-s new" title="${esc(pNote || "Recently added platform")}">${esc(platformStatusLabel(ov.platform).toLowerCase() || "new")}</span>`);
   if (ov.rom && ov.rom.game_code) chips.push(`<span class="chip-s mono">${esc(ov.rom.game_code)}</span>`);
   if (fork) chips.push(`<span class="chip-s">${ov.origin === "scratch" ? `from scratch · ${esc(ov.layout || "decomp")}` : "public decomp"}</span>`);
   else if (ov.rom && ov.rom.region) chips.push(`<span class="chip-s">${esc(ov.rom.region)}</span>`);
