@@ -98,26 +98,87 @@ class SplitResult:
     image: str = ""  # the flat image splat reads (the ROM itself, or one made from an ELF)
 
 
+def _segment_start(seg) -> int | None:
+    if isinstance(seg, list):
+        return int(seg[0]) if seg else None
+    if isinstance(seg, dict) and seg.get("start") is not None:
+        return int(seg["start"])
+    return None
+
+
+def _segment_type(seg) -> str:
+    if isinstance(seg, list):
+        return str(seg[1]) if len(seg) > 1 else ""
+    if isinstance(seg, dict):
+        return str(seg.get("type") or "")
+    return ""
+
+
+def _has_bss(seg: dict) -> bool:
+    if int(seg.get("bss_size") or 0) > 0:
+        return True
+    for sub in seg.get("subsegments") or ():
+        if isinstance(sub, dict) and sub.get("type") == "bss":
+            return True
+        if isinstance(sub, list) and len(sub) > 1 and sub[1] == "bss":
+            return True
+    return False
+
+
 def segments_from_config(path: Path) -> list[Segment]:
     """Code segments (ROM range + load address) from a splat config."""
     import yaml
 
     cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
     raw = cfg.get("segments", [])
-
-    def start_of(seg):
-        if isinstance(seg, list):
-            return seg[0]
-        return seg.get("start")
-
     out = []
     for i, seg in enumerate(raw):
         if not isinstance(seg, dict) or "vram" not in seg or seg.get("type") != "code":
             continue
-        nxt = next((start_of(s) for s in raw[i + 1:] if start_of(s) is not None), None)
+        nxt = next((_segment_start(s) for s in raw[i + 1:] if _segment_start(s) is not None), None)
         if nxt is None:
             continue
         out.append(Segment(seg.get("name", f"{seg['start']:X}"), int(seg["start"]), int(nxt), int(seg["vram"])))
+    return out
+
+
+def tail_ends_from_config(path: Path, rom_size: int) -> dict[tuple[int, int, int], int] | None:
+    """ROM end of each code segment's immediately following `bin` gap, keyed by `(rom_start, rom_end, vram)` (#312).
+
+    Discovered overlays end at their last return and put `{type: bin, start: end}` right after them so splat does not
+    disassemble `.rodata`/`.data` as code; their `.rodata` (jump tables, float constants) still sits in that `bin`
+    gap at the same `rom_start - vram` offset. A code segment that declares `.bss` (like `main` or a PS2 program) or
+    is followed by `pad` or a `bss` segment ends at `.bss`, not `.rodata`, so its gap is not mapped. Returns `None`
+    when `path` is not a splat config with a `segments` list.
+    """
+    import yaml
+
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("segments"), list):
+        return None
+    raw = cfg["segments"]
+    starts = [_segment_start(s) for s in raw]
+    out: dict[tuple[int, int, int], int] = {}
+    for i, seg in enumerate(raw):
+        if not isinstance(seg, dict) or "vram" not in seg or seg.get("type") != "code":
+            continue
+        start = starts[i]
+        if start is None:
+            continue
+        nxt_idx = next((j for j in range(i + 1, len(raw)) if starts[j] is not None), None)
+        if nxt_idx is None:
+            continue
+        end = starts[nxt_idx]
+        vram = int(seg["vram"])
+        key = (start, end, vram)
+        nxt = raw[nxt_idx]
+        nxt_vram = int(nxt["vram"]) if isinstance(nxt, dict) and nxt.get("vram") is not None else None
+        if (_has_bss(seg) or any(_segment_type(raw[j]) == "bss" for j in range(i + 1, nxt_idx))
+                or _segment_type(nxt) != "bin" or (nxt_vram is not None and nxt_vram != vram + end - start)):
+            out[key] = end
+            continue
+        bin_end = next((starts[j] for j in range(nxt_idx + 1, len(raw)) if starts[j] is not None), rom_size)
+        out[key] = max(end, min(bin_end, rom_size))
     return out
 
 

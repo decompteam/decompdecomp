@@ -388,7 +388,28 @@ def check(name: str) -> bool:
     image = (ROOT / B["image"]).read_bytes()
 
     def read(addr: int, n: int) -> bytes | None:
-        for seg in B["segments"]:
+        if n < 0:
+            return None
+        segs = B["segments"]
+        own = [i for i, seg in enumerate(segs) if seg["kind"] == "code" and fn["rom"] is not None
+               and seg["vram"] <= fn["vram"] < seg["vram"] + ((seg["end"] if seg["end"] is not None else len(image)) - seg["start"])
+               and seg["start"] + fn["vram"] - seg["vram"] == fn["rom"]]
+        for i in own:
+            seg = segs[i]
+            end = min(seg["end"] if seg["end"] is not None else len(image), len(image))
+            at = seg["start"] + addr - seg["vram"]
+            if seg["vram"] <= addr and at + n <= end:
+                return image[at:at + n]
+        for i in own:
+            seg = segs[i]
+            end = seg["end"] if seg["end"] is not None else len(image)
+            at = seg["start"] + addr - seg["vram"]
+            if not seg.get("bss_size") and not seg.get("bss") and i + 1 < len(segs) and segs[i + 1].get("incbin"):
+                nxt = segs[i + 1]
+                tail_end = segs[i + 2]["start"] if i + 2 < len(segs) else len(image)
+                if nxt["start"] == end and seg["vram"] <= addr and at + n <= min(tail_end, len(image)):
+                    return image[at:at + n]
+        for seg in segs:
             if seg["kind"] == "code":
                 size = (seg["end"] if seg["end"] is not None else len(image)) - seg["start"]
                 if seg["vram"] <= addr and addr + n <= seg["vram"] + size:
