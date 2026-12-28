@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from contextlib import contextmanager
@@ -19,7 +20,6 @@ from ...network import (
     Network,
     NetworkError,
     compile_limit,
-    max_attempts_of,
     stall_line,
 )
 from ...rom.symbols import SymbolTable
@@ -112,16 +112,20 @@ class JudgeMixin:
     def _batch_more(self, agent: Agent, proj, first, n: int) -> list:
         """Up to n more small open functions next to `first` (same file, nearest address), claimed for the agent."""
         now = time.time()
-        cap = max_attempts_of(self.cfg(proj)) if agent.name not in LIMIT_EXEMPT else 0
+        cap = self.effective_max_attempts(proj) if agent.name not in LIMIT_EXEMPT else 0
         with self.store.tx() as db:
             self.store.save_tries()
             self._expire_claims(db)
+            exempt = json.dumps(self._exempt_agent_ids(db)) if cap else "[]"
             rows = db.execute(
                 "SELECT f.* FROM functions f WHERE f.project_id=? AND f.status='open' AND f.boost >= 0 AND f.n_insns <= ? "
-                f"AND f.abandons = 0 AND f.unit=? AND (? = 0 OR f.attempts < ?) "
+                "AND f.abandons = 0 AND f.unit=? "
+                "AND (? = 0 OR f.attempts < ? "
+                "     OR (f.attempts - (SELECT COUNT(*) FROM attempts t "
+                "                       WHERE t.function_id=f.id AND t.agent_id IN (SELECT value FROM json_each(?)))) < ?) "
                 f"AND f.id NOT IN (SELECT function_id FROM claims) AND f.id NOT IN ({WAITING}) "
                 "ORDER BY ABS(COALESCE(f.vram, 0) - ?), f.id LIMIT ?",
-                (proj["id"], BATCH_INSNS, first["unit"], cap, cap, first["vram"] or 0, n)).fetchall()
+                (proj["id"], BATCH_INSNS, first["unit"], cap, cap, exempt, cap, first["vram"] or 0, n)).fetchall()
             for r in rows:
                 db.execute("INSERT INTO claims VALUES(?,?,?,?)", (r["id"], agent.id, now, now + self.claim_ttl))
                 self._event(db, proj["id"], agent.id, "claim", r["name"])
@@ -174,11 +178,12 @@ class JudgeMixin:
                 return
             time.sleep(0.2)
 
-    def attempt(self, agent: Agent, function: str, source: str, project: str | None = None) -> dict:
+    def attempt(self, agent: Agent, function: str, source: str, project: str | None = None,
+                *, check_limit: bool = True) -> dict:
         fn = self._function(function, project)
         slug = self.store.one("SELECT slug FROM projects WHERE id=?", fn["project_id"])["slug"]
         with self.progress.judging(slug):
-            return self._attempt(agent, function, source, project)
+            return self._attempt(agent, function, source, project, check_limit=check_limit)
 
     def _record(self, fn, *args, **kwargs):
         slug = self.store.one("SELECT slug FROM projects WHERE id=?", fn["project_id"])["slug"]
@@ -190,9 +195,10 @@ class JudgeMixin:
             self.progress.check_result()
             return super()._record(fn, *args, **kwargs)
 
-    def _attempt(self, agent: Agent, function: str, source: str, project: str | None = None) -> dict:
+    def _attempt(self, agent: Agent, function: str, source: str, project: str | None = None,
+                 *, check_limit: bool = True) -> dict:
         self._yield_autopilot(function, project)
-        if (over := self._over_compile_limit(agent, function, project)):
+        if check_limit and (over := self._over_compile_limit(agent, function, project)):
             return {"text": over, "score": None, "matched": False}
         if (fork := self.fork_slug(project)):
             return self.forks.attempt(agent, fork, function, source)
@@ -203,6 +209,7 @@ class JudgeMixin:
             return res
         name = self._function(function, project)["name"]
         if res["matched"]:
+            link.clear_claim_count(name)
             verdict = link.attempt(agent, name, source)
             if not verdict.get("matched"):
                 res["text"] += ("\n⚠️ The room's host could not confirm this match on their copy (score "
@@ -214,12 +221,13 @@ class JudgeMixin:
         return res
 
     def _over_compile_limit(self, agent: Agent, function: str, project: str | None) -> str | None:
-        """Why a compile is refused: the agent's claim on the function already had its compile_limit of compiles
-        without a better score (twice the move-on number, in a row or not), ROM and project mode alike. The move-on
-        number counts them in a row, so a better score now and then started it again, and an agent could keep going
-        past it: one spent a user's 5-hour plan limit on one function (#286). A compile that beats the claim's best
-        doesn't count. None: the compile goes ahead (no claim, not open, or LIMIT_EXEMPT: decompdecomp's own workers
-        and you in the GUI)."""
+        """Why a compile is refused: either the function reached the project's per-function helper attempt cap
+        (#432), or the agent's claim on the function already had its compile_limit of compiles without a better score
+        (twice the move-on number, in a row or not), ROM and project mode alike. The move-on number counts them in a
+        row, so a better score now and then started it again, and an agent could keep going past it: one spent a
+        user's 5-hour plan limit on one function (#286). A compile that beats the claim's best doesn't count against
+        compile_limit. None: the compile goes ahead (not open, under both limits, or LIMIT_EXEMPT: decompdecomp's own
+        workers and you in the GUI)."""
         if agent.name in LIMIT_EXEMPT:
             return None
         try:
@@ -228,15 +236,16 @@ class JudgeMixin:
             return None  # the compile path says what's wrong with the name
         if fn["status"] != "open":
             return None
-        proj = self.store.one("SELECT config FROM projects WHERE id=?", fn["project_id"])
-        cap = max_attempts_of(self.cfg(proj)) if proj is not None else 0
-        if cap and (total := self.store.counted(fn)["attempts"]) >= cap:
-            return (f"Not compiled: {fn['name']} has reached the project's limit of {cap} "
-                    f"attempt{'s' * (cap != 1)} per function ({total}/{cap}). Call release_function now with notes "
-                    "(what you tried, what's left; your best attempt is kept), then claim the next function.")
         with self.store.tx() as db:  # a claim past its time holds nothing: the compile claims the function afresh
             self._expire_claims(db)
         progress = self.claim_progress(agent, fn)
+        proj = self.store.one("SELECT slug, config FROM projects WHERE id=?", fn["project_id"])
+        cap = self.effective_max_attempts(proj) if proj is not None else 0
+        if cap and (total := self.helper_attempts(fn, proj=proj)) >= cap:
+            action = ("Call release_function now with notes (what you tried, what's left; your best attempt is kept), "
+                      "then claim the next function." if progress is not None else "Claim another function instead.")
+            return (f"Not compiled: {fn['name']} has reached the project's limit of {cap} "
+                    f"helper attempt{'s' * (cap != 1)} per function ({total}/{cap}). {action}")
         if progress is None or progress["no_gain"] < compile_limit(progress["after"]):
             return None
         return (f"Not compiled: {progress['no_gain']} of your {progress['compiles']} compiles of {fn['name']} since "
@@ -263,8 +272,11 @@ class JudgeMixin:
             return self.forks.release(agent, fork, function, notes, not_c)
         link = self._link(project)
         if link is not None:
-            link.call("/collab/release", agent, function=self._function(function, project)["name"], notes=notes,
-                      not_c=not_c)
+            fn = self._function(function, project)
+            st = self.stall_status(fn["id"], agent.id)
+            compiles = st["compiles"] if st["claimed_at"] is not None and agent.name not in LIMIT_EXEMPT else 0
+            link.call("/collab/release", agent, function=fn["name"], notes=notes, not_c=not_c, compiles=compiles)
+            link.clear_claim_count(fn["name"])
         said = super().release(agent, function, notes, project, not_c)
         fn = self._function(function, project)
         self.rangechecks.gave_up(self.store.one("SELECT * FROM projects WHERE id=?", fn["project_id"]), fn)
@@ -365,9 +377,9 @@ class JudgeMixin:
             return None  # compile_and_diff said to move on
         if progress["no_gain"] >= compile_limit(after):
             return None  # compile_and_diff won't take another compile of it (_over_compile_limit)
-        proj = self.store.one("SELECT config FROM projects WHERE id=?", fn["project_id"])
-        cap = max_attempts_of(self.cfg(proj)) if proj is not None else 0
-        if cap and self.store.counted(fn)["attempts"] >= cap:
+        proj = self.store.one("SELECT slug, config FROM projects WHERE id=?", fn["project_id"])
+        cap = self.effective_max_attempts(proj) if proj is not None else 0
+        if cap and self.helper_attempts(fn, proj=proj) >= cap:
             return None  # compile_and_diff won't take another compile of it (_over_compile_limit)
         pushed = self.store.one("SELECT COUNT(*) AS n FROM events WHERE agent_id=? AND kind='release_pushed' AND "
                                 "detail=? AND created_at >= ?", agent.id, fn["name"], progress["claimed_at"])["n"]
@@ -454,21 +466,22 @@ class JudgeMixin:
             proj = self._project(project)
             cfg = self.cfg(proj)
             prio = cfg.get("priority", [])
-            cap = max_attempts_of(cfg) if agent.name not in LIMIT_EXEMPT else 0
+            cap = self.effective_max_attempts(proj) if agent.name not in LIMIT_EXEMPT else 0
             if prio and not self.store.one("SELECT 1 FROM claims c JOIN functions f ON f.id=c.function_id "
                                            "WHERE c.agent_id=? AND f.status='open'", agent.id):  # #283: dead claims don't count
                 with self.store.tx() as db:
                     cutoff = self._own_release_cutoff(db, agent.id, time.time())
                 for name in prio:
                     row = self.store.one(
-                        "SELECT f.id, f.status, f.size, f.attempts FROM functions f WHERE f.project_id=? AND f.name=? "
+                        "SELECT f.id, f.name, f.project_id, f.status, f.size, f.attempts FROM functions f "
+                        "WHERE f.project_id=? AND f.name=? "
                         "AND (f.size IS NULL OR f.size > 0) "
                         "AND f.name NOT IN (SELECT detail FROM events WHERE project_id=? AND agent_id=? "
                         "                   AND kind='release' AND created_at > ?) "
                         "AND json_extract(f.meta, '$.not_c.' || json_quote(?)) IS NULL",
                         proj["id"], name, proj["id"], agent.id, cutoff, agent.name)
                     if (row and row["status"] == "open"
-                            and (not cap or self.store.counted(row)["attempts"] < cap)
+                            and (not cap or self.helper_attempts(row, proj=proj) < cap)
                             and not self.store.one("SELECT 1 FROM claims WHERE function_id=?", row["id"])):
                         function = name
                         break

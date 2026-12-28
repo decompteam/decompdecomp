@@ -1055,7 +1055,8 @@ class Manager:
             return 0, 0, 0
         rows = self.net.store.all("SELECT id, attempts FROM functions WHERE project_id=? AND status='open' "
                                   "AND (size IS NULL OR size > 0)", proj["id"])
-        capped = sum(self.net.store.counted(r)["attempts"] >= cap for r in rows)
+        counts = self.net.helper_attempts_map(rows, cap)
+        capped = sum(counts[r["id"]] >= cap for r in rows)
         return len(rows), capped, cap
 
     def _ruled_out(self, slug: str, agent_name: str) -> int:
@@ -1069,12 +1070,10 @@ class Manager:
         if not waiting:
             return 0
         cap = network.max_attempts_of(self.net.cfg(proj))
-        if not cap:
-            n = self._left(slug)
-            return n if n and sum(agent_name in said for said in waiting.values()) == n else 0
         rows = self.net.store.all("SELECT id, name, attempts FROM functions WHERE project_id=? AND status='open' "
                                   "AND (size IS NULL OR size > 0)", proj["id"])
-        eligible = [r["name"] for r in rows if self.net.store.counted(r)["attempts"] < cap]
+        counts = self.net.helper_attempts_map(rows, cap) if cap else {}
+        eligible = [r["name"] for r in rows if not cap or counts[r["id"]] < cap]
         return len(eligible) if eligible and all(agent_name in waiting.get(name, {}) for name in eligible) else 0
 
     def account(self, s: Session, usage: dict) -> None:
@@ -1184,15 +1183,25 @@ class Manager:
                     self._finish(
                         s,
                         f"every open function ({total_open}) has reached the project's limit of {attempt_cap} "
-                        f"attempt{'s' * (attempt_cap != 1)} per function: raise or clear the limit in Agents to "
-                        "continue",
+                        f"helper attempt{'s' * (attempt_cap != 1)} per function: raise or clear the limit in Agents "
+                        "to continue",
                     )
                     break
                 if (ruled := self._ruled_out(s.slug, agent.name)):
-                    self._finish(s, f"nothing left it can do: the {ruled} open function{'s' * (ruled != 1)} "
-                                    f"{'are ones' if ruled != 1 else 'is one'} it found no C makes. Set "
-                                    f"{'them' if ruled != 1 else 'it'} aside in {'their' if ruled != 1 else 'its'} panel, "
-                                    "or start a helper of another model to look")
+                    if capped:
+                        self._finish(
+                            s,
+                            f"nothing left it can do: {capped} open function{'s' * (capped != 1)} reached the "
+                            f"project's limit of {attempt_cap} helper attempt{'s' * (attempt_cap != 1)} per function, "
+                            f"and the other {ruled} {'are ones' if ruled != 1 else 'is one'} it found no C makes. "
+                            f"Raise or clear the limit in Agents, set {'them' if ruled != 1 else 'it'} aside in "
+                            f"{'their' if ruled != 1 else 'its'} panel, or start a helper of another model to look",
+                        )
+                    else:
+                        self._finish(s, f"nothing left it can do: the {ruled} open function{'s' * (ruled != 1)} "
+                                        f"{'are ones' if ruled != 1 else 'is one'} it found no C makes. Set "
+                                        f"{'them' if ruled != 1 else 'it'} aside in {'their' if ruled != 1 else 'its'} panel, "
+                                        "or start a helper of another model to look")
                     break
             if (cap := self.over_budget(s.slug)) is not None:
                 self._finish(s, f"the agents on this project report ≈ ${cap:.2f} in tokens, its budget (Setup)")
@@ -1350,7 +1359,7 @@ class Manager:
             text += (f"\nThe project's owner chose the order helpers take functions in: {network.CLAIM_ORDERS[order]}. "
                      "claim_function without a function follows it; one you name still comes.\n")
         if (cap := self.net.max_attempts(s.slug)):
-            text += (f"\nThe project's owner set a limit of {cap} attempt{'s' * (cap != 1)} per function: "
+            text += (f"\nThe project's owner set a limit of {cap} helper attempt{'s' * (cap != 1)} per function: "
                      "automatic claims skip functions that reached it, and compile_and_diff stops once a function "
                      "reaches it.\n")
         return text

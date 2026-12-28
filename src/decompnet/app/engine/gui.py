@@ -166,7 +166,8 @@ class GuiMixin:
             link = self.links[slug]
             status = link.status()
             return {"role": "guest", "host": link.url, "member": link.member, "error": link.error,
-                    "members": link.members, "connected": status["state"] in ("syncing", "connected"), **status}
+                    "members": link.members, "connected": status["state"] in ("syncing", "connected"),
+                    "max_attempts": link.max_attempts, **status}
         if slug in self.rooms:
             return {"role": "host", "members": self.rooms[slug].members()}
         return None

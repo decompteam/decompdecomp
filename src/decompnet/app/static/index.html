@@ -364,7 +364,7 @@
           <label class="field"><span>Max attempts per function</span>
             <input id="maxAttempts" type="number" min="0" max="10000" step="1" inputmode="numeric" placeholder="0 (no limit)">
           </label>
-          <p class="muted small" id="maxAttemptsHint">0 = no limit. When set, helpers skip functions at the limit and stop compiling one once it reaches it.</p>
+          <p class="muted small" id="maxAttemptsHint">0 = no limit. When set, helpers skip functions at the limit and stop compiling one once helper attempts reach it (autopilot, permuter, and your own tries don't count).</p>
           <div class="row"><button class="primary small-btn" id="instrSave" type="button">Save instructions</button></div>
         </div>
       </section>

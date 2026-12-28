@@ -10,7 +10,7 @@ import secrets
 import time
 
 from ...consoles import ROM, Console
-from ...network import NetworkError
+from ...network import Agent, NetworkError, max_attempts_of
 from ...rom.symbols import AUTO_NAME, Symbol
 
 
@@ -64,6 +64,71 @@ class RoomMixin:
             return self.links.get(self._project(project)["slug"])
         except NetworkError:
             return None
+
+    def effective_max_attempts(self, proj) -> int:
+        """Per-function helper attempt cap (0 = no limit): on a room guest, the host's cap applies too (when both
+        are set, the lower one wins)."""
+        local = max_attempts_of(self.cfg(proj)) if proj is not None else 0
+        link = self.links.get(proj["slug"]) if proj is not None and self.links else None
+        remote = link.max_attempts if link is not None else 0
+        if local and remote:
+            return min(local, remote)
+        return remote or local
+
+    def helper_attempts(self, fn, *, proj=None, include_room: bool = True) -> int:
+        """Helper attempts on `fn` that count toward max_attempts: on a room guest holding a host-assigned claim,
+        starts from the host's helper count at claim time plus this guest's helper tries since."""
+        local = self._local_helper_attempts(fn)
+        if not include_room or not self.links:
+            return local
+        slug = proj["slug"] if proj is not None else None
+        if slug is None:
+            keys = fn.keys()
+            pid = fn["project_id"] if "project_id" in keys else None
+            if pid is None:
+                row = self.store.one("SELECT project_id FROM functions WHERE id=?", fn["id"])
+                pid = row["project_id"] if row is not None else None
+            if pid is not None:
+                p = self.store.one("SELECT slug FROM projects WHERE id=?", pid)
+                slug = p["slug"] if p is not None else None
+        link = self.links.get(slug) if slug else None
+        if link is None:
+            return local
+        name = fn["name"] if "name" in fn.keys() else None
+        if name is None:
+            row = self.store.one("SELECT name FROM functions WHERE id=?", fn["id"])
+            name = row["name"] if row is not None else None
+        base = link.claim_base(name) if name else None
+        if base is None:
+            return local
+        host_at_claim, local_at_claim = base
+        return host_at_claim + max(0, local - local_at_claim)
+
+    def record_room_tries(self, slug: str, name: str, agent: Agent, reported: int) -> None:
+        """Host side: count a room guest's local helper compiles on release that didn't already reach the host via
+        /collab/best, so max_attempts holds across room members."""
+        if reported <= 0:
+            return
+        try:
+            fn = self._function(name, slug)
+        except NetworkError:
+            return
+        if fn["status"] != "open":
+            return
+        with self.store.tx() as db:
+            self.store.save_tries()
+            claim = db.execute("SELECT claimed_at FROM claims WHERE function_id=? AND agent_id=?",
+                               (fn["id"], agent.id)).fetchone()
+            if claim is None:
+                return
+            recorded = db.execute(
+                "SELECT COUNT(*) AS n FROM attempts WHERE function_id=? AND agent_id=? AND created_at >= ?",
+                (fn["id"], agent.id, claim["claimed_at"] or 0),
+            ).fetchone()["n"]
+            missing = reported - recorded
+            if missing > 0:
+                db.execute("UPDATE functions SET attempts=attempts+?, last_checked=COALESCE(last_checked, ?) WHERE id=?",
+                           (missing, time.time(), fn["id"]))
 
     def _remote_agent(self, name: str) -> int:
         label = "@" + name

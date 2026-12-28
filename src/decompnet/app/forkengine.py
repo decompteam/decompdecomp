@@ -49,13 +49,13 @@ from ..hostenv import NO_WINDOW, shown_path
 from ..network import (
     GAME_CODE,
     IN_BUILD,
+    LIMIT_EXEMPT,
     NOT_C_AGENTS,
     NOT_C_MODELS,
     PROGRESS_COLUMNS,
     Agent,
     Network,
     NetworkError,
-    max_attempts_of,
     model_of,
     move_on_brief,
     set_aside,
@@ -3258,7 +3258,9 @@ class ForkEngine:
         lines = [f"## {header}: {fn['name']}  ({proj['name']})", f"unit {unit.name}, {fn['size']} bytes"]
         if fn["status"] != "matched":
             counted = self.net.store.counted(fn)
-            lines.append(move_on_brief(counted, max_attempts_of(cfg)))
+            cap = self.net.effective_max_attempts(proj)
+            used = self.net.helper_attempts(fn, proj=proj) if cap else None
+            lines.append(move_on_brief(counted, cap, used))
             lines += tried_brief(counted)
         if meta.get("demangled"):
             lines.append(f"C++ name: {meta['demangled']}")
@@ -3686,6 +3688,7 @@ class ForkEngine:
             return res
         name = self._fn(slug, function)["name"]
         if res["matched"]:  # the host builds it in its own tree, against its own copy, and commits it for everyone
+            link.clear_claim_count(name)
             try:
                 verdict = link.attempt(agent, name, source)
             except NetworkError as e:
@@ -4684,7 +4687,10 @@ class ForkEngine:
     def release(self, agent: Agent, slug: str, function: str, notes: str, not_c: bool = False) -> str:
         fn = self._fn(slug, function)
         if (link := self.net.links.get(slug)) is not None:
-            link.call("/collab/release", agent, function=fn["name"], notes=notes, not_c=not_c)
+            st = self.net.stall_status(fn["id"], agent.id)
+            compiles = st["compiles"] if st["claimed_at"] is not None and agent.name not in LIMIT_EXEMPT else 0
+            link.call("/collab/release", agent, function=fn["name"], notes=notes, not_c=not_c, compiles=compiles)
+            link.clear_claim_count(fn["name"])
         latest = self.net.store.one("SELECT score FROM attempts WHERE function_id=? AND agent_id=? ORDER BY id DESC LIMIT 1",
                                     fn["id"], agent.id, tries=True)
         if (fn["best_source"] and fn["status"] != "matched" and latest and latest["score"] is not None

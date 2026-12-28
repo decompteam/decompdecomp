@@ -9,7 +9,7 @@ import re
 import time
 
 from ... import arch
-from ...network import CLAIM_ORDERS, MAX_ATTEMPTS_CEILING, Agent, NetworkError, max_attempts_of
+from ...network import CLAIM_ORDERS, MAX_ATTEMPTS_CEILING, Agent, NetworkError
 from ...rom.symbols import IDENT, Symbol, SymbolTable
 from .common import _ADDRESS
 
@@ -380,7 +380,7 @@ class EditMixin:
         return n
 
     def max_attempts(self, slug: str) -> int:
-        return max_attempts_of(self.cfg(self._project(slug)))
+        return self.effective_max_attempts(self._project(slug))
 
     def set_title(self, slug: str, title: str) -> str:
         """The name the project shows by, which the user can change: a disc's title is often only its serial

@@ -243,37 +243,49 @@ async function setClaimOrder(order) {
 $("claimOrder").onchange = () => setClaimOrder($("claimOrder").value);
 /* Per-function attempt cap (#432): 0 = no limit. Saved on change, reverting on invalid input or server refusal. */
 const MAX_ATTEMPTS_CEILING = 10000;
-function maxAttemptsHint(n) {
+function maxAttemptsHint(n, hostCap = 0) {
+  if (hostCap > 0) {
+    return n > 0
+      ? `Helpers skip functions that reached ${plural(n, "helper attempt")} and stop compiling one once it reaches ${n} (room host limit: ${hostCap}; the lower one applies). Autopilot, permuter, and your own tries don't count. Set to 0 to follow the room host.`
+      : `Room host limit: ${plural(hostCap, "helper attempt")} per function (autopilot, permuter, and your own tries don't count). Set a lower number here to stop your helpers sooner.`;
+  }
   return n > 0
-    ? `Helpers skip functions that reached ${plural(n, "attempt")} and stop compiling one once it reaches ${n}. Set to 0 for no limit.`
-    : "0 = no limit. When set, helpers skip functions at the limit and stop compiling one once it reaches it.";
+    ? `Helpers skip functions that reached ${plural(n, "helper attempt")} and stop compiling one once it reaches ${n} (autopilot, permuter, and your own tries don't count). Set to 0 for no limit.`
+    : "0 = no limit. When set, helpers skip functions at the limit and stop compiling one once helper attempts reach it (autopilot, permuter, and your own tries don't count).";
+}
+function renderMaxAttemptsHint(ov) {
+  const hint = $("maxAttemptsHint");
+  if (!hint) return;
+  const value = Math.max(0, Number((ov && ov.max_attempts) || 0) || 0);
+  const hostCap = ov && ov.room && ov.room.role === "guest" ? Math.max(0, Number(ov.room.max_attempts) || 0) : 0;
+  hint.textContent = maxAttemptsHint(value, hostCap);
 }
 function renderMaxAttempts(ov) {
   const value = Math.max(0, Number((ov && ov.max_attempts) || 0) || 0);
   $("maxAttempts").value = String(value);
-  $("maxAttemptsHint").textContent = maxAttemptsHint(value);
+  renderMaxAttemptsHint(ov);
 }
 async function setMaxAttempts(raw) {
   const before = Math.max(0, Number((S.ov && S.ov.max_attempts) || 0) || 0);
   const text = String(raw ?? "").trim();
   const value = text === "" ? 0 : Number(text);
   if (!Number.isInteger(value) || value < 0 || value > MAX_ATTEMPTS_CEILING) {
-    renderMaxAttempts({ max_attempts: before });
+    renderMaxAttempts({ ...(S.ov || {}), max_attempts: before });
     toast(`Max attempts must be a whole number from 0 to ${MAX_ATTEMPTS_CEILING} (0 for no limit).`, "err");
     return;
   }
   if (value === before) {
-    renderMaxAttempts({ max_attempts: before });
+    renderMaxAttempts({ ...(S.ov || {}), max_attempts: before });
     return;
   }
   try {
     S.ov = await api("/api/max-attempts", { method: "POST", body: { slug: S.slug, max_attempts: value } });
     renderMaxAttempts(S.ov);
     toast(value > 0
-      ? `Helpers stop at ${plural(value, "attempt")} per function.`
+      ? `Helpers stop at ${plural(value, "helper attempt")} per function.`
       : "Per-function attempt limit removed.");
   } catch (e) {
-    renderMaxAttempts({ max_attempts: before });
+    renderMaxAttempts({ ...(S.ov || {}), max_attempts: before });
     toast(esc(e.message), "err");
   }
 }

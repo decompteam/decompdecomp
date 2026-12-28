@@ -35,7 +35,7 @@ from starlette.routing import Route
 from decompnet.hostenv import NO_WINDOW
 
 from .. import toolchains
-from ..network import Agent, NetworkError, hash_token
+from ..network import MAX_ATTEMPTS_CEILING, Agent, NetworkError, hash_token, max_attempts_of
 from . import forkroom, progress
 
 NAME = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
@@ -316,6 +316,7 @@ class Room:
             "SELECT f.name, f.vram, a.name AS agent FROM claims c JOIN functions f ON f.id=c.function_id JOIN agents a "
             "ON a.id=c.agent_id WHERE f.project_id=?", pid)]
         out["members"] = self.members()
+        out["max_attempts"] = max_attempts_of(self.cfg)
         return out
 
     def _fork_state(self, e: int, member: Agent, fresh: bool = False) -> dict:
@@ -341,6 +342,7 @@ class Room:
         out["head"] = forkroom.head(Path(self.proj["root"]))
         out["branch"] = forkroom.branch(Path(self.proj["root"]))
         out["members"] = self.members()
+        out["max_attempts"] = max_attempts_of(self.cfg)
         return out
 
 
@@ -411,12 +413,16 @@ def host_app(net, rooms: dict[str, Room]) -> Starlette:
         fn = net.claim_row(agent, room.slug, d.get("function") or None, str(d.get("strategy") or "easiest"))
         if fn is None:  # what's left and why, as the host's own agents hear it (functions this agent said no C makes,
             # its own releases; the user told when only verdicts are left): a guest got a bare "nothing left"
-            return {"function": None, "vram": None, "why": net.nothing_to_claim(agent, net._project(room.slug))}
-        return {"function": fn["name"], "vram": fn["vram"]}
+            return {"function": None, "vram": None, "why": net.nothing_to_claim(agent, net._project(room.slug)),
+                    "max_attempts": max_attempts_of(room.cfg)}
+        return {"function": fn["name"], "vram": fn["vram"], "attempts": net.helper_attempts(fn),
+                "max_attempts": max_attempts_of(room.cfg)}
 
     def attempt(room, member, d):
         agent = room.agent_for(member, d.get("agent"))
-        res = net.attempt(agent, str(d.get("function", "")), str(d.get("source", "")), room.slug)
+        # A member only posts here to confirm a match it already compiled (or saved progress), never to burn
+        # host-side retries: never refuse a real match because the function reached max_attempts.
+        res = net.attempt(agent, str(d.get("function", "")), str(d.get("source", "")), room.slug, check_limit=False)
         return {"score": res["score"], "matched": res["matched"]}
 
     def best(room, member, d):
@@ -428,8 +434,11 @@ def host_app(net, rooms: dict[str, Room]) -> Starlette:
 
     def release(room, member, d):
         agent = room.agent_for(member, d.get("agent"))
-        return {"text": net.release(agent, str(d.get("function", "")), str(d.get("notes", "")), room.slug,
-                                     bool(d.get("not_c")))}
+        fn_name = str(d.get("function", ""))
+        raw_compiles = d.get("compiles")
+        if isinstance(raw_compiles, int) and not isinstance(raw_compiles, bool) and raw_compiles > 0:
+            net.record_room_tries(room.slug, fn_name, agent, min(raw_compiles, MAX_ATTEMPTS_CEILING))
+        return {"text": net.release(agent, fn_name, str(d.get("notes", "")), room.slug, bool(d.get("not_c")))}
 
     def context(room, member, d):
         agent = room.agent_for(member, d.get("agent"))
@@ -663,6 +672,8 @@ class Link:
         self.saved = dict(self.cursor)
         self.claims: list[dict] = []
         self.members: list[dict] = []
+        self.max_attempts = 0  # host's per-function helper attempt cap (0 = none)
+        self._claim_counts: dict[str, tuple[int, int]] = {}  # fn -> (host helper attempts at claim, local at claim)
         self.error = ""
         self.refused = False  # the host's last answer to our sync was no (`error` says why)
         self.last_ok = 0.0
@@ -713,11 +724,37 @@ class Link:
 
     # -- actions, called by RomNetwork for a linked project
 
+    def claim_base(self, name: str) -> tuple[int, int] | None:
+        return self._claim_counts.get(name)
+
+    def clear_claim_count(self, name: str) -> None:
+        self._claim_counts.pop(name, None)
+
     def claim(self, agent: Agent, function: str | None, strategy: str) -> tuple[str | None, str]:
         """(the function the host handed out, or None; and then why: what the host says is left, "" from a host
         that doesn't say)."""
         said = self._req("POST", "/collab/claim", {"agent": agent.name, "function": function, "strategy": strategy})
-        return said["function"], ("" if said["function"] else str(said.get("why") or ""))
+        if "max_attempts" in said:
+            self.max_attempts = max_attempts_of(said)
+        fn_name = said["function"]
+        if fn_name and "attempts" in said:
+            host_used = max(0, int(said["attempts"] or 0))
+            holding = False
+            try:
+                row = self.net._function(fn_name, self.slug)
+                local_now = self.net.helper_attempts(row, include_room=False)
+                holding = bool(self.net.store.one(
+                    "SELECT 1 FROM claims WHERE function_id=? AND agent_id=? AND expires_at>?",
+                    row["id"], agent.id, time.time(),
+                ))
+            except NetworkError:
+                local_now = 0
+            if holding and fn_name in self._claim_counts:
+                old_host, old_local = self._claim_counts[fn_name]
+                self._claim_counts[fn_name] = (max(old_host, host_used), old_local)
+            else:
+                self._claim_counts[fn_name] = (host_used, local_now)
+        return fn_name, ("" if fn_name else str(said.get("why") or ""))
 
     def attempt(self, agent: Agent, function: str, source: str) -> dict:
         return self._req("POST", "/collab/attempt", {"agent": agent.name, "function": function, "source": source})
@@ -833,6 +870,8 @@ class Link:
                 net.remote_event(pid, ev["kind"], ev["detail"], ev["agent"] or "host", ev["created_at"])
         self.claims = [c for c in st.get("claims") or [] if not (c["agent"] or "").startswith(mine)]
         self.members = st.get("members") or []
+        if "max_attempts" in st:
+            self.max_attempts = max_attempts_of(st)
         self.cursor["e"], self.cursor["a"] = st.get("e", self.cursor["e"]), st.get("a", self.cursor["a"])
 
     def _apply_fork(self, st: dict) -> None:
@@ -853,6 +892,8 @@ class Link:
                 net.remote_event(pid, ev["kind"], ev["detail"], ev["agent"] or "host", ev["created_at"])
         self.claims = [c for c in st.get("claims") or [] if not (c["agent"] or "").startswith(mine)]
         self.members = st.get("members") or []
+        if "max_attempts" in st:
+            self.max_attempts = max_attempts_of(st)
         self.cursor["e"] = st.get("e", self.cursor["e"])
 
     def pull(self, ref: str) -> bool:

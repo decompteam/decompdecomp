@@ -261,7 +261,7 @@ def project_info(net: RomNetwork, slug: str) -> str:
         text += (f"\nThe project's owner chose the order helpers take functions in: {CLAIM_ORDERS[order]}. "
                  "claim_function without a function follows it; name a function to get that one.\n")
     if (cap := net.max_attempts(slug)):
-        text += (f"\nThe project's owner set a limit of {cap} attempt{'s' * (cap != 1)} per function: "
+        text += (f"\nThe project's owner set a limit of {cap} helper attempt{'s' * (cap != 1)} per function: "
                  "automatic claims skip functions that reached it, and compile_and_diff stops once a function "
                  "reaches it.\n")
     return text + (f"\nThe user's instructions for this project (they come first):\n{wish}" if wish else "")

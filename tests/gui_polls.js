@@ -446,7 +446,13 @@ const settle = async () => { for (let i = 0; i < SETTLE_TICKS; i++) await tick()
       const invalidReverted = { value: elements.maxAttempts.value, callCount: calls.length };
       api = async () => { throw new Error("The project is read-only."); };
       await setMaxAttempts("50");
-      return { initial, saved, invalidReverted, reverted: elements.maxAttempts.value, text: elements.maxAttemptsHint.textContent, notes };
+      const reverted = elements.maxAttempts.value;
+      const revertedText = elements.maxAttemptsHint.textContent;
+      renderMaxAttempts({ slug: "a", kind: "rom", max_attempts: 0, room: { role: "guest", max_attempts: 12 } });
+      const guestHostOnly = { value: elements.maxAttempts.value, text: elements.maxAttemptsHint.textContent };
+      renderMaxAttempts({ slug: "a", kind: "rom", max_attempts: 8, room: { role: "guest", max_attempts: 12 } });
+      const guestBoth = { value: elements.maxAttempts.value, text: elements.maxAttemptsHint.textContent };
+      return { initial, saved, invalidReverted, reverted, text: revertedText, guestHostOnly, guestBoth, notes };
     } finally {
       api = was.api; toast = was.toast; S.slug = was.slug; S.ov = was.ov;
       document.getElementById = original;
