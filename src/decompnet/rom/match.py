@@ -16,6 +16,7 @@ reads, both sides are shown with the same names (the symbol table's names for th
 
 from __future__ import annotations
 
+import inspect
 import re
 import struct
 from dataclasses import dataclass
@@ -43,8 +44,23 @@ _WIDTH = {0x20: 1, 0x24: 1, 0x28: 1, 0x21: 2, 0x25: 2, 0x29: 2, 0x23: 4, 0x27: 4
 _ADDS = {0x20, 0x21, 0x22, 0x23, 0x2C, 0x2D, 0x2E, 0x2F}  # SPECIAL's add/addu/sub/subu/dadd/daddu/dsub/dsubu
 _ADDI = {0x08, 0x09, 0x18, 0x19}  # addi/addiu/daddi/daddiu
 _LUI = 0x0F
+_SHF_WRITE, _SHF_ALLOC, _SHF_EXECINSTR = 0x1, 0x2, 0x4
+_RODATA_SECTIONS = (".rodata", ".rodata1", ".rdata", ".sdata2")
+_RODATA_PREFIXES = (".rodata.", ".rdata.", ".sdata2.")
+_LIT_SECTIONS = (".lit4", ".lit8")
 
-ReadFn = Callable[[int, int], "bytes | None"]
+ReadFn = Callable[..., "bytes | None"]
+
+
+def _is_rodata(sec) -> bool:
+    """Whether an ELF section holds read-only data (never `.bss` or writable `.data`/`.sdata`)."""
+    if sec["sh_type"] == "SHT_NOBITS" or not (sec["sh_flags"] & _SHF_ALLOC) or sec["sh_flags"] & _SHF_EXECINSTR:
+        return False
+    if sec.name in _LIT_SECTIONS:
+        return True  # MIPS literal pools are read-only constants even when assemblers mark them SHF_WRITE|GPREL
+    if sec["sh_flags"] & _SHF_WRITE:
+        return False
+    return sec.name in _RODATA_SECTIONS or sec.name.startswith(_RODATA_PREFIXES)
 
 
 @dataclass
@@ -162,6 +178,14 @@ class _Linker:
     def __init__(self, obj: bytes, name: str, target: RomTarget, symbols: SymbolTable, read: ReadFn):
         self.elf = ELFFile(BytesIO(obj))
         self.name, self.target, self.symbols, self.read = name, target, symbols, read
+        try:
+            params = inspect.signature(read).parameters
+        except (TypeError, ValueError):
+            params = {}
+        self._read_takes_rodata = (
+            "rodata" in params
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        )
         self.symtab = self.elf.get_section_by_name(".symtab")
         self.problems: list[str] = []
         self.local_map: dict[tuple[int, int], int] = {}  # (section index, offset) -> ROM address
@@ -374,20 +398,27 @@ class _Linker:
             return None, None
         return None, (s["st_shndx"], in_sec)
 
+    def _read_section(self, sec, addr: int, n: int) -> bytes | None:
+        """Read ROM bytes for a datum in `sec`, allowing unmapped overlay tails only for read-only sections (#312)."""
+        if self._read_takes_rodata:
+            return self.read(addr, n, rodata=_is_rodata(sec))
+        return self.read(addr, n)
+
     def place_pointees(self) -> None:
         """Data the candidate's data points at (a table of strings) goes where the ROM's pointers point."""
         todo = list(self.data)
         while todo:
             shndx, off = todo.pop()
-            if self.elf.get_section(shndx)["sh_type"] == "SHT_NOBITS":
+            sec = self.elf.get_section(shndx)
+            if sec["sh_type"] == "SHT_NOBITS":
                 continue
             addr, length = self.data[(shndx, off)], self.extent(shndx, off)
-            data = self.elf.get_section(shndx).data()
+            data = sec.data()
             for at, rtype, s in self._relocs_in(shndx):
                 if rtype != R_MIPS_32 or not off <= at <= off + length - 4:
                     continue
                 _, own = self._pointee(s, int.from_bytes(data[at:at + 4], self.target.order))
-                if own is None or own in self.data or (rom := self.read(addr + at - off, 4)) is None:
+                if own is None or own in self.data or (rom := self._read_section(sec, addr + at - off, 4)) is None:
                     continue
                 self.local_map[own] = self.data[own] = int.from_bytes(rom, self.target.order)
                 self.widths[own] = None
@@ -443,7 +474,7 @@ class _Linker:
             del mine[max(run, self.widths.get((shndx, off)) or 0):]
         width = None if run else self.widths.get((shndx, off))
         n = self.significant(bytes(mine), addr, width)
-        rom = self.read(addr, n)
+        rom = self._read_section(sec, addr, n)
         if rom is None:
             # #335: a table of addresses the candidate's code indexes, reached only through an address in the ROM's
             # code where the ROM stores nothing, was skipped unverified: a wrong entry could match that way (a

@@ -114,13 +114,16 @@ def _segment_type(seg) -> str:
     return ""
 
 
+_BSS_TYPES = {"bss", ".bss", "sbss", ".sbss"}
+
+
 def _has_bss(seg: dict) -> bool:
     if int(seg.get("bss_size") or 0) > 0:
         return True
     for sub in seg.get("subsegments") or ():
-        if isinstance(sub, dict) and sub.get("type") == "bss":
+        if isinstance(sub, dict) and sub.get("type") in _BSS_TYPES:
             return True
-        if isinstance(sub, list) and len(sub) > 1 and sub[1] == "bss":
+        if isinstance(sub, list) and len(sub) > 1 and sub[1] in _BSS_TYPES:
             return True
     return False
 
@@ -173,13 +176,76 @@ def tail_ends_from_config(path: Path, rom_size: int) -> dict[tuple[int, int, int
         key = (start, end, vram)
         nxt = raw[nxt_idx]
         nxt_vram = int(nxt["vram"]) if isinstance(nxt, dict) and nxt.get("vram") is not None else None
-        if (_has_bss(seg) or any(_segment_type(raw[j]) == "bss" for j in range(i + 1, nxt_idx))
+        if (_has_bss(seg) or any(_segment_type(raw[j]) in _BSS_TYPES for j in range(i + 1, nxt_idx))
                 or _segment_type(nxt) != "bin" or (nxt_vram is not None and nxt_vram != vram + end - start)):
             out[key] = end
             continue
         bin_end = next((starts[j] for j in range(nxt_idx + 1, len(raw)) if starts[j] is not None), rom_size)
         out[key] = max(end, min(bin_end, rom_size))
     return out
+
+
+def tail_end(seg: Segment, segs: list[Segment], rom_size: int, tails: dict[tuple[int, int, int], int]) -> int:
+    """ROM end of the unmapped `bin` gap immediately after `seg` (where an overlay's `.rodata` can sit, #312).
+
+    Bounded by the next mapped segment in ROM and EOF so a tail read never crosses into another segment or past the
+    image; empty when another mapped segment spans `seg.rom_end` or `tails` has no tail for `seg` (declared `.bss`,
+    trailing `pad`, missing/unreadable config, or a non-splat layout).
+    """
+    if any(o.rom_start < seg.rom_end < o.rom_end for o in segs):
+        return seg.rom_end
+    next_start = min((o.rom_start for o in segs if o.rom_start >= seg.rom_end), default=rom_size)
+    limit = min(next_start, rom_size)
+    return max(seg.rom_end, min(tails.get((seg.rom_start, seg.rom_end, seg.vram), seg.rom_end), limit))
+
+
+def rom_reader(rom: bytes, segs: list[Segment], tails: dict[tuple[int, int, int], int],
+               caller: tuple[int, int, int | None] | None = None, *, error: type[Exception] = RomError):
+    """Build a `(addr, n, *, rodata=False)` reader over `rom` and its mapped `segs`.
+
+    `caller` is `(vram, size, rom_offset)` for a function being judged, or `None` for address-only callers.
+    When `rodata=True`, also check the caller's segment's trailing `bin` gap (`tails`), raising `error` if another
+    mapped segment covers any of `[addr, addr + n)` with different bytes instead of silently hiding it. Non-rodata
+    reads (`rodata=False`, e.g. `.data` or `.bss`) never read unmapped tails so an overlay's `.bss` is not compared
+    with unrelated ROM bytes.
+    """
+    preferred = []
+    if caller is not None and caller[2] is not None:
+        vram, size, rom_offset = caller
+        preferred = [s for s in segs if s.contains(vram, size) and s.rom_start + vram - s.vram == rom_offset]
+    preferred_tails = [(s, tail_end(s, segs, len(rom), tails)) for s in preferred]
+
+    def read(addr: int, n: int, *, rodata: bool = False) -> bytes | None:
+        if n < 0:
+            return None
+        candidates = [s for s in preferred if s.contains(addr, n)]
+        if not candidates:
+            candidates = [s for s in segs if s.contains(addr, n)]
+            if rodata and preferred_tails:
+                tail_hits = [s for s, end in preferred_tails
+                             if end > s.rom_end and s.vram <= addr and s.rom_start + addr - s.vram + n <= end]
+                if tail_hits:
+                    overlapping = [s for s in segs if s.vram < addr + n and addr < s.vram + (s.rom_end - s.rom_start)]
+                    for t in tail_hits:
+                        t_at = t.rom_start + addr - t.vram
+                        for m in overlapping:
+                            lo, hi = max(addr, m.vram), min(addr + n, m.vram + (m.rom_end - m.rom_start))
+                            m_at = m.rom_start + lo - m.vram
+                            if rom[t_at + (lo - addr):t_at + (hi - addr)] != rom[m_at:m_at + (hi - lo)]:
+                                raise error(f"Cannot verify bytes at 0x{addr:X}: multiple ROM overlays cover this "
+                                            "address and the caller's ROM offset does not select one.")
+                    if not candidates:
+                        candidates = tail_hits
+        offsets = {s.rom_start + addr - s.vram for s in candidates}
+        # None means unbacked memory to the linker and skips verification. Ambiguity must fail instead.
+        if caller is not None and len(offsets) > 1:
+            raise error(f"Cannot verify bytes at 0x{addr:X}: multiple ROM overlays cover this address "
+                        "and the caller's ROM offset does not select one.")
+        if candidates:
+            at = candidates[0].rom_start + addr - candidates[0].vram
+            return rom[at:at + n]
+        return None
+    return read
 
 
 def code_ranges(path: Path) -> list[tuple[int, int, int]]:

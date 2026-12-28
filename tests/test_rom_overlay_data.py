@@ -91,6 +91,7 @@ def _overlay():
 def _judge(obj, target, fn, rom, segments):
     net = object.__new__(Core)
     net._roms = {1: (bytes(rom), segments)}
+    net._rom_tails = {}
     net.is_rom = lambda proj: True
     net.console = lambda proj: SimpleNamespace(link_function=match.link)
     net._rom_target = lambda fn: target

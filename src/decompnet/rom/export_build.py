@@ -387,35 +387,35 @@ def check(name: str) -> bool:
     target = match.target_from_split(rf, table.resolve, big, B.get("gp") or 0)
     image = (ROOT / B["image"]).read_bytes()
 
-    def read(addr: int, n: int) -> bytes | None:
-        if n < 0:
-            return None
-        segs = B["segments"]
-        own = [i for i, seg in enumerate(segs) if seg["kind"] == "code" and fn["rom"] is not None
-               and seg["vram"] <= fn["vram"] < seg["vram"] + ((seg["end"] if seg["end"] is not None else len(image)) - seg["start"])
-               and seg["start"] + fn["vram"] - seg["vram"] == fn["rom"]]
-        for i in own:
-            seg = segs[i]
+    segs = B["segments"]
+    code_segs = [split.Segment(s["name"], s["start"], min(s["end"] if s["end"] is not None else len(image), len(image)),
+                               s["vram"])
+                 for s in segs if s["kind"] == "code"]
+    tails: dict[tuple[int, int, int], int] | None = None
+    splat_yaml = ROOT / "splat.yaml"
+    if splat_yaml.exists():
+        import yaml
+
+        try:
+            tails = split.tail_ends_from_config(splat_yaml, len(image))
+        except (OSError, yaml.YAMLError, ValueError, TypeError, KeyError):
+            tails = None
+    if tails is None:
+        tails = {}
+        for i, seg in enumerate(segs):
+            if seg["kind"] != "code":
+                continue
             end = min(seg["end"] if seg["end"] is not None else len(image), len(image))
-            at = seg["start"] + addr - seg["vram"]
-            if seg["vram"] <= addr and at + n <= end:
-                return image[at:at + n]
-        for i in own:
-            seg = segs[i]
-            end = seg["end"] if seg["end"] is not None else len(image)
-            at = seg["start"] + addr - seg["vram"]
-            if not seg.get("bss_size") and not seg.get("bss") and i + 1 < len(segs) and segs[i + 1].get("incbin"):
-                nxt = segs[i + 1]
-                tail_end = segs[i + 2]["start"] if i + 2 < len(segs) else len(image)
-                if nxt["start"] == end and seg["vram"] <= addr and at + n <= min(tail_end, len(image)):
-                    return image[at:at + n]
-        for seg in segs:
-            if seg["kind"] == "code":
-                size = (seg["end"] if seg["end"] is not None else len(image)) - seg["start"]
-                if seg["vram"] <= addr and addr + n <= seg["vram"] + size:
-                    at = seg["start"] + addr - seg["vram"]
-                    return image[at:at + n]
-        return None
+            key = (seg["start"], end, seg["vram"])
+            # export.py files main's .bss.s under every code segment loaded below it, so check only the segment's
+            # own bss_size/bss_vram, never seg["bss"].
+            if (not seg.get("bss_size") and seg.get("bss_vram") is None
+                    and i + 1 < len(segs) and segs[i + 1].get("incbin") and segs[i + 1]["start"] == end):
+                next_start = segs[i + 2]["start"] if i + 2 < len(segs) else len(image)
+                tails[key] = max(end, min(next_start, len(image)))
+            else:
+                tails[key] = end
+    read = split.rom_reader(image, code_segs, tails, (fn["vram"], len(target.code), fn["rom"]))
 
     cfg = compiler_config(ROOT, {"compiler": compiler_for(B, fn["vram"])})
     text = (ROOT / src).read_text(encoding="utf-8")
@@ -425,7 +425,11 @@ def check(name: str) -> bool:
     if not res.ok:
         print(res.log)
         return False
-    linked = match.link(res.obj, name, target, table, read)
+    try:
+        linked = match.link(res.obj, name, target, table, read)
+    except split.RomError as e:
+        print(f"{name}: {e}")
+        return False
     if not linked.exact:
         print(f"{name}: not identical yet")
         for p in linked.problems:

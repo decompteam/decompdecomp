@@ -31,7 +31,7 @@ class Core(Network):
         self._syms: dict[int, SymbolTable] = {}
         self._sym_override: dict[int, SymbolTable] = {}
         self._roms: dict[int, tuple[bytes, list[split.Segment]]] = {}
-        self._rom_tails: dict[int, dict[tuple[int, int, int], int] | None] = {}
+        self._rom_tails: dict[int, dict[tuple[int, int, int], int]] = {}
         self._xrefs: dict[int, dict] = {}
         self._draft_locks: dict[int, threading.Lock] = {}  # function id -> held while its machine draft is made
         self._headers: dict[tuple, object] = {}  # (project id, header version, for m2c) -> its declarations
@@ -211,40 +211,26 @@ class Core(Network):
             rom = (root / cfg["rom"]["file"]).read_bytes()
             segs = [split.Segment(**s) for s in cfg["segments"]]
             self._roms[proj["id"]] = (rom, segs)
-            if hasattr(self, "_rom_tails"):
-                self._rom_tails[proj["id"]] = self._load_rom_tails(root, len(rom), cfg)
+            self._rom_tails[proj["id"]] = self._load_rom_tails(root, len(rom), cfg)
         return self._roms[proj["id"]]
 
     @staticmethod
-    def _load_rom_tails(root: Path, rom_size: int, cfg: dict) -> dict[tuple[int, int, int], int] | None:
-        """Per-segment ROM tail bounds from the project's splat config, {} for non-splat layouts, or None when a
-        splat project has no config on disk (fall back to unmapped ROM gaps)."""
-        if root.is_dir():
-            for path in sorted(root.glob("*.yaml")):
-                try:
-                    tails = split.tail_ends_from_config(path, rom_size)
-                except Exception:
-                    continue
-                if tails is not None:
-                    return tails
-        return None if consoles.of(cfg).layout == "splat" else {}
+    def _load_rom_tails(root: Path, rom_size: int, cfg: dict) -> dict[tuple[int, int, int], int]:
+        """Per-segment ROM tail bounds from the project's splat config, or {} for non-splat layouts and when no
+        readable splat config is on disk (never fall back to unmapped gaps, which would lose `main`'s `.bss`
+        protection)."""
+        if consoles.of(cfg).layout != "splat" or not root.is_dir():
+            return {}
+        import yaml
 
-    @staticmethod
-    def _tail_end(seg: split.Segment, segs: list[split.Segment], rom_size: int,
-                  tails: dict[tuple[int, int, int], int] | None) -> int:
-        """ROM end of the unmapped `bin` gap immediately after `seg` (where an overlay's .rodata can sit, #312).
-
-        Bounded by the next mapped segment in ROM and EOF so a tail read never crosses into another segment or past
-        the image; empty when another mapped segment covers `seg.rom_end` or `tails` says the segment has no tail
-        (declared `.bss`, trailing `pad`, or a non-splat layout).
-        """
-        if any(o.rom_start < seg.rom_end < o.rom_end for o in segs):
-            return seg.rom_end
-        next_start = min((o.rom_start for o in segs if o.rom_start >= seg.rom_end), default=rom_size)
-        limit = min(next_start, rom_size)
-        if tails is None:
-            return max(seg.rom_end, limit)
-        return max(seg.rom_end, min(tails.get((seg.rom_start, seg.rom_end, seg.vram), seg.rom_end), limit))
+        for path in sorted(root.glob("*.yaml")):
+            try:
+                tails = split.tail_ends_from_config(path, rom_size)
+            except (OSError, yaml.YAMLError, ValueError, TypeError, KeyError):
+                continue
+            if tails is not None:
+                return tails
+        return {}
 
     def _read_tail(self, proj, addr: int, n: int) -> tuple[bytes, str] | None:
         """Read from the nearest preceding segment's trailing `bin` gap when no mapped segment covers `addr` (#312).
@@ -256,12 +242,11 @@ class Core(Network):
         if n < 0:
             return None
         rom, segs = self._rom(proj)
-        rom_tails = getattr(self, "_rom_tails", None)
-        tails = rom_tails.get(proj["id"]) if rom_tails is not None else None
+        tails = self._rom_tails.get(proj["id"], {})
         hits = []
         for s in segs:
-            tail_end = self._tail_end(s, segs, len(rom), tails)
-            if tail_end > s.rom_end and s.vram <= addr and s.rom_start + addr - s.vram + n <= tail_end:
+            end = split.tail_end(s, segs, len(rom), tails)
+            if end > s.rom_end and s.vram <= addr and s.rom_start + addr - s.vram + n <= end:
                 hits.append((s.vram + (s.rom_end - s.rom_start), s))
         if not hits:
             return None
@@ -274,41 +259,12 @@ class Core(Network):
         return rom[at:at + n], best[0].name
 
     def reader(self, proj, fn=None):
-        """Read helpers and constants from the caller's overlay (including its trailing `bin` gap, #312), then
+        """Read helpers and constants from the caller's overlay (and its `.rodata` bin tail, #312), then
         unambiguous shared segments."""
         rom, segs = self._rom(proj)
-        rom_tails = getattr(self, "_rom_tails", None)
-        tails = rom_tails.get(proj["id"]) if rom_tails is not None else None
-        preferred = []
-        if fn is not None and fn["rom_offset"] is not None:
-            preferred = [s for s in segs if s.contains(fn["vram"], fn["size"]) and
-                         s.rom_start + fn["vram"] - s.vram == fn["rom_offset"]]
-        # Tail bounds for the caller's segment(s): checked before falling back to other segments so an overlay's
-        # own .rodata tail wins over an unrelated overlay that happens to overlap that VRAM.
-        preferred_tails = [(s, self._tail_end(s, segs, len(rom), tails)) for s in preferred]
-
-        def read(addr: int, n: int) -> bytes | None:
-            if n < 0:
-                return None
-            candidates = [s for s in preferred if s.contains(addr, n)]
-            if not candidates and preferred_tails:
-                tail_hits = [s for s, tail_end in preferred_tails
-                             if tail_end > s.rom_end and s.vram <= addr
-                             and s.rom_start + addr - s.vram + n <= tail_end]
-                if tail_hits:
-                    candidates = tail_hits
-            if not candidates:
-                candidates = [s for s in segs if s.contains(addr, n)]
-            offsets = {s.rom_start + addr - s.vram for s in candidates}
-            # None means unbacked memory to the linker and skips verification. Ambiguity must fail instead.
-            if fn is not None and len(offsets) > 1:
-                raise NetworkError(f"Cannot verify bytes at 0x{addr:X}: multiple ROM overlays cover this address "
-                                   "and the caller's ROM offset does not select one.")
-            if candidates:
-                at = candidates[0].rom_start + addr - candidates[0].vram
-                return rom[at:at + n]
-            return None
-        return read
+        tails = self._rom_tails.get(proj["id"], {})
+        caller = (fn["vram"], fn["size"], fn["rom_offset"]) if fn is not None else None
+        return split.rom_reader(rom, segs, tails, caller, error=NetworkError)
 
     def _function(self, name: str, project: str | None):
         """Functions can also be named by address (0x80001234), handy for agents reading assembly, and the way

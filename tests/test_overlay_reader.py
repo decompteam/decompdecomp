@@ -17,6 +17,7 @@ def engine(segments=None):
         Segment("second", 8, 16, 0x1000),
         Segment("resident", 16, 24, 0x2000),
     ])}
+    net._rom_tails = {}
     return net
 
 
