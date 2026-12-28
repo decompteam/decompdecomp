@@ -106,13 +106,13 @@ def test_task_scoped_tool_names_narrow_each_helpers_schema(platform, fork):
     assert tools.POLISH_ONLY.isdisjoint(work_tools)
     assert {"claim_function", "compile_and_diff", "release_function"} <= work_tools
 
-    assert {"project_info", "get_function", "claim_readable", "make_readable", "rename_symbol",
-            "read_data", "add_note", "search_notes", "share_knowledge", "guide"} <= readable_tools
+    assert {"project_info", "get_function", "last_diff", "release_function", "claim_readable", "make_readable",
+            "rename_symbol", "read_data", "add_note", "search_notes", "share_knowledge", "guide"} <= readable_tools
     if fork:
         assert {"read_file", "search_code", "edit_file", "file_status", "tidy_done"} <= readable_tools
     else:
         assert {"get_context", "edit_context"} <= readable_tools
-    decompile_only = {"claim_function", "compile_and_diff", "last_diff", "release_function", "function_brief",
+    decompile_only = {"claim_function", "compile_and_diff", "function_brief",
                       "compile_patch", "try_recipes", "redraft", "split_function", "split_file", "join_functions",
                       "report_boundary", "compiler_map", "search_flags", "try_compiler", "suggest", "standins_for"}
     assert decompile_only.isdisjoint(readable_tools)
@@ -156,7 +156,8 @@ def test_project_tools_infers_a_managed_helpers_task_and_keeps_manual_mcp_full(t
     manual_names = set(tools.project_tools(net, "pc", manual_agent))
 
     assert "claim_function" in work_names and tools.POLISH_ONLY.isdisjoint(work_names)
-    assert {"claim_readable", "make_readable", "tidy_done", "rename_symbol"} <= polish_names
+    assert {"claim_readable", "make_readable", "tidy_done", "rename_symbol",
+            "release_function", "last_diff"} <= polish_names
     assert {"claim_function", "compile_and_diff", "search_flags", "join_functions", "report_boundary",
             "compile_patch", "try_recipes"}.isdisjoint(polish_names)
     assert {"claim_function", "claim_readable", "make_readable", "tidy_done"} <= manual_names
@@ -191,10 +192,10 @@ def test_tool_policy_presets_contain_only_real_tools():
         assert set(tool_policy.preset_disabled(preset)) <= real
 
 
-def test_project_info_deduplicates_knowledge_and_instructions_for_managed_helpers(tmp_path):
-    """Manager.prompt already sends shared knowledge and project instructions at session start; managed helpers
-    calling project_info on turn 1 get a short pointer instead of duplicating kilobytes, while manual MCP and direct
-    project_info calls keep the full text."""
+def test_project_info_deduplicates_knowledge_and_keeps_live_instructions_for_managed_helpers(tmp_path):
+    """Manager.prompt already sends shared knowledge at session start; managed helpers calling project_info get a
+    short pointer for shared knowledge instead of duplicating kilobytes, while live project instructions (including
+    mid-session edits) are always returned and manual MCP / direct calls keep the full text."""
     net = RomNetwork(tmp_path / "app.db", tmp_path / "ws")
     with net.store.tx() as db:
         pid = db.execute("INSERT INTO projects(slug,name,description,arch,big_endian,root,config) VALUES(?,?,?,?,?,?,?)",
@@ -227,9 +228,17 @@ def test_project_info_deduplicates_knowledge_and_instructions_for_managed_helper
         assert "Player velocity is stored in fixed-point Q16.16." in full
         assert "Prefer clean structs for player state." in full
     assert "Player velocity is stored in fixed-point Q16.16." not in managed
-    assert "Prefer clean structs for player state." not in managed
-    assert "already in your session prompt" in managed
+    assert "Shared knowledge is already in your session prompt." in managed
+    assert "Prefer clean structs for player state." in managed
     assert "ROM (NROM, E)" in managed
+
+    # Mid-session instruction edits are picked up immediately by managed helpers calling project_info.
+    net.set_instructions("rom", "Switch focus to audio helpers next.")
+    updated_managed = tools.call(net, managed_agent, "rom", "project_info", {})
+    assert "Player velocity is stored in fixed-point Q16.16." not in updated_managed
+    assert "Shared knowledge is already in your session prompt." in updated_managed
+    assert "Switch focus to audio helpers next." in updated_managed
+    assert "Prefer clean structs for player state." not in updated_managed
 
 
 def test_fork_compile_and_diff_api_schema_documents_batch_judging():

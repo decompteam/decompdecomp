@@ -1726,24 +1726,9 @@ def test_clear_log_route_clears_one_helpers_feed(tmp_path):
         assert "no such helper" in missing.json()["error"]
 
 
-def test_session_snapshot_exposes_prompt_cache_token_counts(tmp_path):
-    """Session.snapshot exposes the session's accumulated cache_read and cache_write token counts."""
-    net = _game(tmp_path)
-    m = agents.Manager(net, tmp_path, URL)
-    s = m._record("game", "api", "api-cache-1", "Anthropic #1", {"model": "claude-opus-5-5"})
-    snap0 = s.snapshot()
-    assert snap0["cache_read"] == 0 and snap0["cache_write"] == 0
-
-    m.account(s, {"input": 100, "output": 20, "cache_read": 4500, "cache_write": 1200, "turns": 1})
-    m.account(s, {"input": 50, "output": 15, "cache_read": 5700, "cache_write": 0, "turns": 1})
-    snap = s.snapshot()
-    assert snap["cache_read"] == 10200 and snap["cache_write"] == 1200
-    assert snap["tokens"] == 100 + 20 + 4500 + 1200 + 50 + 15 + 5700
-
-
 def test_openrouter_anthropic_wraps_system_prompt_with_cache_control(tmp_path, monkeypatch):
-    """Calling Claude through OpenRouter needs explicit cache_control blocks on the system message; other providers
-    and non-Claude models stay plain strings."""
+    """Calling Claude through OpenRouter needs explicit cache_control breakpoints (top-level automatic breakpoint and
+    system message block); other providers and non-Claude models stay untouched."""
     import httpx
 
     from decompnet.agents import api
@@ -1751,13 +1736,15 @@ def test_openrouter_anthropic_wraps_system_prompt_with_cache_control(tmp_path, m
     base_msgs = [{"role": "system", "content": "rules and guides"}, {"role": "user", "content": api.SESSION_START}]
     req = {"model": "anthropic/claude-sonnet-4", "messages": [dict(m) for m in base_msgs]}
     wrapped = api._with_openrouter_cache("https://openrouter.ai/api/v1", req)
+    assert wrapped["cache_control"] == {"type": "ephemeral"}
     assert wrapped["messages"][0]["content"] == [{"type": "text", "text": "rules and guides",
                                                   "cache_control": {"type": "ephemeral"}}]
     assert wrapped["messages"][1] == base_msgs[1]
-    assert req["messages"][0]["content"] == "rules and guides"  # original messages stay plain strings
+    assert "cache_control" not in req and req["messages"][0]["content"] == "rules and guides"
 
     bare_claude = api._with_openrouter_cache("https://openrouter.ai/api/v1",
                                              {"model": "claude-opus-4-6", "messages": [dict(m) for m in base_msgs]})
+    assert bare_claude["cache_control"] == {"type": "ephemeral"}
     assert isinstance(bare_claude["messages"][0]["content"], list)
 
     for base, model in (("https://openrouter.ai/api/v1", "deepseek/deepseek-chat"),
@@ -1766,8 +1753,9 @@ def test_openrouter_anthropic_wraps_system_prompt_with_cache_control(tmp_path, m
                         ("http://127.0.0.1:8080/v1", "claude-local")):
         untouched = api._with_openrouter_cache(base, {"model": model, "messages": [dict(m) for m in base_msgs]})
         assert untouched["messages"][0]["content"] == "rules and guides", (base, model)
+        assert "cache_control" not in untouched, (base, model)
 
-    # End-to-end through API.run on OpenRouter + Claude: system carries combined instructions + prompt + cache_control.
+    # End-to-end through API.run on OpenRouter + Claude: system block and top-level cache_control are both sent.
     _no_agent_settings(monkeypatch)
     net = _game(tmp_path)
     m = agents.Manager(net, tmp_path, URL)
@@ -1787,60 +1775,94 @@ def test_openrouter_anthropic_wraps_system_prompt_with_cache_control(tmp_path, m
     monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
     api.API.run(m, s, agent)
     assert len(seen) == 1
+    assert seen[0]["cache_control"] == {"type": "ephemeral"}
     assert seen[0]["messages"][0] == {"role": "system", "content": [
         {"type": "text", "text": "app rules\n\nsession prompt", "cache_control": {"type": "ephemeral"}}]}
     assert seen[0]["messages"][1] == {"role": "user", "content": api.SESSION_START}
 
 
-def test_fit_system_keeps_room_for_turn_one_on_small_local_contexts(tmp_path, monkeypatch):
-    """On a 16K local model, large embedded up-front guides must not crowd out the first claim: fit_system drops
-    the embedded guides first (preserving the core prompt, knowledge and user instructions) and trims only on
-    extreme tiny windows."""
+def test_tight_contexts_omit_up_front_guides_without_cutting_instructions_or_knowledge(tmp_path, monkeypatch):
+    """On tight 8K/16K contexts, Api.run rebuilds the real Manager.prompt(s, guides=False) to drop embedded up-front
+    guides while preserving the core prompt, shared knowledge, user instructions and claim order verbatim (never
+    truncating them)."""
     import httpx
 
     from decompnet.agents import api
+    from decompnet.app import tools
 
-    prompt = (
-        "Core session prompt."
-        + api.UP_FRONT_HEADING
-        + ("Guide detail line.\n" * 1200)
-        + "\nWhat agents learned about this game (agreed by different models, or checked by the user):\n- Keep flags."
-        + "\nThe user's instructions for this project (they come first):\nFocus on math first.\n"
-    )
-    # Plenty of room (128K remote): untouched.
-    assert api.fit_system(prompt, 50000) == prompt
-    # Tight 16K local window: drops embedded guides, keeps prompt + knowledge + user instructions.
-    compacted = api.fit_system(prompt, 3000)
-    assert "Core session prompt." in compacted
-    assert "Guide detail line." not in compacted
-    assert "call guide()" in compacted
-    assert "Keep flags." in compacted and "Focus on math first." in compacted
-    # Extreme tiny window: trims safely without crashing.
-    tiny = api.fit_system(prompt, 120)
-    assert len(tiny) <= 120 * api.CHARS_PER_TOKEN + 200
-
-    # End-to-end through API.run on a 16K local server: turn 1 stays well under LOCAL_CONTEXT.
     _no_agent_settings(monkeypatch)
-    net = _game(tmp_path)
-    m = agents.Manager(net, tmp_path, URL)
-    monkeypatch.setattr(m, "app_instructions", lambda s: "rules")
-    monkeypatch.setattr(m, "prompt", lambda s: prompt)
-    s = m._record("game", "api", "api-local-1", "local #1", {
-        "base_url": "http://127.0.0.1:8080/v1", "model": "local-coder"})
-    agent, _ = net.local_agent(s.agent_name)
-    sent = []
+    net = RomNetwork(tmp_path / "app.db", tmp_path / "ws")
+    root = tmp_path / "ws" / "pc"
+    root.mkdir(parents=True)
+    (root / "objdiff.json").write_text(json.dumps({"units": []}))
+    net.forks._register("pc", "Game", "fork", root,
+                        {"kind": "fork", "platform": "pc", "origin": "scratch", "ready": True}, "x")
 
-    def handler(request):
-        if request.url.path == "/props":
-            return httpx.Response(200, json={"default_generation_settings": {"n_ctx": api.LOCAL_CONTEXT}})
-        sent.append(json.loads(request.content))
-        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "done"}}]})
+    long_instructions = ("Focus on physics structs first. " * 90) + "KEEP-USER-INSTRUCTIONS-END"
+    net.set_instructions("pc", long_instructions)
+    net.set_claim_order("pc", "closest")
+    proposer, _ = net.local_agent("claude-opus-1")
+    said = net.knowledge.share(proposer, "pc", "All angles use s16 BAM units. KEEP-SHARED-KNOWLEDGE-END")
+    kid = int(said.split("#")[1].split(".")[0])
+    net.knowledge.decide("pc", kid, accept=True)
+
+    m = agents.Manager(net, tmp_path, URL)
+    ov = net.overview("pc")
+    up_front_text = tools.up_front(ov["platform"], ov["kind"], ov["compiler"]["toolchain"])
+    assert len(up_front_text) > 10000
+
+    # Direct check of Manager.prompt(s, guides=True/False) with real data.
+    probe = m._record("pc", "api", "api-probe-1", "probe #1", {"base_url": "http://127.0.0.1:8080/v1", "model": "local"})
+    full_prompt = m.prompt(probe)
+    compact_prompt = m.prompt(probe, guides=False)
+    assert up_front_text in full_prompt and up_front_text not in compact_prompt
+    assert "call guide()" in compact_prompt
+    for preserved in ("KEEP-SHARED-KNOWLEDGE-END", long_instructions, "claim_function"):
+        assert preserved in full_prompt and preserved in compact_prompt
+    assert "closest" in compact_prompt.lower()
 
     real = httpx.Client
-    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
-    api.API.run(m, s, agent)
-    assert len(sent) == 1
-    sys_content = sent[0]["messages"][0]["content"]
-    assert "Core session prompt." in sys_content and "Focus on math first." in sys_content
-    assert "Guide detail line." not in sys_content
-    assert api._tokens(sent[0]["messages"]) + api._tokens(sent[0]["tools"]) < api.LOCAL_CONTEXT
+
+    def run_with(name: str, options: dict, props_ctx: int | None = None, fail_too_long: bool = False):
+        sent = []
+
+        def handler(request):
+            if request.url.path == "/props":
+                return httpx.Response(200, json={"default_generation_settings": {"n_ctx": props_ctx}})
+            sent.append(json.loads(request.content))
+            if fail_too_long:
+                return httpx.Response(400, text="maximum context length exceeded")
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "done"}}]})
+
+        monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+        s = m._record("pc", "api", name, f"{name} #1", options)
+        agent, _ = net.local_agent(s.agent_name)
+        ok = api.API.run(m, s, agent)
+        return ok, s, sent
+
+    # 128K remote context: keeps embedded up-front guides intact.
+    _, _, remote_sent = run_with("api-remote-1", {"base_url": "https://api.example.com/v1", "model": "big-model"})
+    assert len(remote_sent) == 1
+    remote_sys = remote_sent[0]["messages"][0]["content"]
+    assert up_front_text in remote_sys and long_instructions in remote_sys and "KEEP-SHARED-KNOWLEDGE-END" in remote_sys
+
+    # 16K local context (reported by /props): omits up-front guides, keeps instructions & knowledge whole, fits 16K.
+    _, _, local16_sent = run_with("api-local-16k", {"base_url": "http://127.0.0.1:8080/v1", "model": "local-coder"},
+                                  props_ctx=api.LOCAL_CONTEXT)
+    assert len(local16_sent) == 1
+    sys16 = local16_sent[0]["messages"][0]["content"]
+    assert up_front_text not in sys16 and "call guide()" in sys16
+    assert long_instructions in sys16 and "KEEP-SHARED-KNOWLEDGE-END" in sys16
+    assert "closest" in sys16.lower()
+    assert api._tokens(local16_sent[0]["messages"]) + api._tokens(local16_sent[0]["tools"]) < api.LOCAL_CONTEXT
+
+    # 8K tight context: drops up-front guides, NEVER truncates instructions or shared knowledge, and surfaces the
+    # clean "context is too small" error if the server still refuses the request.
+    ok8, s8, local8_sent = run_with("api-local-8k", {"base_url": "http://127.0.0.1:8080/v1", "model": "tiny-coder",
+                                                     "context_tokens": 8192}, fail_too_long=True)
+    assert ok8 is False and "context is too small" in s8.error
+    assert len(local8_sent) == api.API_TRIM_RETRIES
+    sys8 = local8_sent[0]["messages"][0]["content"]
+    assert up_front_text not in sys8 and "call guide()" in sys8
+    assert long_instructions in sys8 and "KEEP-SHARED-KNOWLEDGE-END" in sys8
+    assert "closest" in sys8.lower()

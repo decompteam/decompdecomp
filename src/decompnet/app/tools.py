@@ -259,18 +259,17 @@ def project_info(net: RomNetwork, slug: str, agent: Agent | None = None) -> str:
             + "".join(f" 0x{a:X}-0x{b:X}" for a, b in s.get("ranges", [])) + f": {s['text'][:200]} [{len(s['agents'])} agree"
             + (f"; {s['check']}" if s["check"] else "") + "]" for s in open_)
     known = "" if net.fork_slug(slug) else net.knowledge.for_prompt(slug)
-    if managed:
-        # Manager.prompt already sends shared knowledge and project instructions at session start;
-        # repeating them in project_info duplicated several kilobytes on turn 1.
-        parts = [label for label, present in (("shared knowledge", known), ("project instructions", wish)) if present]
-        if parts:
-            text += f"\n({' and '.join(parts).capitalize()} are already in your session prompt.)\n"
-    elif known:
-        text += "\n" + known + "\n"
+    if known:
+        if managed:
+            # Manager.prompt already sends shared knowledge at session start; repeating it in project_info
+            # duplicated several kilobytes on turn 1. Project instructions stay here so mid-session edits show up.
+            text += "\n(Shared knowledge is already in your session prompt.)\n"
+        else:
+            text += "\n" + known + "\n"
     if (order := net.claim_order(slug)):
         text += (f"\nThe project's owner chose the order helpers take functions in: {CLAIM_ORDERS[order]}. "
                  "claim_function without a function follows it; name a function to get that one.\n")
-    return text + (f"\nThe user's instructions for this project (they come first):\n{wish}" if wish and not managed else "")
+    return text + (f"\nThe user's instructions for this project (they come first):\n{wish}" if wish else "")
 
 
 def _project_info(net: RomNetwork, slug: str) -> str:
@@ -394,7 +393,8 @@ LTCG_ONLY = {"standins_for"}  # only projects of games built with link-time code
 # tokens and invites helpers to call tools outside their task.
 POLISH_ONLY = frozenset({"claim_readable", "make_readable", "tidy_done"})
 READABLE_TOOLS = frozenset({
-    "project_info", "get_function", "get_context", "edit_context", "rename_symbol",
+    "project_info", "get_function", "last_diff", "release_function",
+    "get_context", "edit_context", "rename_symbol",
     "read_data", "get_class", "guess_struct", "list_functions", "add_note",
     "share_knowledge", "claim_readable", "make_readable", "tidy_done",
     "search_notes", "find_similar", "guide",

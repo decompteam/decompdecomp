@@ -43,18 +43,10 @@ API_TIMEOUT, API_CONNECT_TIMEOUT = 300, 15
 PROPS_TIMEOUT = 5  # asking a llama.cpp server its context
 MIN_CONTEXT = 2048
 MIN_BUDGET = 512  # floor for the conversation budget after schema / trim retries so fit() never gets <= 0
-MIN_WORK_TOKENS = 2048  # room left for the first claim before dropping embedded guides on tight local contexts
-MIN_SYSTEM_TOKENS = 512  # never trim the system prompt smaller than this on extreme tiny contexts
+MIN_WORK_TOKENS = 2048  # room left for the first claim before omitting up-front guides on tight contexts
 LOCAL_CONTEXT = 16384  # what a local server runs when it doesn't say (they often run small contexts)
 REMOTE_CONTEXT = 128000
 SESSION_START = "Begin your session."
-UP_FRONT_HEADING = "\nKnow-how you'd otherwise read with guide() (more topics: guide()):\n\n"
-_PROMPT_TRAILERS = (
-    "\nWhat agents learned about this game ",
-    "\nProposals waiting for a second model ",
-    "\nThe user's instructions for this project (they come first):\n",
-    "\nThe project's owner chose the order helpers take functions in: ",
-)
 CHARS_PER_TOKEN = 3  # code and assembly run about 3 characters a token
 TOKENS_PER_MESSAGE = 4  # what a message costs beyond its text
 TRIM_ABOVE, TRIM_TO = 300, 240  # characters: an old message longer than this is cut to this
@@ -128,16 +120,20 @@ class Api(Agent):
         task = "readable" if s.options.get("task") == "readable" else "work"
         schema = api_tool_schemas(fork=bool(net.fork_slug(s.slug)),
                                   names=tools.project_tools(net, s.slug, agent, task=task))
+        instructions = manager.app_instructions(s)
         # Put the static prompt and up-front guides in `system` (with a short user kick-off) so fold() and fit()
         # editing messages[2:] never invalidate the cached system prefix on Anthropic or OpenRouter.
-        system_text = "\n\n".join(part for part in (manager.app_instructions(s), manager.prompt(s)) if part)
+        system_text = "\n\n".join(part for part in (instructions, manager.prompt(s)) if part)
         count = int(s.options.get("per_session", PER_SESSION))
         used_tool, done = False, 0
         with httpx.Client(timeout=httpx.Timeout(API_TIMEOUT, connect=API_CONNECT_TIMEOUT)) as client:
             window = context_window(client, base, s.options)
             s.push("info", f"session {s.runs}: {model} via {base} ({window // 1000}K tokens of context)")
             budget = max(MIN_BUDGET, int(window * API_CONTEXT_SHARE) - _tokens(schema))  # room for reply and tools
-            system_text = fit_system(system_text, max(MIN_SYSTEM_TOKENS, budget - MIN_WORK_TOKENS))
+            if _tokens(system_text) > budget - MIN_WORK_TOKENS:
+                # Omit the embedded up-front guides on tight contexts (the helper can still call guide()), without
+                # ever truncating the core prompt, shared knowledge, user instructions or claim order.
+                system_text = "\n\n".join(part for part in (instructions, manager.prompt(s, guides=False)) if part)
             messages = [{"role": "system", "content": system_text},
                         {"role": "user", "content": SESSION_START}]
             start = len(messages)
@@ -343,8 +339,8 @@ def api_usage(usage: dict) -> dict:
 
 
 def _is_openrouter_anthropic(base: str, model: str) -> bool:
-    """OpenRouter's OpenAI-compatible route for Claude models needs an explicit cache_control block on the system
-    prompt; without it, OpenRouter bills the full static prompt and guides uncached on every turn."""
+    """OpenRouter's OpenAI-compatible route for Claude models needs explicit cache_control breakpoints (on the
+    system prompt and top-level for the growing conversation); without them, OpenRouter bills every turn uncached."""
     host = re.sub(r"^\w+://", "", base.strip()).split("/", 1)[0].rsplit("@", 1)[-1].split(":", 1)[0].lower()
     if host != "openrouter.ai" and not host.endswith(".openrouter.ai"):
         return False
@@ -353,14 +349,17 @@ def _is_openrouter_anthropic(base: str, model: str) -> bool:
 
 
 def _with_openrouter_cache(base: str, request: dict) -> dict:
-    """Wrap the system prompt with Anthropic's ephemeral cache breakpoint when calling Claude via OpenRouter."""
+    """Add Anthropic's automatic top-level breakpoint and wrap the system prompt with an ephemeral cache breakpoint
+    when calling Claude via OpenRouter."""
     if not _is_openrouter_anthropic(base, str(request.get("model") or "")):
         return request
+    out = {**request, "cache_control": {"type": "ephemeral"}}
     msgs = request.get("messages") or []
-    if not msgs or msgs[0].get("role") != "system" or not isinstance(msgs[0].get("content"), str) or not msgs[0]["content"]:
-        return request
-    cached = {**msgs[0], "content": [{"type": "text", "text": msgs[0]["content"], "cache_control": {"type": "ephemeral"}}]}
-    return {**request, "messages": [cached, *msgs[1:]]}
+    if msgs and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str) and msgs[0]["content"]:
+        cached = {**msgs[0], "content": [{"type": "text", "text": msgs[0]["content"],
+                                          "cache_control": {"type": "ephemeral"}}]}
+        out["messages"] = [cached, *msgs[1:]]
+    return out
 
 
 def _complete(client, base: str, headers: dict, request: dict, stop, native: bool = False) -> httpx.Response:
@@ -461,26 +460,6 @@ def _too_long(r) -> bool:
     """The server refused the request because it doesn't fit the model's context."""
     return r.status_code in TOO_LONG_STATUSES and bool(re.search(
         r"context|too long|exceed|maximum.*tokens|n_ctx|prompt is too|reduce the length", r.text[:TOO_LONG_READ], re.I))
-
-
-def fit_system(text: str, max_tokens: int) -> str:
-    """Keep the static system prompt within `max_tokens` so small local contexts still have room for the first
-    claim: drop the embedded up-front guides first (the agent can still call guide()), then trim only if still
-    over the cap."""
-    if not text or max_tokens <= 0 or _tokens(text) <= max_tokens:
-        return text
-    if (idx := text.find(UP_FRONT_HEADING)) != -1:
-        after = idx + len(UP_FRONT_HEADING)
-        tail_starts = [pos for marker in _PROMPT_TRAILERS if (pos := text.find(marker, after)) != -1]
-        tail = text[min(tail_starts):] if tail_starts else ""
-        note = "\n(Up-front guides omitted to fit this model's context; call guide() when you need a topic.)\n"
-        text = text[:idx] + note + tail
-        if _tokens(text) <= max_tokens:
-            return text
-    limit = max(TRIM_TO, (max_tokens - TOKENS_PER_MESSAGE) * CHARS_PER_TOKEN)
-    if len(text) <= limit:
-        return text
-    return text[:limit] + "\n[... system prompt trimmed to fit this model's context]"
 
 
 def fit(messages: list[dict], budget: int, keep: int = 2) -> int:
