@@ -1047,15 +1047,35 @@ class Manager:
                                  "AND (size IS NULL OR size > 0)", proj["id"])
         return row["n"]
 
+    def _open_under_cap(self, slug: str) -> tuple[int, int, int]:
+        """(open functions, how many reached the project's max_attempts cap, cap)."""
+        proj = self.net.project_row(slug)
+        cap = network.max_attempts_of(self.net.cfg(proj))
+        if not cap:
+            return 0, 0, 0
+        rows = self.net.store.all("SELECT id, attempts FROM functions WHERE project_id=? AND status='open' "
+                                  "AND (size IS NULL OR size > 0)", proj["id"])
+        capped = sum(self.net.store.counted(r)["attempts"] >= cap for r in rows)
+        return len(rows), capped, cap
+
     def _ruled_out(self, slug: str, agent_name: str) -> int:
-        """How many functions are open when this helper said of every one that no C makes it (0 otherwise): the claim
-        order never hands them back to it (Network.claim_row), so a session could only find nothing to do. Its
-        sessions failed one after another into a pause (FAST_FAILURES_TO_PAUSE) instead, on a demo whose last open
-        function was a hand-written helper both agents of one model had ruled out."""
+        """How many functions are open (and under any per-function attempt limit) when this helper said of every one
+        that no C makes it (0 otherwise): the claim order never hands them back to it (Network.claim_row), so a
+        session could only find nothing to do. Its sessions failed one after another into a pause
+        (FAST_FAILURES_TO_PAUSE) instead, on a demo whose last open function was a hand-written helper both agents
+        of one model had ruled out."""
         proj = self.net.project_row(slug)
         waiting = self.net.awaiting_verdict(proj)
-        n = self._left(slug)
-        return n if n and sum(agent_name in said for said in waiting.values()) == n else 0
+        if not waiting:
+            return 0
+        cap = network.max_attempts_of(self.net.cfg(proj))
+        if not cap:
+            n = self._left(slug)
+            return n if n and sum(agent_name in said for said in waiting.values()) == n else 0
+        rows = self.net.store.all("SELECT id, name, attempts FROM functions WHERE project_id=? AND status='open' "
+                                  "AND (size IS NULL OR size > 0)", proj["id"])
+        eligible = [r["name"] for r in rows if self.net.store.counted(r)["attempts"] < cap]
+        return len(eligible) if eligible and all(agent_name in waiting.get(name, {}) for name in eligible) else 0
 
     def account(self, s: Session, usage: dict) -> None:
         """Add what a session spent to the helper, the session and the project (kept in its config)."""
@@ -1158,12 +1178,22 @@ class Manager:
             if self._left(s.slug, task := s.options.get("task") or "") == 0:
                 self._finish(s, f"nothing left to {'polish' if task == 'readable' else 'decompile'} here 🎉")
                 break
-            if task != "readable" and (ruled := self._ruled_out(s.slug, agent.name)):
-                self._finish(s, f"nothing left it can do: the {ruled} open function{'s' * (ruled != 1)} "
-                                f"{'are ones' if ruled != 1 else 'is one'} it found no C makes. Set "
-                                f"{'them' if ruled != 1 else 'it'} aside in {'their' if ruled != 1 else 'its'} panel, "
-                                "or start a helper of another model to look")
-                break
+            if task != "readable":
+                total_open, capped, attempt_cap = self._open_under_cap(s.slug)
+                if attempt_cap and total_open and capped == total_open:
+                    self._finish(
+                        s,
+                        f"every open function ({total_open}) has reached the project's limit of {attempt_cap} "
+                        f"attempt{'s' * (attempt_cap != 1)} per function: raise or clear the limit in Agents to "
+                        "continue",
+                    )
+                    break
+                if (ruled := self._ruled_out(s.slug, agent.name)):
+                    self._finish(s, f"nothing left it can do: the {ruled} open function{'s' * (ruled != 1)} "
+                                    f"{'are ones' if ruled != 1 else 'is one'} it found no C makes. Set "
+                                    f"{'them' if ruled != 1 else 'it'} aside in {'their' if ruled != 1 else 'its'} panel, "
+                                    "or start a helper of another model to look")
+                    break
             if (cap := self.over_budget(s.slug)) is not None:
                 self._finish(s, f"the agents on this project report ≈ ${cap:.2f} in tokens, its budget (Setup)")
                 break
@@ -1319,6 +1349,10 @@ class Manager:
         if (order := self.net.claim_order(s.slug)):
             text += (f"\nThe project's owner chose the order helpers take functions in: {network.CLAIM_ORDERS[order]}. "
                      "claim_function without a function follows it; one you name still comes.\n")
+        if (cap := self.net.max_attempts(s.slug)):
+            text += (f"\nThe project's owner set a limit of {cap} attempt{'s' * (cap != 1)} per function: "
+                     "automatic claims skip functions that reached it, and compile_and_diff stops once a function "
+                     "reaches it.\n")
         return text
 
     def _prompt(self, s: Session) -> str:

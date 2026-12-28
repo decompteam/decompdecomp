@@ -9,7 +9,7 @@ import re
 import time
 
 from ... import arch
-from ...network import CLAIM_ORDERS, Agent, NetworkError
+from ...network import CLAIM_ORDERS, MAX_ATTEMPTS_CEILING, Agent, NetworkError, max_attempts_of
 from ...rom.symbols import IDENT, Symbol, SymbolTable
 from .common import _ADDRESS
 
@@ -352,6 +352,35 @@ class EditMixin:
     def claim_order(self, slug: str) -> str:
         order = self.cfg(self._project(slug)).get("claim_order") or ""
         return order if order in CLAIM_ORDERS else ""
+
+    def set_max_attempts(self, slug: str, limit: int | str | None) -> int:
+        """Upper limit on compile attempts per function across the project (#432); 0 or empty means no limit."""
+        if limit is None or (isinstance(limit, str) and not limit.strip()):
+            n = 0
+        elif isinstance(limit, bool):
+            raise NetworkError("max attempts must be a whole number (0 for no limit)")
+        else:
+            try:
+                if isinstance(limit, float):
+                    if not limit.is_integer():
+                        raise ValueError
+                    n = int(limit)
+                elif isinstance(limit, str):
+                    n = int(limit.strip(), 10)
+                elif isinstance(limit, int):
+                    n = limit
+                else:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise NetworkError("max attempts must be a whole number (0 for no limit)") from None
+        if n < 0 or n > MAX_ATTEMPTS_CEILING:
+            raise NetworkError(f"max attempts must be between 0 and {MAX_ATTEMPTS_CEILING} (0 for no limit)")
+        self._update_cfg(slug, lambda cfg: cfg.__setitem__("max_attempts", n) if n
+                         else cfg.pop("max_attempts", None))
+        return n
+
+    def max_attempts(self, slug: str) -> int:
+        return max_attempts_of(self.cfg(self._project(slug)))
 
     def set_title(self, slug: str, title: str) -> str:
         """The name the project shows by, which the user can change: a disc's title is often only its serial

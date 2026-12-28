@@ -29,7 +29,7 @@ from pathlib import Path
 from .. import compiler, consoles, toolchains
 from ..forks.project import STATE
 from ..hostenv import NO_WINDOW, stop_process_tree
-from ..network import CLAIM_ORDERS, SET_ASIDE_META, NetworkError
+from ..network import CLAIM_ORDERS, SET_ASIDE_META, NetworkError, max_attempts_of
 from ..scoring import percent_text
 from . import save_readme
 
@@ -358,6 +358,7 @@ def _manifest_from_rows(net, proj, cfg: dict, rows, folder: Path) -> tuple[dict,
         "compiler": cfg.get("compiler"), "compiler_ranges": cfg.get("compiler_ranges") or [],
         "instructions": cfg.get("instructions") or "", "knowledge": knowledge,
         "claim_order": cfg.get("claim_order") or "",
+        "max_attempts": max_attempts_of(cfg),
         "priority": cfg.get("priority") or [],
         "auto_compiler": cfg.get("auto_compiler"),
         "knowledge_auto": bool(cfg.get("knowledge_auto")), "headers": {u: _header_file(u) for u in sorted(units)},
@@ -784,6 +785,11 @@ def _apply_context(net, slug: str, folder: Path, manifest: dict, log,
         cfg["instructions"] = manifest.get("instructions") or ""
         order = manifest.get("claim_order") or ""
         cfg["claim_order"] = order if order in CLAIM_ORDERS else ""
+        cap = max_attempts_of(manifest)
+        if cap:
+            cfg["max_attempts"] = cap
+        else:
+            cfg.pop("max_attempts", None)
         cfg["priority"] = manifest.get("priority") or []
         cfg["auto_compiler"] = manifest.get("auto_compiler")
         cfg["knowledge_auto"] = bool(manifest.get("knowledge_auto"))

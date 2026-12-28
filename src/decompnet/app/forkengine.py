@@ -55,6 +55,7 @@ from ..network import (
     Agent,
     Network,
     NetworkError,
+    max_attempts_of,
     model_of,
     move_on_brief,
     set_aside,
@@ -3256,8 +3257,9 @@ class ForkEngine:
         unit = fp.unit(fn["unit"])
         lines = [f"## {header}: {fn['name']}  ({proj['name']})", f"unit {unit.name}, {fn['size']} bytes"]
         if fn["status"] != "matched":
-            lines.append(move_on_brief(fn))
-            lines += tried_brief(self.net.store.counted(fn))
+            counted = self.net.store.counted(fn)
+            lines.append(move_on_brief(counted, max_attempts_of(cfg)))
+            lines += tried_brief(counted)
         if meta.get("demangled"):
             lines.append(f"C++ name: {meta['demangled']}")
         if unit.scratch:
@@ -3643,10 +3645,10 @@ class ForkEngine:
         if name is None:  # (the host's word: what's left and why, as its own agents hear it)
             return why or "Nothing left to claim in this room: every function with a source file matches or someone is on it. 🎉"
         try:
-            fn = self.net.claim_row(agent, slug, name, strategy)
+            fn = self.net.claim_row(agent, slug, name, strategy, check_limit=False)
         except NetworkError:  # the host has a newer tree (new files, a split): follow it, then claim here
             link.sync()
-            fn = self.net.claim_row(agent, slug, name, strategy)
+            fn = self.net.claim_row(agent, slug, name, strategy, check_limit=False)
         return self.brief(fn, agent, "CLAIMED")
 
     def get_function(self, agent: Agent | None, slug: str, function: str) -> str:
