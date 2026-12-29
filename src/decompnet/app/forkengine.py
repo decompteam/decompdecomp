@@ -653,8 +653,10 @@ class ForkEngine:
                         log(f"{slug}: restored configure.py from an interrupted link trial")
             why = fp.build_problem()
             if why is not None and (fp.root / "objdiff.json").exists():
-                if not auto_reconfigure or cfg.get("skip_auto_reconfigure"):
+                if not auto_reconfigure or cfg.get("skip_auto_reconfigure") or cfg.get("reopened"):
                     log(f"{slug}: {why}; not running its configure step automatically")
+                    if cfg.get("reopened") and not cfg.get("skip_auto_reconfigure"):
+                        self.net._update_cfg(slug, lambda c: c.__setitem__("skip_auto_reconfigure", True))
                 else:
                     log(f"{slug}: {why}; running its setup's configure step again")
                     ok, tail = fp.reconfigure(cfg.get("version"), log=log)
@@ -706,6 +708,19 @@ class ForkEngine:
                 return {"slug": slug, "build_problem": None}
             self.net._update_cfg(slug, lambda c: c.__setitem__("build_problem", why))
             raise NetworkError(why)
+
+    def auto_start_allowed(self, slug: str) -> bool:
+        """Whether Console.on_start may run automatic migrations on this project (running .decomp.wtf.json setup
+        commands through reanalyse or committing analysis files to git).
+
+        Reopened project folders (#400) stay opted out so restarting the app never executes folder-defined commands
+        or commits on the user's current branch without asking."""
+        try:
+            _, _, cfg = self.get(slug)
+        except NetworkError:
+            return False
+        cfg = cfg or {}
+        return not (cfg.get("reopened") or cfg.get("skip_auto_build") or cfg.get("skip_auto_reconfigure"))
 
     def _preflight_once(self, slug: str) -> None:
         """The first look at a project in this run of the app (its page opened): pre-flight it in the background."""
@@ -1019,6 +1034,10 @@ class ForkEngine:
             "version": info["version"],
             "fork_kind": info["fork_kind"],
             "ready": False,
+            # Opened from an existing folder on disk (#400): keep pre-existing progress/best/*.c files protected
+            # until this database supersedes them, and never run console on_start upgrades (which execute
+            # .decomp.wtf.json setup commands or commit to the user's current git branch) without asking.
+            "reopened": True,
             # Never run objdiff.json's build command simply from viewing a reopened folder's functions; cleared once
             # the user explicitly starts a build, re-measure, or agent compile.
             "skip_auto_build": True,

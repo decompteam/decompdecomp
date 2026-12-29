@@ -162,7 +162,8 @@ class Core(Network):
         if self.is_rom(row):
             self.rangechecks.reopen(slug)
         last = self.store.one("SELECT COALESCE(MAX(id), 0) AS id FROM events WHERE project_id=?", row["id"])["id"]
-        self.console(row).on_start(self, slug, log=log)
+        if self.is_rom(row) or self.forks.auto_start_allowed(slug):
+            self.console(row).on_start(self, slug, log=log)
         n = self.not_c_from_notes(slug) + self.twins.set_aside_asm(self.project_row(slug))
         # what the console's work did, it said in the feed ("8 pieces of functions ... joined"): in the answer too
         done = [r["detail"] for r in self.store.all("SELECT detail FROM events WHERE project_id=? AND id>? AND "

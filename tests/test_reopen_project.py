@@ -1318,3 +1318,335 @@ def test_partly_built_folder_warns_offers_setup_and_opens_without_rollback(tmp_p
     res3 = net3.forks.open_existing(folder, log=lambda *_: None, run_commands=True)
     assert res3["ready"] is True and res3["matched"] == 1
     assert (folder / "build" / "game" / "u2.o").exists()
+
+
+def _init_git_repo(folder: Path) -> str:
+    def git(*args: str) -> str:
+        res = subprocess.run(["git", *args], cwd=folder, check=True, capture_output=True, text=True)
+        return res.stdout.strip()
+
+    git("init")
+    git("config", "user.name", "Test User")
+    git("config", "user.email", "test@example.invalid")
+    git("add", ".")
+    git("commit", "-m", "initial")
+    return git("rev-parse", "HEAD")
+
+
+def _git_head(folder: Path) -> str:
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=folder, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("case,platform,version,game_rel,stale_ninja", [
+    ("pc-healthy", "pc", "game", "orig/game.exe", False),
+    ("pc-stale-unticked", "pc", "game", "orig/game.exe", True),
+    ("xbox-healthy", "xbox", "xgame", "orig/xgame.exe", False),
+])
+def test_restart_on_start_never_runs_setup_or_commits_on_reopened_pc_and_xbox_folders(
+    tmp_path, monkeypatch, case, platform, version, game_rel, stale_ninja,
+):
+    """Restarting the app (run_consoles_start / Console.on_start / net.recheck) must NEVER run a reopened PC or
+    Xbox folder's .decomp.wtf.json setup commands or commit to its current git branch, even when the manifest has
+    an old `tools` or `analysis` value — both for healthy-looking folders and stale build.ninja folders."""
+    import logging
+
+    from decompnet import consoles
+    from decompnet.app.server import run_consoles_start
+    from decompnet.consoles.pc import scratch as pc_scratch
+
+    folder = _make_scratch_project(tmp_path / case, platform=platform, version=version,
+                                   compiler="MSVC/7.1", game_rel=game_rel)
+    marker = folder / "marker.txt"
+    (folder / "tools").mkdir(exist_ok=True)
+    (folder / "tools" / "dummy.py").write_text("# old tool\n", encoding="utf-8")
+    (folder / "configure.py").write_text(
+        "import pathlib\npathlib.Path('marker.txt').write_text('ran', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    manifest = json.loads((folder / ".decomp.wtf.json").read_text(encoding="utf-8"))
+    manifest["analysis"] = consoles.get("pc").ANALYSIS
+    manifest["tools"] = "old-tools"
+    manifest["setup"] = [["python", "configure.py"]]
+    (folder / ".decomp.wtf.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    (folder / "build.ninja").write_text(
+        "PY = /home/olduser/.local/share/uv/bin/python\nrule cc\n  command = $PY x\n" if stale_ninja
+        else "rule cc\n  command = cc $in\n",
+        encoding="utf-8",
+    )
+    head_before = _init_git_repo(folder)
+
+    monkeypatch.setattr(ForkProject, "report", lambda self: _fake_report())
+    monkeypatch.setattr(consoles.get(platform), "tool_args", lambda: [])
+    monkeypatch.setattr(pc_scratch, "missing", lambda *a, **kw: [])
+    monkeypatch.setattr(pc_scratch, "tools_version", lambda: "new-tools")
+    monkeypatch.setattr(pc_scratch, "write_tools", lambda root, ver: (
+        (root / "tools" / "dummy.py").write_text("# new tool\n", encoding="utf-8") and ["dummy.py"]
+    ) or ["dummy.py"])
+
+    net = RomNetwork(tmp_path / f"{case}.db", tmp_path / f"{case}-ws")
+    res = saves.restore(net, str(folder), log=lambda *_: None)
+    assert res["ready"] is True
+    assert not marker.exists()
+
+    # Simulate an app restart (run_consoles_start), direct Console.on_start, and background recheck.
+    run_consoles_start(net, logging.getLogger("test"), pause=0)
+    consoles.get(platform).on_start(net, res["slug"], log=lambda *_: None)
+    net.recheck(res["slug"], log=lambda *_: None)
+    assert not marker.exists(), f"{case}: on_start ran folder setup commands on restart!"
+    assert _git_head(folder) == head_before
+    assert json.loads((folder / ".decomp.wtf.json").read_text(encoding="utf-8"))["tools"] == "old-tools"
+
+    # Even after skip_auto_build is cleared (e.g. a later compile), restarting still won't silently run on_start.
+    net._update_cfg(res["slug"], lambda c: c.pop("skip_auto_build", None))
+    run_consoles_start(net, logging.getLogger("test"), pause=0)
+    consoles.get(platform).on_start(net, res["slug"], log=lambda *_: None)
+    assert not marker.exists()
+    assert _git_head(folder) == head_before
+
+    # If a healthy reopened folder later develops a stale build.ninja, preflight still never auto-runs configure.py.
+    if not stale_ninja:
+        (folder / "build.ninja").write_text(
+            "PY = /home/olduser/.local/share/uv/bin/python\nrule cc\n  command = $PY x\n", encoding="utf-8"
+        )
+        why = net.forks.preflight(res["slug"])
+        assert why is not None and "/home/olduser/" in why
+        assert not marker.exists()
+        assert net.forks.overview(res["slug"])["skip_auto_reconfigure"] is True
+
+    # Contrast: a non-reopened project created normally still gets on_start via run_consoles_start.
+    normal_folder = _make_scratch_project(tmp_path / f"{case}-normal", platform=platform, version=version,
+                                          compiler="MSVC/7.1", game_rel=game_rel)
+    (normal_folder / "tools").mkdir(exist_ok=True)
+    (normal_folder / "tools" / "dummy.py").write_text("# old\n", encoding="utf-8")
+    (normal_folder / "configure.py").write_text(
+        "import pathlib\npathlib.Path('marker.txt').write_text('ran', encoding='utf-8')\n", encoding="utf-8"
+    )
+    m2 = json.loads((normal_folder / ".decomp.wtf.json").read_text(encoding="utf-8"))
+    m2["analysis"] = consoles.get("pc").ANALYSIS
+    m2["tools"] = "old-tools"
+    m2["setup"] = [["python", "configure.py"]]
+    (normal_folder / ".decomp.wtf.json").write_text(json.dumps(m2, indent=2), encoding="utf-8")
+    _init_git_repo(normal_folder)
+    net_normal = RomNetwork(tmp_path / f"{case}-normal.db", tmp_path / f"{case}-normal-ws")
+    net_normal.forks._register("normal", "Normal", "from scratch", normal_folder,
+                               {"kind": "fork", "origin": "scratch", "platform": platform,
+                                "version": version, "ready": True}, "init")
+    run_consoles_start(net_normal, logging.getLogger("test"), pause=0)
+    assert (normal_folder / "marker.txt").read_text(encoding="utf-8") == "ran"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_restart_on_start_never_runs_setup_or_commits_on_reopened_ds_folder(tmp_path, monkeypatch):
+    """Restarting the app must never run a reopened DS folder's setup commands or commit via NDS.on_start."""
+    import logging
+
+    from decompnet import consoles
+    from decompnet.app.server import run_consoles_start
+    from decompnet.consoles.nds import recover as nds_recover
+    from decompnet.consoles.nds import scratch as nds_scratch
+
+    folder = _make_scratch_project(tmp_path / "ds-reopen", platform="nds", version="ADQE",
+                                   compiler="DS/1.2/sp4", game_rel="extract/baserom.nds")
+    marker = folder / "marker.txt"
+    (folder / "tools").mkdir(exist_ok=True)
+    (folder / "tools" / "dummy.py").write_text("# old\n", encoding="utf-8")
+    (folder / "configure.py").write_text(
+        "import pathlib\npathlib.Path('marker.txt').write_text('ran', encoding='utf-8')\n", encoding="utf-8"
+    )
+    manifest = json.loads((folder / ".decomp.wtf.json").read_text(encoding="utf-8"))
+    manifest["analysis"] = 1
+    manifest["setup"] = [["python", "configure.py"]]
+    (folder / ".decomp.wtf.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    head_before = _init_git_repo(folder)
+
+    monkeypatch.setattr(ForkProject, "report", lambda self: _fake_report())
+    monkeypatch.setattr(consoles.get("nds"), "tool_args", lambda: [])
+    monkeypatch.setattr(nds_scratch, "write_tools", lambda root: (
+        (root / "tools" / "dummy.py").write_text("# new\n", encoding="utf-8") or True
+    ))
+    monkeypatch.setattr(nds_recover, "recover", lambda *a, **kw: {"functions": 0})
+    monkeypatch.setattr(nds_recover, "move_boundaries", lambda *a, **kw: [])
+    monkeypatch.setattr(nds_recover, "merge_pieces", lambda *a, **kw: {})
+    monkeypatch.setattr(nds_recover, "joined_pieces", lambda *a, **kw: {})
+
+    net = RomNetwork(tmp_path / "ds.db", tmp_path / "ds-ws")
+    res = saves.restore(net, str(folder), log=lambda *_: None)
+    assert res["ready"] is True
+
+    run_consoles_start(net, logging.getLogger("test"), pause=0)
+    consoles.get("nds").on_start(net, res["slug"], log=lambda *_: None)
+    net.recheck(res["slug"], log=lambda *_: None)
+    assert not marker.exists()
+    assert _git_head(folder) == head_before
+    assert json.loads((folder / ".decomp.wtf.json").read_text(encoding="utf-8"))["analysis"] == 1
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("platform,version,compiler,game_rel", [
+    ("gc", "GCDE01", "GC/1.3.2", "orig/GCDE01/sys/main.dol"),
+    ("wii", "WIID01", "Wii/1.1", "orig/WIID01/sys/main.dol"),
+])
+def test_restart_on_start_never_commits_set_aside_or_runs_setup_on_reopened_gc_and_wii_folders(
+    tmp_path, monkeypatch, platform, version, compiler, game_rel,
+):
+    """Restarting the app must never commit config/<ver>/set_aside.json or run configure.py/setup commands via
+    tell_code_sections on a reopened GameCube or Wii folder."""
+    import logging
+
+    from decompnet import consoles
+    from decompnet.app.server import run_consoles_start
+    from decompnet.consoles.gc_wii import scratch as gc_scratch
+
+    folder = _make_scratch_project(tmp_path / f"{platform}-reopen", platform=platform, version=version,
+                                   compiler=compiler, game_rel=game_rel)
+    marker = folder / "marker.txt"
+    (folder / "config" / version).mkdir(parents=True, exist_ok=True)
+    (folder / "config" / version / "symbols.txt").write_text(
+        "OSInit = .text:0x80005100; // type:function size:0x20\n", encoding="utf-8"
+    )
+    (folder / "configure.py").write_text(
+        "import pathlib\npathlib.Path('marker.txt').write_text('ran', encoding='utf-8')\n", encoding="utf-8"
+    )
+    manifest = json.loads((folder / ".decomp.wtf.json").read_text(encoding="utf-8"))
+    manifest.pop("analysis", None)
+    manifest["setup"] = [["python", "configure.py"]]
+    (folder / ".decomp.wtf.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    head_before = _init_git_repo(folder)
+
+    monkeypatch.setattr(ForkProject, "report", lambda self: _fake_report())
+    monkeypatch.setattr(consoles.get(platform), "tool_args", lambda: [])
+    monkeypatch.setattr(gc_scratch, "tell_code_sections", lambda root, ver: (
+        (root / "configure.py").write_text("# modified by tell_code_sections\n", encoding="utf-8") and ["extab"]
+    ) or ["extab"])
+
+    net = RomNetwork(tmp_path / f"{platform}.db", tmp_path / f"{platform}-ws")
+    res = saves.restore(net, str(folder), log=lambda *_: None)
+    assert res["ready"] is True
+
+    run_consoles_start(net, logging.getLogger("test"), pause=0)
+    consoles.get(platform).on_start(net, res["slug"], log=lambda *_: None)
+    net.recheck(res["slug"], log=lambda *_: None)
+    assert not (folder / "config" / version / "set_aside.json").exists()
+    assert not marker.exists()
+    assert _git_head(folder) == head_before
+    assert "analysis" not in json.loads((folder / ".decomp.wtf.json").read_text(encoding="utf-8"))
+
+
+def test_save_best_updates_when_rescored_attempt_is_beaten_on_normal_and_reopened_projects(tmp_path, monkeypatch):
+    """If an attempt saved at a low score (e.g. score 16 / 98.0%) is later re-scored worse (e.g. 400, as
+    deep_permuter.baseline does after a header or compiler change) and a newer attempt beats the re-scored value
+    (e.g. 300), saving must write the newer attempt instead of leaving the outdated score-16 file stuck forever —
+    for both normal projects and reopened projects."""
+    workspace = tmp_path / "Decomp"
+    folder = _make_scratch_project(workspace / "rescore-normal", platform="gc", version="GCDE01",
+                                   compiler="GC/1.3.2", game_rel="orig/GCDE01/sys/main.dol", title="Rescore Normal")
+
+    # 1) Normal (non-reopened) project: exact repro from review.
+    net = RomNetwork(tmp_path / "normal.db", workspace)
+    net.forks._register("rescore-normal", "Rescore Normal", "from scratch", folder,
+                        {"kind": "fork", "origin": "scratch", "platform": "gc", "ready": True}, "init")
+    agent, _ = net.local_agent("helper-1")
+    with net.store.tx() as db:
+        db.execute(
+            "INSERT INTO functions(project_id,name,size,n_insns,status,unit,best_source,best_score,"
+            "best_agent_id,meta) VALUES(1,'open_fn',32,8,'open','main',?,16,?,?)",
+            ("int open_fn(void) { return 16; }", agent.id, json.dumps({"source": "src/main.c"})),
+        )
+    saves.save(net, "rescore-normal")
+    best_file = folder / "progress" / "best" / "open_fn.c"
+    assert "98.0% match (score 16)" in best_file.read_text(encoding="utf-8")
+
+    # Re-score the same code to 400 (as deep_permuter.baseline does), then record a new best at 300.
+    with net.store.tx() as db:
+        db.execute("UPDATE functions SET best_score=400 WHERE name='open_fn'")
+        db.execute("UPDATE functions SET best_source=?, best_score=300 WHERE name='open_fn'",
+                   ("int open_fn(void) { return 300; }",))
+    saves.save(net, "rescore-normal")
+    text_300 = best_file.read_text(encoding="utf-8")
+    assert "score 300" in text_300 and "return 300;" in text_300 and "score 16" not in text_300
+
+    # Re-scoring to 400 and saving before any new attempt also refreshes the recorded score.
+    with net.store.tx() as db:
+        db.execute("UPDATE functions SET best_score=400 WHERE name='open_fn'")
+    saves.save(net, "rescore-normal")
+    assert "score 400" in best_file.read_text(encoding="utf-8")
+
+    # Even a legacy best/*.c written before "(score N)" existed is updated on a normal project.
+    best_file.write_text(
+        "/* open_fn: the closest attempt so far, 98.0% match, by helper-1; it belongs in src/main.c */\n\n"
+        "int open_fn(void) { return 16; }\n",
+        encoding="utf-8",
+    )
+    with net.store.tx() as db:
+        db.execute("UPDATE functions SET best_source=?, best_score=300 WHERE name='open_fn'",
+                   ("int open_fn(void) { return 301; }",))
+    saves.save(net, "rescore-normal")
+    assert "score 300" in best_file.read_text(encoding="utf-8") and "return 301;" in best_file.read_text(encoding="utf-8")
+
+    # 2) Reopened project: pre-existing file stays protected until this DB supersedes it; once superseded (or once
+    # this DB re-scores the exact same C body), later re-scores + improvements update cleanly too.
+    folder2 = _make_scratch_project(workspace / "rescore-reopen", platform="gc", version="GCDE01",
+                                    compiler="GC/1.3.2", game_rel="orig/GCDE01/sys/main.dol", title="Rescore Reopen")
+    best2 = folder2 / "progress" / "best" / "open_fn.c"
+    best2.parent.mkdir(parents=True)
+    prior_20 = (
+        "/* open_fn: the closest attempt so far, 97.5% match (score 20), by old-helper; it belongs in src/main.c */\n\n"
+        "int open_fn(void) { return 20; }\n"
+    )
+    best2.write_text(prior_20, encoding="utf-8")
+    report = {
+        "measures": {"matched_code": 0, "total_code": 32, "matched_code_percent": 0.0,
+                     "matched_functions": 0, "total_functions": 1},
+        "units": [{
+            "name": "main",
+            "measures": {"matched_code": 0, "total_code": 32, "matched_data": 0, "total_data": 0},
+            "functions": [{"name": "open_fn", "size": 32, "fuzzy_match_percent": 40.0,
+                           "metadata": {"virtual_address": 0x80001020}}],
+        }],
+    }
+    monkeypatch.setattr(ForkProject, "report", lambda self: report)
+    net2 = RomNetwork(tmp_path / "reopen.db", workspace)
+    net2.forks.open_existing(folder2, log=lambda *_: None)
+    agent2, _ = net2.local_agent("helper-2")
+
+    # A worse attempt in the new DB still cannot overwrite the pre-existing score-20 file from the lost DB.
+    with net2.store.tx() as db:
+        db.execute("UPDATE functions SET best_source=?, best_score=400, best_agent_id=? WHERE name='open_fn'",
+                   ("int open_fn(void) { return 400; }", agent2.id))
+    saves.save(net2, "rescore-reopen")
+    assert best2.read_text(encoding="utf-8") == prior_20
+
+    # Beating score 20 with score 16 writes the new file and transfers ownership to this DB.
+    with net2.store.tx() as db:
+        db.execute("UPDATE functions SET best_source=?, best_score=16, best_agent_id=? WHERE name='open_fn'",
+                   ("int open_fn(void) { return 16; }", agent2.id))
+    saves.save(net2, "rescore-reopen")
+    assert "98.0% match (score 16)" in best2.read_text(encoding="utf-8")
+
+    # Now re-score to 400 and beat it with 300: must update best/open_fn.c to score 300!
+    with net2.store.tx() as db:
+        db.execute("UPDATE functions SET best_score=400 WHERE name='open_fn'")
+        db.execute("UPDATE functions SET best_source=?, best_score=300 WHERE name='open_fn'",
+                   ("int open_fn(void) { return 300; }",))
+    saves.save(net2, "rescore-reopen")
+    reopen_300 = best2.read_text(encoding="utf-8")
+    assert "score 300" in reopen_300 and "return 300;" in reopen_300 and "score 16" not in reopen_300
+
+    # Also: if a pre-existing file from a lost DB has its EXACT SAME C body re-scored worse in the reopened DB,
+    # saving refreshes the outdated score instead of keeping the stale score forever.
+    best2.write_text(
+        "/* open_fn: the closest attempt so far, 98.0% match (score 16), by old-helper; it belongs in src/main.c */\n\n"
+        "int open_fn(void) { return 16; }\n",
+        encoding="utf-8",
+    )
+    with net2.store.tx() as db:
+        db.execute("UPDATE functions SET best_source=?, best_score=400 WHERE name='open_fn'",
+                   ("int open_fn(void) { return 16; }",))
+    saves.save(net2, "rescore-reopen")
+    assert "score 400" in best2.read_text(encoding="utf-8")
+    with net2.store.tx() as db:
+        db.execute("UPDATE functions SET best_source=?, best_score=300 WHERE name='open_fn'",
+                   ("int open_fn(void) { return 302; }",))
+    saves.save(net2, "rescore-reopen")
+    assert "score 300" in best2.read_text(encoding="utf-8") and "return 302;" in best2.read_text(encoding="utf-8")

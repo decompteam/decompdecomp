@@ -516,16 +516,41 @@ def _render_partial(net, proj, folder: Path, names: list[str], *, headers: bool 
 
 _BEST_HEADER = re.compile(
     r"\A/\*[^\n]*?: the closest attempt so far,\s*([0-9]+(?:\.[0-9]+)?)%\s+match"
-    r"(?:\s*\(score\s+([0-9]+)\))?,\s*by\b"
+    r"(?:\s*\(score\s+([0-9]+)\))?,\s*by\b[^\n]*?\*/\s*"
 )
 
 
-def _saved_best_meta(text: str) -> tuple[float | None, int | None]:
-    """(match percentage, exact integer score or None) recorded in a saved project-mode best/<fn>.c header."""
+def _text_digest(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _saved_best_meta(text: str) -> tuple[float | None, int | None, str | None]:
+    """(match percentage, exact integer score or None, saved C body) from a project-mode best/<fn>.c file."""
     m = _BEST_HEADER.match(text)
     if not m:
-        return None, None
-    return float(m.group(1)), (int(m.group(2)) if m.group(2) is not None else None)
+        return None, None, None
+    return float(m.group(1)), (int(m.group(2)) if m.group(2) is not None else None), text[m.end():].strip()
+
+
+def _remember_saved_best(net, project_id: int, folder_key: str, saved: dict[str, str]) -> None:
+    """Record which best/<fn>.c files this database itself wrote into `folder_key` on a reopened project so later
+    saves always update them (including when deep_permuter.baseline re-scores an attempt worse) while still
+    protecting pre-existing files from before decomp.db was lost."""
+    with net.store.tx() as db:
+        row = db.execute("SELECT config FROM projects WHERE id=?", (project_id,)).fetchone()
+        if row is None:
+            return
+        cfg = json.loads(row["config"])
+        all_saved = dict(cfg.get("saved_best") or {})
+        if saved:
+            all_saved[folder_key] = saved
+        else:
+            all_saved.pop(folder_key, None)
+        if all_saved:
+            cfg["saved_best"] = all_saved
+        else:
+            cfg.pop("saved_best", None)
+        db.execute("UPDATE projects SET config=? WHERE id=?", (json.dumps(cfg), project_id))
 
 
 def _save_best(net, proj, folder: Path) -> dict:
@@ -533,11 +558,23 @@ def _save_best(net, proj, folder: Path) -> dict:
     (percentage and exact score), who wrote it and its source file in a comment at its top. Its matched C is in the
     project's own files.
 
-    When a project folder is re-opened after decomp.db was lost (#400), the new database has no saved best attempts
-    yet, so existing files in best/ are preserved whenever the project isn't set up/measured yet, whenever an open
+    For projects created normally in this database, every open function writes its current database best (so attempts
+    re-scored worse after a header or compiler change — e.g. deep_permuter.baseline — never leave an outdated score
+    blocking newer improvements).
+
+    When a project folder was re-opened after decomp.db was lost (#400), pre-existing files in best/ that this
+    database has not yet superseded are preserved whenever the project isn't set up/measured yet, whenever an open
     function has no best attempt in the database, or whenever the database's attempt isn't better than the saved
     file's recorded match quality (comparing exact scores when available so improvements within the same 0.1% are
-    never dropped); matched functions and strictly better attempts still clean up or update."""
+    never dropped); once this database writes a function's file (or re-scores the same C body), later saves treat
+    the database as authoritative for that function too."""
+    cfg = net.cfg(proj)
+    reopened = bool(cfg.get("reopened"))
+    try:
+        folder_key = str(folder.resolve())
+    except OSError:
+        folder_key = str(folder)
+    saved_best = dict((cfg.get("saved_best") or {}).get(folder_key) or {}) if reopened else {}
     names = {r["id"]: r["name"] for r in net.store.all("SELECT id, name FROM agents")}
     total_fns = net.store.one(
         "SELECT COUNT(*) AS n FROM functions WHERE project_id=? AND size > 0", proj["id"]
@@ -554,32 +591,43 @@ def _save_best(net, proj, folder: Path) -> dict:
         if path.is_symlink() or not path.is_file():
             raise NetworkError("Progress files must be regular files. Replace the conflicting path and try again.")
         prior[path.relative_to(folder).as_posix()] = path.read_text(encoding="utf-8")
-    if not net.cfg(proj).get("ready") or total_fns == 0:
+    next_saved_best: dict[str, str] = {}
+    if not cfg.get("ready") or total_fns == 0:
         files = dict(prior)
+        next_saved_best = dict(saved_best)
     else:
         files = {}
         for r in open_rows:
             rel = f"best/{_source_file(r['name'])}"
+            owned = reopened and rel in prior and saved_best.get(rel) == _text_digest(prior[rel])
             if r["best_source"] and r["best_score"] is not None:
                 pct = 100 * (1 - r["best_score"] / max(1, (r["n_insns"] or 1) * 100))
                 shown_pct = 100.0 if pct >= 100 else math.floor(max(0.0, pct) * 10) / 10
-                prior_pct, prior_score = _saved_best_meta(prior[rel]) if rel in prior else (None, None)
-                # Keep the existing saved file if the DB attempt is worse (or tied at the exact same recorded score).
-                # Legacy files without an exact score still protect higher percentages while allowing same-0.1%
-                # improvements to update and upgrade the header.
-                if prior_pct is not None and (
-                    shown_pct < prior_pct
-                    or (prior_score is not None and shown_pct == prior_pct and r["best_score"] >= prior_score)
-                ):
+                keep_prior = False
+                if reopened and rel in prior and not owned:
+                    prior_pct, prior_score, prior_body = _saved_best_meta(prior[rel])
+                    same_code = prior_body is not None and prior_body == r["best_source"].strip()
+                    # Protect unowned pre-existing files from before the DB was lost unless this DB's attempt is
+                    # strictly better (or re-scored the exact same C body). Legacy files without an exact score
+                    # still protect higher percentages while allowing same-0.1% improvements to upgrade the header.
+                    if not same_code and prior_pct is not None and (
+                        shown_pct < prior_pct
+                        or (prior_score is not None and shown_pct == prior_pct and r["best_score"] >= prior_score)
+                    ):
+                        keep_prior = True
+                if keep_prior:
                     files[rel] = prior[rel]
                 else:
                     source = json.loads(r["meta"] or "{}").get("source") or r["unit"]
-                    files[rel] = (
+                    written = (
                         f"/* {r['name']}: the closest attempt so far, {percent_text(pct)} match "
                         f"(score {r['best_score']}), by {names.get(r['best_agent_id'], '?')}; "
                         f"it belongs in {source} */\n\n"
                         + r["best_source"].strip() + "\n")
-            elif rel in prior:
+                    files[rel] = written
+                    if reopened:
+                        next_saved_best[rel] = _text_digest(written)
+            elif reopened and rel in prior and not owned:
                 files[rel] = prior[rel]
     readme = f"""# {proj['name']}: the closest attempts so far
 
@@ -593,6 +641,8 @@ match was judged byte for byte. No game data is in this folder.
     save_readme.update(net, proj, folder, readme, len(files))
     if not _publish(folder, files, prior):
         raise NetworkError("The save folder changed while it was being written. Save again after the change finishes.")
+    if reopened and next_saved_best != saved_best:
+        _remember_saved_best(net, proj["id"], folder_key, next_saved_best)
     return {"folder": str(folder), "matched": 0, "best": len(files)}
 
 
