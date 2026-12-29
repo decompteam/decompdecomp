@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import struct
@@ -176,6 +177,25 @@ def _validate_manifest(data: object) -> dict:
     return data
 
 
+# Files that do not count as a user's game copy inside a game-input directory like orig/<version>/.
+_PLACEHOLDER_FILES = {"thumbs.db", "desktop.ini", "readme", "readme.md", "readme.txt"}
+
+
+def _dir_has_game(folder: Path) -> bool:
+    """Whether a game-input directory like orig/<version>/ contains a real file, ignoring git placeholders
+    (.gitkeep, .gitignore), OS metadata (.DS_Store, Thumbs.db, desktop.ini), READMEs, and empty subdirectories."""
+    if not folder.is_dir():
+        return False
+    for dirpath, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in files:
+            if name.startswith(".") or name.lower() in _PLACEHOLDER_FILES:
+                continue
+            if (Path(dirpath) / name).is_file():
+                return True
+    return False
+
+
 def _validate_objdiff(data: object) -> dict:
     """Validate the shape of `objdiff.json` so malformed fields raise ValueError instead of AttributeError/TypeError."""
     if not isinstance(data, dict):
@@ -184,6 +204,10 @@ def _validate_objdiff(data: object) -> dict:
         val = data.get(key)
         if val is not None and not isinstance(val, str):
             raise ValueError(f"'{key}' must be a string")
+    custom_args = data.get("custom_args")
+    if custom_args is not None and (not isinstance(custom_args, list)
+                                    or not all(isinstance(arg, str) for arg in custom_args)):
+        raise ValueError("'custom_args' must be a list of strings")
     for key in ("units", "objects"):
         raw = data.get(key)
         if raw is None:
@@ -868,11 +892,19 @@ class ForkProject:
         from .. import consoles
 
         known = {c.id for c in consoles.CONSOLES}
+
+        def resolve(raw: str) -> str:
+            token = raw.strip().lower()
+            console = consoles.get(token)
+            if console.id not in known:
+                return ""
+            refined = console.fork_platform(self, token)
+            return refined if refined in known else console.id
+
         if self.platform:
             return self.platform
         if isinstance(value := (self.manifest or {}).get("platform"), str) and value.strip():
-            console = consoles.get(value.strip().lower())
-            return console.id if console.id in known else value.strip()
+            return resolve(value) or value.strip()
         path = self._splat_yaml()
         if path is not None:
             import yaml
@@ -883,10 +915,9 @@ class ForkProject:
                 config = None
             options = config.get("options") if isinstance(config, dict) else None
             value = options.get("platform") if isinstance(options, dict) else None
-            if isinstance(value, str):
-                console = consoles.get(value.strip().lower())
-                if console.id in known:
-                    return console.id
+            if isinstance(value, str) and value.strip():
+                if resolved := resolve(value):
+                    return resolved
         objdiff_path = self.root / "objdiff.json"
         if objdiff_path.is_file():
             try:
@@ -894,14 +925,19 @@ class ForkProject:
             except (OSError, ValueError):
                 cfg = None
             if isinstance(cfg, dict):
+                if isinstance(top := cfg.get("platform"), str) and top.strip():
+                    if resolved := resolve(top):
+                        return resolved
                 raw_units = cfg.get("units") or cfg.get("objects")
                 for unit in raw_units if isinstance(raw_units, list) else ():
                     scratch = unit.get("scratch") if isinstance(unit, dict) else None
                     val = scratch.get("platform") if isinstance(scratch, dict) else None
                     if isinstance(val, str) and val.strip():
-                        console = consoles.get(val.strip().lower())
-                        if console.id in known:
-                            return console.id
+                        if resolved := resolve(val):
+                            return resolved
+        for console in consoles.CONSOLES:
+            if (detected := console.fork_platform(self, "")) in known:
+                return detected
         return ""
 
     @classmethod
@@ -959,13 +995,28 @@ class ForkProject:
         if not game_path:
             game_present = None
         elif game_path.endswith("/"):
-            target_dir = root / game_path
-            game_present = target_dir.is_dir() and any(target_dir.iterdir())
+            game_present = _dir_has_game(root / game_path)
         else:
             game_present = (root / game_path).is_file()
         units = fp._units_of(objdiff_cfg) if has_objdiff else []
         target_units = [u for u in units if u.target is not None]
         targets_present = (any(u.target.is_file() for u in target_units) if target_units else True) if has_objdiff else False
+        build_problem = fp.build_problem() if has_objdiff else None
+        setup_cmds = fp.preview_setup_commands(version)
+        setup_commands: list[str] = []
+        command_reason: str | None = None
+        if not has_objdiff:
+            if game_present and need.get("auto") and setup_cmds:
+                setup_commands = [shlex.join(cmd) for cmd in setup_cmds]
+                command_reason = "missing_objdiff"
+        elif not targets_present:
+            if game_present and need.get("auto") and setup_cmds:
+                setup_commands = [shlex.join(cmd) for cmd in setup_cmds]
+                command_reason = "missing_targets"
+        elif build_problem is not None:
+            if fork_kind in ("manifest", "dtk", "configure") and setup_cmds:
+                setup_commands = [shlex.join(setup_cmds[0])]
+                command_reason = "stale_build"
         return {
             "root": str(root.resolve()),
             "title": title,
@@ -980,6 +1031,10 @@ class ForkProject:
             "has_objdiff": has_objdiff,
             "units": len(units),
             "targets_present": targets_present,
+            "build_problem": build_problem,
+            "needs_commands": bool(setup_commands),
+            "command_reason": command_reason,
+            "setup_commands": setup_commands,
             "game_path": game_path,
             "game_present": game_present,
             "auto_setup": bool(need.get("auto")),
@@ -1125,6 +1180,30 @@ class ForkProject:
             return disc._Disc(data).find(name)
         except (ValueError, IndexError, KeyError):
             return None
+
+    def preview_setup_commands(self, version: str | None = None) -> list[list[str]]:
+        """Read-only preview of the commands defined by this folder that setup or reconfigure would run, without
+        checking or downloading toolchains (used during inspection before opening a folder)."""
+        kind = self.kind()
+        if kind == "manifest":
+            m = _validate_manifest(self.manifest) if self.manifest is not None else {}
+            return [list(cmd) for cmd in (m.get("setup") or [])]
+        if kind == "dtk":
+            cmd = ["python", "configure.py"]
+            if version and len(self.versions()) > 1:
+                cmd += ["--version", version]
+            return [cmd, ["ninja"]]
+        if kind == "configure":
+            return [["python", "configure.py"], ["ninja"]]
+        if kind == "splat":
+            make = (self.root / "Makefile").read_text(errors="replace", encoding="utf-8")
+            chosen = [f"VERSION={version}"] if version and self.fork_game_versions() else []
+            steps = [["make", *chosen, t] for t in ("setup", "extract") if re.search(rf"^{t}\s*:", make, re.M)][:1]
+            return steps + [["make", *chosen, f"-j{os.cpu_count() or 4}"]]
+        if kind == "objdiff":
+            cfg = _validate_objdiff(json.loads((self.root / "objdiff.json").read_text(encoding="utf-8")))
+            return [[cfg.get("custom_make") or "make", *(cfg.get("custom_args") or [])]]
+        return []
 
     def setup_commands(self, version: str | None = None) -> list[list[str]]:
         """The commands that set the project up for a version of its game, as its kind of build does it."""

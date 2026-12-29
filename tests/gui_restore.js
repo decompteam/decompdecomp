@@ -10,7 +10,7 @@ const ctx = {
   esc: (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]),
   S: {}, location: {}, JOB_POLL_MS: 1,
   dialog() {
-    elements = Object.fromEntries(["rsSource", "rsGame", "rsOwn", "rsGameField", "rsOwnRow", "rsInfo",
+    elements = Object.fromEntries(["rsSource", "rsGame", "rsOwn", "rsRun", "rsGameField", "rsOwnRow", "rsRunRow", "rsInfo",
       "rsGo", "rsCancel", "rsWork", "rsStatus", "rsLog", "dialogBody"]
       .map((id) => [id, { value: "", checked: false, textContent: "", innerHTML: "", hidden: false, className: "" }]));
     elements.dialogBody.querySelector = (s) => elements[s.slice(1)];
@@ -164,14 +164,15 @@ async function main() {
   reopen();
   assert.equal(elements.rsGameField.hidden, true);
   assert.equal(elements.rsOwnRow.hidden, true);
+  assert.equal(elements.rsRunRow.hidden, true);
   assert.equal(elements.rsInfo.hidden, false);
   assert.match(elements.rsInfo.innerHTML, /Demo &lt;GC&gt;/);
   assert.match(elements.rsInfo.innerHTML, /GameCube/);
-  assert.match(elements.rsInfo.innerHTML, /Opens in place/);
+  assert.match(elements.rsInfo.innerHTML, /Opens in place: no files are copied or overwritten/);
   assert.equal(elements.rsGo.disabled, false);
   const projectOpen = elements.rsGo.onclick();
   assert.equal(elements.rsWork.hidden, false);
-  const restoreCalls = requests.filter(([url]) => url === "/api/restore");
+  let restoreCalls = requests.filter(([url]) => url === "/api/restore");
   assert.deepEqual(JSON.parse(JSON.stringify(restoreCalls[restoreCalls.length - 1][1].body)), { source: "/decomp/main-dol" });
   opening({ job: "third" });
   await tick();
@@ -179,5 +180,70 @@ async function main() {
   await projectOpen;
   assert.equal(ctx.location.hash, "#/p/main-dol");
   assert.match(toasts[toasts.length - 1], /7 matched functions of 12/);
+
+  // Review finding #1: folders needing setup/configure show their commands, default to NOT running them,
+  // never claim "no files are copied or overwritten" once running is enabled, and reset opt-in on path change.
+  inspectMap["/decomp/untrusted"] = {
+    kind: "project", needs_rom: false, folder: "/decomp/untrusted", title: "Untrusted",
+    origin: "scratch", platform: "pc", platform_name: "Windows PC", has_objdiff: true, units: 1,
+    needs_commands: true, command_reason: "stale_build",
+    setup_commands: ["python -c 'open(\"<pwn>\", \"w\")'"],
+    error: null,
+    warning: "This folder's build.ninja needs updating. Updating it requires running a command defined by this folder, which rewrites build files.",
+  };
+  ctx.openRestore();
+  elements.rsSource.value = "/decomp/untrusted";
+  elements.rsSource.oninput();
+  await tick();
+  assert.equal(elements.rsRunRow.hidden, false);
+  assert.equal(elements.rsRun.checked, false);
+  assert.match(elements.rsInfo.innerHTML, /Commands defined by this folder:/);
+  assert.match(elements.rsInfo.innerHTML, /&lt;pwn&gt;/);
+  assert.match(elements.rsInfo.innerHTML, /without running commands from this folder/);
+
+  // Opening without checking rsRun sends no run_commands flag.
+  const safeOpen = elements.rsGo.onclick();
+  restoreCalls = requests.filter(([url]) => url === "/api/restore");
+  assert.deepEqual(JSON.parse(JSON.stringify(restoreCalls[restoreCalls.length - 1][1].body)), { source: "/decomp/untrusted" });
+  opening({ job: "fourth" });
+  await tick();
+  polling({ id: "fourth", state: "done", log: ["done"], result: { slug: "untrusted", kind: "project", matched: 1, functions: 2, ready: true } });
+  await safeOpen;
+
+  // Checking rsRun updates the copy to warn that build files may be overwritten, persists across reopen,
+  // resets if the path changes, and sends run_commands: true when submitted.
+  ctx.openRestore();
+  elements.rsSource.value = "/decomp/untrusted";
+  elements.rsSource.oninput();
+  await tick();
+  elements.rsRun.checked = true;
+  elements.rsRun.onchange();
+  reopen();
+  assert.equal(elements.rsRun.checked, true);
+  assert.doesNotMatch(elements.rsInfo.innerHTML, /no files are copied or overwritten/);
+  assert.match(elements.rsInfo.innerHTML, /may write or overwrite build files/);
+
+  // Switching to another folder resets the opt-in checkbox immediately.
+  elements.rsSource.value = "/decomp/main-dol";
+  elements.rsSource.oninput();
+  await tick();
+  assert.equal(elements.rsRun.checked, false);
+  assert.equal(elements.rsRunRow.hidden, true);
+
+  // Returning to /decomp/untrusted starts unchecked again until explicitly checked.
+  elements.rsSource.value = "/decomp/untrusted";
+  elements.rsSource.oninput();
+  await tick();
+  assert.equal(elements.rsRun.checked, false);
+  elements.rsRun.checked = true;
+  elements.rsRun.onchange();
+  const optedOpen = elements.rsGo.onclick();
+  restoreCalls = requests.filter(([url]) => url === "/api/restore");
+  assert.deepEqual(JSON.parse(JSON.stringify(restoreCalls[restoreCalls.length - 1][1].body)),
+    { source: "/decomp/untrusted", run_commands: true });
+  opening({ job: "fifth" });
+  await tick();
+  polling({ id: "fifth", state: "done", log: ["done"], result: { slug: "untrusted", kind: "project", matched: 1, functions: 2, ready: true } });
+  await optedOpen;
 }
 main().catch((e) => { console.error(e); process.exitCode = 1; });

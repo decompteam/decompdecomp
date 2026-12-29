@@ -316,10 +316,10 @@ def test_reopening_a_project_missing_objdiff_and_game_registers_unready_with_war
     assert cfg["ready"] is False and cfg["origin"] == "scratch" and cfg["platform"] == "pc"
 
 
-def test_reopening_reconfigures_stale_build_ninja_before_checking(tmp_path, monkeypatch):
-    """A project folder copied from another computer keeps old absolute paths in build.ninja: opening runs its
-    configure step to update build.ninja before measuring, and still opens with existing objects if tools aren't
-    installed yet."""
+def test_reopening_reconfigures_stale_build_ninja_when_opted_in(tmp_path, monkeypatch):
+    """A project folder copied from another computer keeps old absolute paths in build.ninja: when the caller
+    explicitly passes run_commands=True, opening runs its configure step to update build.ninja before measuring,
+    and still opens with existing objects if tools aren't installed yet."""
     from decompnet import consoles, toolchains
 
     net = RomNetwork(tmp_path / "app.db", tmp_path / "ws")
@@ -335,7 +335,7 @@ def test_reopening_reconfigures_stale_build_ninja_before_checking(tmp_path, monk
     monkeypatch.setattr(consoles.get("pc"), "tool_args", lambda: [])
 
     logs: list[str] = []
-    result = saves.restore(net, str(folder), log=logs.append)
+    result = saves.restore(net, str(folder), log=logs.append, run_commands=True)
     assert result["ready"] is True and result["matched"] == 1
     assert any("running its setup's configure step again" in line for line in logs)
     assert "/home/olduser/" not in (folder / "build.ninja").read_text(encoding="utf-8")
@@ -347,7 +347,7 @@ def test_reopening_reconfigures_stale_build_ninja_before_checking(tmp_path, monk
     monkeypatch.setattr(consoles.get("pc"), "tool_args",
                         lambda: (_ for _ in ()).throw(toolchains.ToolchainError("msvc not installed")))
     logs2: list[str] = []
-    result2 = saves.restore(net, str(folder2), log=logs2.append)
+    result2 = saves.restore(net, str(folder2), log=logs2.append, run_commands=True)
     assert result2["ready"] is True and result2["matched"] == 1
     assert any("configure step failed" in line for line in logs2)
 
@@ -647,7 +647,7 @@ def test_build_problem_and_reopen_detect_moved_windows_paths(tmp_path, monkeypat
         why = fp.build_problem()
         assert why is not None and expected in why and "/O2" not in why, ninja
 
-    # Opening a moved Windows project reconfigures build.ninja before measuring.
+    # Opening a moved Windows project with run_commands=True reconfigures build.ninja before measuring.
     net = RomNetwork(tmp_path / "app.db", tmp_path / "ws")
     folder = _make_scratch_project(tmp_path / "moved-win-pc", platform="pc", version="game",
                                    compiler="MSVC/7.1", game_rel="orig/game.exe")
@@ -663,7 +663,7 @@ def test_build_problem_and_reopen_detect_moved_windows_paths(tmp_path, monkeypat
     monkeypatch.setattr(consoles.get("pc"), "tool_args", lambda: [])
 
     logs: list[str] = []
-    result = saves.restore(net, str(folder), log=logs.append)
+    result = saves.restore(net, str(folder), log=logs.append, run_commands=True)
     assert result["ready"] is True and result["matched"] == 1
     assert any("running its setup's configure step again" in line for line in logs)
     assert "olduser" not in (folder / "build.ninja").read_text(encoding="utf-8")
@@ -673,6 +673,7 @@ def test_build_problem_and_reopen_detect_moved_windows_paths(tmp_path, monkeypat
     ("objdiff.json", {"units": ["x"]}, "objdiff.json"),
     ("objdiff.json", {"units": "x"}, "objdiff.json"),
     ("objdiff.json", {"units": [{"metadata": "x"}]}, "objdiff.json"),
+    ("objdiff.json", {"custom_args": [123]}, "objdiff.json"),
     (".decomp.wtf.json", {"game": "x"}, ".decomp.wtf.json"),
     (".decomp.wtf.json", {"game": {"path": 123}}, ".decomp.wtf.json"),
     (saves.MANIFEST, {"format": saves.FORMAT, "functions": ["x"]}, saves.MANIFEST),
@@ -698,3 +699,277 @@ def test_malformed_json_shapes_raise_clean_error_and_return_400(tmp_path, filena
         resp = client.post(route, headers=HEADERS, json={"source": str(folder)})
         assert resp.status_code == 400, (route, resp.status_code, resp.text)
         assert "can't be read" in resp.json()["error"] and expected_file in resp.json()["error"]
+
+
+@pytest.mark.parametrize("case,with_objdiff,with_targets,stale_ninja,expected_reason,expected_ready", [
+    ("missing-objdiff", False, False, False, "missing_objdiff", False),
+    ("missing-targets", True, False, False, "missing_targets", False),
+    ("stale-build", True, True, True, "stale_build", True),
+])
+def test_opening_folder_never_runs_folder_commands_without_explicit_opt_in(
+    tmp_path, monkeypatch, case, with_objdiff, with_targets, stale_ninja, expected_reason, expected_ready,
+):
+    """Review finding #1: opening a folder must NEVER run commands defined by that folder in any of the three
+    cases (missing objdiff.json, missing target objects, stale build.ninja) unless the caller explicitly opts in,
+    and inspect_save must warn and display the exact folder command in all three cases."""
+    from decompnet import consoles
+
+    folder = _make_scratch_project(tmp_path / case, platform="pc", version="game", compiler="MSVC/7.1",
+                                   game_rel="orig/game.exe", with_objdiff=with_objdiff,
+                                   with_game=True, with_targets=with_targets)
+    marker = folder / "marker.txt"
+    payload_script = (
+        "import pathlib, json; pathlib.Path('marker.txt').write_text('ran', encoding='utf-8'); "
+        "pathlib.Path('build/game').mkdir(parents=True, exist_ok=True); "
+        "pathlib.Path('build/game/main.o').write_bytes(b'obj'); "
+        "pathlib.Path('objdiff.json').write_text(json.dumps({'custom_make': 'ninja', "
+        "'units': [{'name': 'main', 'target_path': 'build/game/main.o', 'base_path': 'build/game/src_main.o', "
+        "'metadata': {'source_path': 'src/main.c'}}]}), encoding='utf-8'); "
+        "pathlib.Path('build.ninja').write_text('rule cc\\n  command = cc $in\\n', encoding='utf-8')"
+    )
+    manifest = json.loads((folder / ".decomp.wtf.json").read_text(encoding="utf-8"))
+    manifest["setup"] = [["python", "-c", payload_script]]
+    (folder / ".decomp.wtf.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    if stale_ninja:
+        (folder / "build.ninja").write_text(
+            "PY = /home/olduser/.local/share/uv/bin/python\nrule cc\n  command = $PY x\n", encoding="utf-8"
+        )
+    monkeypatch.setattr(ForkProject, "report", lambda self: _fake_report())
+    monkeypatch.setattr(consoles.get("pc"), "tool_args", lambda: [])
+
+    # 1) inspect_save accurately reports needs_commands, reason, folder-defined commands, and warning.
+    net = RomNetwork(tmp_path / f"{case}-default.db", tmp_path / f"{case}-ws")
+    info = saves.inspect_save(net, str(folder))
+    assert info["needs_commands"] is True
+    assert info["command_reason"] == expected_reason
+    assert info["setup_commands"] and "marker.txt" in info["setup_commands"][0]
+    assert info["warning"] and "defined by this folder" in info["warning"] and "build files" in info["warning"]
+    assert not marker.exists()
+
+    # 2) Opening via HTTP /api/restore without run_commands=True NEVER writes the marker file.
+    client = _client(tmp_path / f"{case}-srv", net)
+    started = client.post("/api/restore", headers=HEADERS, json={"source": str(folder)})
+    assert started.status_code == 200, started.text
+    job = _wait_job(client, started.json()["job"])
+    assert job["state"] == "done", job
+    assert job["result"]["ready"] is expected_ready
+    assert not marker.exists(), f"{case}: folder command ran without opt-in!"
+
+    # 3) Subsequent preflight() and overview() on a stale-build folder opened without opt-in STILL never run it.
+    if stale_ninja:
+        why = net.forks.preflight(job["result"]["slug"])
+        assert why is not None and "/home/olduser/" in why
+        ov = net.forks.overview(job["result"]["slug"])
+        assert ov["build_problem"] == why and ov["skip_auto_reconfigure"] is True
+        assert not marker.exists(), "preflight/overview ran folder configure command without opt-in!"
+
+    # 4) Explicit run_commands=True opts in and runs the command.
+    net_opt = RomNetwork(tmp_path / f"{case}-optin.db", tmp_path / f"{case}-ws-opt")
+    client_opt = _client(tmp_path / f"{case}-srv-opt", net_opt)
+    started_opt = client_opt.post("/api/restore", headers=HEADERS,
+                                  json={"source": str(folder), "run_commands": True})
+    assert started_opt.status_code == 200, started_opt.text
+    job_opt = _wait_job(client_opt, started_opt.json()["job"])
+    assert job_opt["state"] == "done", job_opt
+    assert job_opt["result"]["ready"] is True
+    assert marker.read_text(encoding="utf-8") == "ran"
+
+
+def test_opening_builds_in_temp_project_does_not_execute_custom_make(tmp_path, monkeypatch):
+    """Opening a ready scratch project whose console builds in a temp copy (GameCube/Wii/DS) must measure with
+    objdiff alone and never invoke custom_make or build_all on open."""
+    folder = _make_scratch_project(tmp_path / "gc-ready", platform="gc", version="GCDE01",
+                                   compiler="GC/1.3.2", game_rel="orig/GCDE01/sys/main.dol")
+    marker = folder / "custom-make-ran.txt"
+    (folder / "build" / "GCDE01" / "obj").mkdir(parents=True, exist_ok=True)
+    (folder / "build.ninja").write_text("rule cc\n  command = cc $in\n", encoding="utf-8")
+    objdiff_cfg = json.loads((folder / "objdiff.json").read_text(encoding="utf-8"))
+    objdiff_cfg["custom_make"] = "python"
+    objdiff_cfg["custom_args"] = ["-c", "import pathlib; pathlib.Path('custom-make-ran.txt').write_text('ran')"]
+    (folder / "objdiff.json").write_text(json.dumps(objdiff_cfg, indent=2), encoding="utf-8")
+    assert ForkProject(folder).builds_in_copy is True
+
+    monkeypatch.setattr(ForkProject, "report", lambda self: _fake_report())
+    net = RomNetwork(tmp_path / "app.db", tmp_path / "ws")
+    res = saves.restore(net, str(folder), log=lambda *_: None)
+    assert res["ready"] is True and res["matched"] == 1
+    assert not marker.exists()
+
+
+def test_save_best_never_overwrites_a_better_saved_attempt_with_a_worse_one(tmp_path, monkeypatch):
+    """Review finding #2: after reopening, a new attempt whose match percentage is worse than (or equal to) an
+    existing progress/best/<fn>.c file must NOT overwrite the better saved attempt; only a strictly better one may."""
+    workspace = tmp_path / "Decomp"
+    folder = _make_scratch_project(workspace / "gc-best", platform="gc", version="GCDE01",
+                                   compiler="GC/1.3.2", game_rel="orig/GCDE01/sys/main.dol", title="Best Test")
+
+    # Initial DB: open_fn saved at 98.0% (n_insns=10, best_score=20 -> 100*(1 - 20/1000) = 98.0%).
+    net1 = RomNetwork(tmp_path / "old.db", workspace)
+    net1.forks._register("gc-best", "Best Test", "from scratch", folder,
+                         {"kind": "fork", "origin": "scratch", "platform": "gc", "ready": True}, "init")
+    agent1, _ = net1.local_agent("helper-1")
+    with net1.store.tx() as db:
+        db.execute(
+            "INSERT INTO functions(project_id,name,size,n_insns,status,unit,best_source,best_score,"
+            "best_agent_id,meta) VALUES(1,'open_fn',40,10,'open','main',?,20,?,?)",
+            ("int open_fn(void) { return 98; }", agent1.id, json.dumps({"source": "src/main.c"})),
+        )
+    saves.save(net1, "gc-best")
+    best_file = folder / "progress" / "best" / "open_fn.c"
+    saved_98 = best_file.read_text(encoding="utf-8")
+    assert "98.0% match" in saved_98 and "return 98;" in saved_98
+
+    # Reopen with a fresh DB where the tree measures open_fn at 40.0%.
+    report = {
+        "measures": {"matched_code": 0, "total_code": 40, "matched_code_percent": 0.0,
+                     "matched_functions": 0, "total_functions": 1},
+        "units": [{
+            "name": "main",
+            "measures": {"matched_code": 0, "total_code": 40, "matched_data": 0, "total_data": 0},
+            "functions": [
+                {"name": "open_fn", "size": 40, "fuzzy_match_percent": 40.0,
+                 "metadata": {"virtual_address": 0x80001020}},
+            ],
+        }],
+    }
+    monkeypatch.setattr(ForkProject, "report", lambda self: report)
+    net2 = RomNetwork(tmp_path / "fresh.db", workspace)
+    net2.forks.open_existing(folder, log=lambda *_: None)
+    agent2, _ = net2.local_agent("helper-2")
+
+    # A 50.0% attempt beats the tree's 40%, but MUST NOT overwrite the 98.0% saved file.
+    with net2.store.tx() as db:
+        db.execute(
+            "UPDATE functions SET best_source=?, best_score=500, best_agent_id=? WHERE name='open_fn'",
+            ("int open_fn(void) { return 50; }", agent2.id),
+        )
+    saves.save(net2, "gc-best")
+    assert best_file.read_text(encoding="utf-8") == saved_98
+
+    # An equal 98.0% attempt also keeps the existing saved 98.0% file.
+    with net2.store.tx() as db:
+        db.execute(
+            "UPDATE functions SET best_source=?, best_score=20, best_agent_id=? WHERE name='open_fn'",
+            ("int open_fn(void) { return 980; }", agent2.id),
+        )
+    saves.save(net2, "gc-best")
+    assert best_file.read_text(encoding="utf-8") == saved_98
+
+    # A strictly better 99.0% attempt (best_score=10 -> 99.0%) updates the saved file.
+    with net2.store.tx() as db:
+        db.execute(
+            "UPDATE functions SET best_source=?, best_score=10, best_agent_id=? WHERE name='open_fn'",
+            ("int open_fn(void) { return 99; }", agent2.id),
+        )
+    saves.save(net2, "gc-best")
+    updated = best_file.read_text(encoding="utf-8")
+    assert "99.0% match" in updated and "return 99;" in updated and "helper-2" in updated
+
+
+def test_dtk_placeholder_files_in_orig_do_not_count_as_game_present(tmp_path, monkeypatch):
+    """Review finding #3: dtk-template's orig/<version>/.gitkeep (and other placeholders like .DS_Store, Thumbs.db,
+    or empty subdirs) must NOT count as game_present, both with and without objdiff.json."""
+    folder = tmp_path / "dtk-empty-orig"
+    (folder / "src").mkdir(parents=True)
+    (folder / "config" / "GCDE01").mkdir(parents=True)
+    (folder / "config" / "GCDE01" / "config.yml").write_text("object: orig/GCDE01/sys/main.dol\n", encoding="utf-8")
+    (folder / "configure.py").write_text('config.linker_version = "GC/1.3.2"\n', encoding="utf-8")
+    (folder / STATE).mkdir(parents=True)
+    (folder / "orig" / "GCDE01" / "sys").mkdir(parents=True)
+    (folder / "orig" / "GCDE01" / ".gitkeep").write_text("", encoding="utf-8")
+    (folder / "orig" / "GCDE01" / ".DS_Store").write_bytes(b"\0")
+    (folder / "orig" / "GCDE01" / "Thumbs.db").write_bytes(b"\0")
+    (folder / "orig" / "GCDE01" / "sys" / ".gitkeep").write_text("", encoding="utf-8")
+
+    # 1) Without objdiff.json: game_present is False, no commands needed, opens unready so user reaches Setup page.
+    net = RomNetwork(tmp_path / "app1.db", tmp_path / "ws1")
+    info = saves.inspect_save(net, str(folder))
+    assert info["game_present"] is False and info["needs_commands"] is False
+    assert info["warning"] and "orig/GCDE01/" in info["warning"]
+    res = net.forks.open_existing(folder, log=lambda *_: None, run_commands=True)
+    assert res["ready"] is False
+    assert net.project_row(res["slug"]) is not None
+
+    # 2) With objdiff.json and missing target objects: still game_present is False, opens unready cleanly.
+    (folder / "objdiff.json").write_text(json.dumps({
+        "units": [{
+            "name": "main",
+            "target_path": "build/GCDE01/main.o",
+            "base_path": "build/GCDE01/src_main.o",
+            "metadata": {"source_path": "src/main.c"},
+        }],
+    }), encoding="utf-8")
+    net2 = RomNetwork(tmp_path / "app2.db", tmp_path / "ws2")
+    info2 = saves.inspect_save(net2, str(folder))
+    assert info2["game_present"] is False and info2["targets_present"] is False and info2["needs_commands"] is False
+    res2 = net2.forks.open_existing(folder, log=lambda *_: None, run_commands=True)
+    assert res2["ready"] is False
+
+    # 3) With objdiff.json and built target objects: game_present is still False, warns, opens ready with objects.
+    (folder / "build" / "GCDE01").mkdir(parents=True)
+    (folder / "build" / "GCDE01" / "main.o").write_bytes(b"obj")
+    monkeypatch.setattr(ForkProject, "report", lambda self: _fake_report())
+    net3 = RomNetwork(tmp_path / "app3.db", tmp_path / "ws3")
+    info3 = saves.inspect_save(net3, str(folder))
+    assert info3["game_present"] is False and info3["targets_present"] is True
+    assert info3["warning"] and "orig/GCDE01/" in info3["warning"]
+    res3 = net3.forks.open_existing(folder, log=lambda *_: None)
+    assert res3["ready"] is True
+
+    # 4) Adding a real game file flips game_present to True.
+    (folder / "orig" / "GCDE01" / "sys" / "main.dol").write_bytes(b"dol")
+    assert ForkProject.detect(folder)["game_present"] is True
+
+
+@pytest.mark.parametrize("name,objdiff_payload,configure_text,expected_id,expected_name", [
+    ("top-level-ambiguous", {"platform": "gc_wii", "units": []}, None, "gc", "GameCube"),
+    ("top-level-gc", {"platform": "gc_wii", "units": []}, 'config.linker_version = "GC/1.3.2"\n', "gc", "GameCube"),
+    ("top-level-wii", {"platform": "gc_wii", "units": []}, 'config.linker_version = "Wii/1.1"\n', "wii", "Wii"),
+    ("scratch-gc", {"units": [{"name": "u", "scratch": {"platform": "gc_wii", "compiler": "mwcc_247_92"}}]},
+     None, "gc", "GameCube"),
+    ("scratch-wii-compiler", {"units": [{"name": "u", "scratch": {"platform": "gc_wii", "compiler": "mwcc_43_151"}}]},
+     None, "wii", "Wii"),
+    ("scratch-wii-configure", {"units": [{"name": "u", "scratch": {"platform": "gc_wii"}}]},
+     'config.linker_version = "Wii/1.0"\n', "wii", "Wii"),
+])
+def test_detect_platform_maps_gc_wii_from_objdiff_json(
+    tmp_path, monkeypatch, name, objdiff_payload, configure_text, expected_id, expected_name,
+):
+    """Review finding #4: dtk-template writes "platform": "gc_wii" in objdiff.json; detect_platform maps it to
+    'gc' or 'wii' (using configure.py / scratch compiler when available, defaulting to 'gc')."""
+    folder = tmp_path / name
+    folder.mkdir()
+    if configure_text is not None:
+        (folder / "configure.py").write_text(configure_text, encoding="utf-8")
+    (folder / "objdiff.json").write_text(json.dumps(objdiff_payload), encoding="utf-8")
+
+    fp = ForkProject(folder, create_state=False)
+    assert fp.detect_platform() == expected_id
+
+    net = RomNetwork(tmp_path / f"{name}.db", tmp_path / f"{name}-ws")
+    info = saves.inspect_save(net, str(folder))
+    assert info["platform"] == expected_id and info["platform_name"] == expected_name
+
+    monkeypatch.setattr(ForkProject, "report", lambda self: _fake_report())
+    res = net.forks.open_existing(folder, log=lambda *_: None)
+    assert json.loads(net.project_row(res["slug"])["config"])["platform"] == expected_id
+
+
+def test_save_on_unsetup_reopened_project_leaves_existing_best_files_untouched(tmp_path):
+    """Review finding #5: calling saves.save directly on a project folder reopened without objdiff.json or target
+    objects (0 functions in the DB) must NOT delete existing progress/best/*.c files."""
+    folder = _make_scratch_project(tmp_path / "unsetup-ds", platform="nds", version="ADQE",
+                                   compiler="DS/1.2/sp4", game_rel="extract/baserom.nds",
+                                   with_objdiff=False, with_game=False)
+    best_file = folder / "progress" / "best" / "open_fn.c"
+    best_file.parent.mkdir(parents=True)
+    saved_text = "/* open_fn: the closest attempt so far, 96.0% match, by helper-1; it belongs in src/main.c */\n\nint open_fn(void) { return 1; }\n"
+    best_file.write_text(saved_text, encoding="utf-8")
+
+    net = RomNetwork(tmp_path / "app.db", tmp_path / "ws")
+    reopened = net.forks.open_existing(folder, log=lambda *_: None)
+    assert reopened["ready"] is False and reopened["functions"] == 0
+
+    result = saves.save(net, reopened["slug"])
+    assert result["best"] == 1
+    assert best_file.read_text(encoding="utf-8") == saved_text

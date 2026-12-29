@@ -249,8 +249,10 @@ def register(app: App) -> None:
         if info["kind"] == "project":
             if info.get("error"):
                 return fail(NetworkError(info["error"]))
+            run_commands = bool(data.get("run_commands"))
+
             def open_project(log):
-                res = saves.restore(net, source, None, log=log)
+                res = saves.restore(net, source, None, log=log, run_commands=run_commands)
                 settings.data["last_project"] = res["slug"]
                 settings.save()
                 return res

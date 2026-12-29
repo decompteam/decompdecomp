@@ -400,7 +400,8 @@ finds the `progress` folder in it. It checks that your copy is the same game, an
 GameCube, Wii, DS, PC, Xbox and PS4 projects and public decomps keep their work in their own source files and git
 repository. To reopen an existing project folder on your computer — after a reinstall, a fresh database or moving the
 folder — click **New project → Open a saved project** and pick that folder. decompdecomp opens it in place without
-copying or overwriting its files, and measures its progress again.
+copying files, measures its existing build objects, and shows any setup or configure commands defined by the folder
+before running them (since those commands can write or overwrite build files).
 
 **Polish.** Matched C proves the code is right, but it starts raw: `func_80000A0C`, `D_8004AE30`, `arg0`, padded
 structs and raw offsets. Once half of a ROM project matches, **Start agents** offers a second task: **Polish matched

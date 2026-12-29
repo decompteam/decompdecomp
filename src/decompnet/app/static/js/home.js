@@ -678,7 +678,7 @@ document.addEventListener("click", async (e) => {
 /* Open a saved project (app/saves.py): a ROM save folder (or git repository) with the user's own copy of the game,
    or an existing project-mode folder on disk (GameCube, Wii, DS, PC, Xbox, PS4, public decomp) re-opened in place
    without copying files or re-supplying the game (#400). Runs in the background and opens the project when done. */
-let restoreJob = null, restoreInput = { source: "", path: "", own: false }, restorePolling = false;
+let restoreJob = null, restoreInput = { source: "", path: "", own: false, runCommands: false }, restorePolling = false;
 let restoreStarting = false, restoreCancelling = false, restoreError = "";
 let restoreInspected = null, restoreInspectError = "", restoreInspectSource = "", restoreInspectSeq = 0;
 let restoreInspectTimer = null;
@@ -692,6 +692,8 @@ function clearRestoreInspect() {
   restoreInspectTimer = null;
   restoreInspectSeq++;
   restoreInspected = null; restoreInspectError = ""; restoreInspectSource = "";
+  restoreInput.runCommands = false;
+  if ($("rsRun")) $("rsRun").checked = false;
 }
 
 function inspectRestore(source, immediate = false, force = false) {
@@ -702,6 +704,10 @@ function inspectRestore(source, immediate = false, force = false) {
     clearRestoreInspect();
     renderRestore();
     return;
+  }
+  if (trimmed !== restoreInspectSource) {
+    restoreInput.runCommands = false;
+    if ($("rsRun")) $("rsRun").checked = false;
   }
   // Skip only a redundant blur/change after a clean inspection of the same path (so clicking Open doesn't flash
   // disabled); picking the same path again or re-checking after an error always re-inspects.
@@ -716,6 +722,10 @@ function inspectRestore(source, immediate = false, force = false) {
       if (seq !== restoreInspectSeq || restoreInput.source.trim() !== trimmed) return;
       restoreInspected = info;
       restoreInspectError = "";
+      if (!info.needs_commands) {
+        restoreInput.runCommands = false;
+        if ($("rsRun")) $("rsRun").checked = false;
+      }
     } catch (e) {
       if (seq !== restoreInspectSeq || restoreInput.source.trim() !== trimmed) return;
       restoreInspected = null;
@@ -741,12 +751,24 @@ function renderRestoreInfo() {
       info.has_objdiff ? ["Units", String(info.units || 0)] : null,
       info.folder ? ["Folder", info.folder] : null,
     ].filter(Boolean);
+    const cmds = Array.isArray(info.setup_commands) ? info.setup_commands : [];
+    const needsCommands = Boolean(info.needs_commands);
+    const willRun = needsCommands && restoreInput.runCommands;
+    const inPlaceNote = willRun
+      ? "Opens in place: the commands below from this folder will run and may write or overwrite build files."
+      : needsCommands
+        ? "Opens in place without running commands from this folder; no files are copied or overwritten unless you choose to run them below."
+        : "Opens in place: no files are copied or overwritten, and no game file is needed.";
+    const cmdsHtml = cmds.length
+      ? `<p class="muted small">Commands defined by this folder:</p><pre class="joblog">${cmds.map(restoreEsc).join("\n")}</pre>`
+      : "";
     box.hidden = false;
     box.className = info.error ? "notice bad" : "rom-card";
     box.innerHTML = `<p class="eyebrow">Existing project folder</p><h4>${restoreEsc(info.title)}</h4>`
       + `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${restoreEsc(k)}</dt><dd>${restoreEsc(v)}</dd></div>`).join("")}</dl>`
-      + `<p class="muted small">Opens in place: no files are copied or overwritten, and no game file is needed.</p>`
+      + `<p class="muted small">${inPlaceNote}</p>`
       + (info.warning ? `<p class="muted small">${restoreEsc(info.warning)}</p>` : "")
+      + cmdsHtml
       + (info.error ? `<p class="err-msg small" role="alert">${restoreEsc(info.error)}</p>` : "");
     return;
   }
@@ -779,8 +801,11 @@ function renderRestore() {
   const busy = restoreBusy();
   const needsRom = restoreNeedsRom();
   const blocked = Boolean(restoreInspected?.error);
+  const showRun = Boolean(!needsRom && restoreInspected?.needs_commands && !blocked);
   if ($("rsGameField")) $("rsGameField").hidden = !needsRom;
   if ($("rsOwnRow")) $("rsOwnRow").hidden = !needsRom;
+  if ($("rsRunRow")) $("rsRunRow").hidden = !showRun;
+  if ($("rsRun")) $("rsRun").checked = restoreInput.runCommands;
   renderRestoreInfo();
   $("rsWork").hidden = !busy || !!restoreError;
   const message = restoreError || restoreJob?.error;
@@ -794,7 +819,7 @@ function renderRestore() {
   $("rsGo").textContent = busy ? "Opening…" : "Open it";
   $("rsCancel").disabled = restoreCancelling;
   $("rsCancel").textContent = restoreCancelling ? "Cancelling…" : busy ? "Cancel opening" : "Cancel";
-  for (const id of ["rsSource", "rsGame", "rsOwn"]) if ($(id)) $(id).disabled = busy;
+  for (const id of ["rsSource", "rsGame", "rsOwn", "rsRun"]) if ($(id)) $(id).disabled = busy;
   $("dialogBody").querySelectorAll("[data-pick]").forEach((b) => { b.disabled = busy; });
   // Paint the latest poll first so showJobError can append detail absent from the streamed lines.
   if (!message) showJobError($("rsLog"), "");
@@ -808,6 +833,7 @@ function openRestore() {
   const body = dialog("Open a saved project", `<p class="muted">Open a ROM project's saved progress (its <code>progress</code> folder or git address, with your own copy of the game), or resume an existing project folder on this computer (GameCube, Wii, PC, Xbox, DS, PS4, or a public decomp).</p>
     <label class="field"><span>Project folder, saved progress folder, or git address</span><span class="pick-row"><input id="rsSource" class="mono" placeholder="/home/you/Decomp/my-game, a progress folder, or a git address"><button class="ghost small-btn" type="button" data-pick="folder" data-for="rsSource" data-title="The project or saved progress folder">Choose…</button></span></label>
     <div id="rsInfo" hidden></div>
+    <label class="check" id="rsRunRow" hidden><input type="checkbox" id="rsRun"><span>Run this folder's setup/configure commands now (may write or overwrite build files in the folder). Only check this if you trust this folder.</span></label>
     <label class="field" id="rsGameField"><span>Your copy of the game: its path on this computer</span><span class="pick-row"><input id="rsGame" class="mono" placeholder="/home/you/games/my-game.z64"><button class="ghost small-btn" type="button" data-pick="file" data-for="rsGame" data-title="Your copy of the game">Choose…</button></span></label>
     <label class="check" id="rsOwnRow"><input type="checkbox" id="rsOwn"><span>This is my own copy of this game, obtained legally. The results stay with me for my own use.</span></label>
     <div class="row"><button class="primary" id="rsGo" type="button" disabled>${running ? "Opening…" : "Open it"}</button><button class="ghost" id="rsCancel" type="button">${running ? "Cancel opening" : "Cancel"}</button></div>
@@ -817,8 +843,14 @@ function openRestore() {
   $("rsSource").value = restoreInput.source;
   $("rsGame").value = restoreInput.path;
   $("rsOwn").checked = restoreInput.own;
+  if ($("rsRun")) $("rsRun").checked = restoreInput.runCommands;
   const remember = () => {
-    restoreInput = { source: $("rsSource").value, path: $("rsGame").value, own: $("rsOwn").checked };
+    restoreInput = {
+      source: $("rsSource").value,
+      path: $("rsGame").value,
+      own: $("rsOwn").checked,
+      runCommands: Boolean($("rsRun")?.checked),
+    };
     renderRestore();
   };
   $("rsSource").oninput = (e) => {
@@ -832,6 +864,7 @@ function openRestore() {
   };
   $("rsGame").oninput = remember;
   $("rsOwn").onchange = remember;
+  if ($("rsRun")) $("rsRun").onchange = remember;
   body.querySelector("#rsCancel").onclick = async () => {
     if (restoreBusy()) {
       restoreCancelling = true;
@@ -840,7 +873,7 @@ function openRestore() {
       if (restoreJob?.state === "running") await cancelRestore();
       return;
     }
-    restoreInput = { source: "", path: "", own: false };
+    restoreInput = { source: "", path: "", own: false, runCommands: false };
     clearRestoreInspect();
     restoreJob = null; restoreError = "";
     closeDialog();
@@ -859,7 +892,10 @@ function openRestore() {
     restoreStarting = true; restoreJob = null; restoreError = "";
     renderRestore();
     try {
-      const payload = needsRom ? { source, path, confirmed: true } : { source };
+      const runCommands = Boolean(!needsRom && restoreInspected?.needs_commands && restoreInput.runCommands);
+      const payload = needsRom
+        ? { source, path, confirmed: true }
+        : runCommands ? { source, run_commands: true } : { source };
       const { job } = await api("/api/restore", { method: "POST", body: payload });
       restoreJob = { id: job, state: "running", log: [] };
       restoreStarting = false;
@@ -899,7 +935,7 @@ async function watchRestore(id) {
         restoreError = "";
         renderRestore();
         if (job.state !== "done") return;
-        restoreInput = { source: "", path: "", own: false };
+        restoreInput = { source: "", path: "", own: false, runCommands: false };
         clearRestoreInspect();
         restoreJob = null; restoreError = "";
         if (job.result?.kind === "project") {

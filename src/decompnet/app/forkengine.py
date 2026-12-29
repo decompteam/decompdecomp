@@ -652,12 +652,21 @@ class ForkEngine:
                         log(f"{slug}: restored configure.py from an interrupted link trial")
             why = fp.build_problem()
             if why is not None and (fp.root / "objdiff.json").exists():
-                log(f"{slug}: {why}; running its setup's configure step again")
-                ok, tail = fp.reconfigure(cfg.get("version"), log=log)
-                why = fp.build_problem() or (None if ok else f"its setup failed: {_tail(tail, 4)}")
-                if why is None:
-                    self.net.bump_generation(proj["id"])
-            if self.get(slug)[2].get("build_problem") != why:
+                if cfg.get("skip_auto_reconfigure"):
+                    log(f"{slug}: {why}; not running its configure step automatically")
+                else:
+                    log(f"{slug}: {why}; running its setup's configure step again")
+                    ok, tail = fp.reconfigure(cfg.get("version"), log=log)
+                    why = fp.build_problem() or (None if ok else f"its setup failed: {_tail(tail, 4)}")
+                    if why is None:
+                        self.net.bump_generation(proj["id"])
+            if why is None and cfg.get("skip_auto_reconfigure"):
+                def clear_problem(c: dict) -> None:
+                    c.pop("skip_auto_reconfigure", None)
+                    c["build_problem"] = None
+
+                self.net._update_cfg(slug, clear_problem)
+            elif self.get(slug)[2].get("build_problem") != why:
                 self.net._update_cfg(slug, lambda c: c.__setitem__("build_problem", why))
         return why
 
@@ -924,10 +933,12 @@ class ForkEngine:
                        "VALUES(?,?,?,?,?,?,?)", (pid, 1, "", None, "projects keep their headers in the tree", time.time(), ""))
             self.net._event(db, pid, None, "fork", event)
 
-    def open_existing(self, folder: Path, log=print) -> dict:
+    def open_existing(self, folder: Path, log=print, *, run_commands: bool = False) -> dict:
         """Re-register an existing project-mode folder on disk in place (#400): GameCube, Wii, DS, PC, Xbox, PS4, or
         a public decomp fork. Nothing in src/, orig/ or git is copied or overwritten; objdiff measures the project
-        and populates decomp.db."""
+        and populates decomp.db.
+
+        Never runs commands defined by the folder (setup or configure) unless `run_commands=True`."""
         path = Path(folder).expanduser()
         if not path.is_dir():
             raise NetworkError(f"no folder at {folder}")
@@ -973,30 +984,40 @@ class ForkEngine:
         try:
             getattr(log, "check_cancel", lambda: None)()
             if not info["has_objdiff"]:
-                if info["game_present"] and info["auto_setup"]:
+                if run_commands and info["needs_commands"]:
                     log("objdiff.json is missing; running the project's setup")
                     fp.setup(info["version"], log=log)
                 else:
-                    log("no objdiff.json yet; open the project to finish setup")
+                    log("no objdiff.json yet; open the project to finish setup"
+                        if not info["needs_commands"]
+                        else "objdiff.json is missing; skipped running the folder's setup commands — open the project to finish setup")
                     return {"slug": slug, "kind": "project", "matched": 0, "functions": 0, "ready": False}
             elif not info["targets_present"]:
-                if info["game_present"] and info["auto_setup"]:
+                if run_commands and info["needs_commands"]:
                     log("target objects are missing; running the project's setup")
                     fp.setup(info["version"], log=log)
                 else:
-                    log("target objects aren't built yet; open the project to finish setup")
+                    log("target objects aren't built yet; open the project to finish setup"
+                        if not info["needs_commands"]
+                        else "target objects are missing; skipped running the folder's setup commands — open the project to finish setup")
                     return {"slug": slug, "kind": "project", "matched": 0, "functions": 0, "ready": False}
             if (why := fp.build_problem()) is not None:
-                log(f"{slug}: {why}; running its setup's configure step again")
-                try:
-                    ok, tail = fp.reconfigure(info["version"], log=log)
-                except (ForkError, toolchains.ToolchainError) as e:
-                    ok, tail = False, str(e)
-                if not ok:
-                    log(f"configure step failed (continuing with existing objects): {_tail(tail, 4)}")
+                if run_commands:
+                    log(f"{slug}: {why}; running its setup's configure step again")
+                    try:
+                        ok, tail = fp.reconfigure(info["version"], log=log)
+                    except (ForkError, toolchains.ToolchainError) as e:
+                        ok, tail = False, str(e)
+                    if not ok:
+                        log(f"configure step failed (continuing with existing objects): {_tail(tail, 4)}")
+                else:
+                    log(f"{slug}: {why}; skipped running the folder's configure step (running folder commands wasn't enabled)")
+                    self._update_cfg(self.net.project_row(slug), lambda c: c.update(
+                        {"build_problem": why, "skip_auto_reconfigure": True}))
             getattr(log, "check_cancel", lambda: None)()
-            # Skip linking on open so re-opening an existing folder never edits configure.py or commits on the user's branch.
-            measures = self.check(slug, log=log, build=False, link=False)
+            # Skip linking and working-copy builds on open so re-opening an existing folder never edits configure.py,
+            # commits on the user's branch, or executes build commands from the folder.
+            measures = self.check(slug, log=log, build=False, link=False, use_copy=False)
             return {
                 "slug": slug,
                 "kind": "project",
@@ -1471,13 +1492,14 @@ class ForkEngine:
         return {"slug": slug, "functions": agg["n"], "matched": agg["m"],
                 "said": said or "the new analysis changed nothing (or was taken back: the project's feed says why)"}
 
-    def check(self, slug: str, log=print, build: bool = False, link: bool = True) -> dict:
+    def check(self, slug: str, log=print, build: bool = False, link: bool = True, *, use_copy: bool = True) -> dict:
         """After a manual setup (or to refresh): pick the project up once it has an objdiff.json. `build` (the
         project page's Re-measure and Check again): its build runs first, so sources changed outside decompdecomp (a
         rollback, an editor) are measured as they are; a measure reads build/ as it is, and a rolled-back Xbox game
         measured its broken build again and again. `link`: false when re-opening an existing project folder in place,
-        so opening never modifies configure.py or commits on the user's current branch."""
-        proj, fp, cfg = self.work(slug)
+        so opening never modifies configure.py or commits on the user's current branch. `use_copy`: false when
+        re-opening a folder so measuring never creates a working copy or runs the folder's build."""
+        proj, fp, cfg = self.work(slug) if use_copy else self.get(slug)
         if not (fp.root / "objdiff.json").exists():
             raise NetworkError("no objdiff.json yet. The project's build creates it (often `python configure.py` "
                                "or `make`); see its README")
@@ -1503,18 +1525,18 @@ class ForkEngine:
             # a unit whose source doesn't build keeps its last object: what it matched then doesn't count now
             measures = self.sync(slug, log=log, rep=rep, broken=fp.failed_units(failed))
         else:
-            measures = self.sync(slug, log=log)
+            measures = self.sync(slug, log=log, use_copy=use_copy)
         if link and fp.linkable():
             self.link_soon(slug)  # files that are finished but not linked yet (in the project as it came, too)
         return measures
 
     def sync(self, slug: str, log=print, rep: dict | None = None, broken: set[str] = frozenset(),
-             agent: Agent | None = None) -> dict:
+             agent: Agent | None = None, *, use_copy: bool = True) -> dict:
         """Measure the whole project with objdiff (or take a report just made) and update every function's state.
         Functions in `broken` units (sources that don't build) don't count as matched. Functions that match now and
         didn't before are recorded as matches (credited to `agent`, whose change it was)."""
         # (with a report just made, the caller holds the build's lock)
-        proj, fp, cfg = self.get(slug) if rep is not None else self.work(slug)
+        proj, fp, cfg = self.get(slug) if (rep is not None or not use_copy) else self.work(slug)
         if rep is None:
             log("measuring progress with objdiff")
             try:
@@ -5198,7 +5220,7 @@ class ForkEngine:
                 "context_version": 0, "folder": proj["root"], "room": self.net._room_info(slug),
                 "measures": cfg.get("measures") or {}, "uncovered": None, "rebuild": None,
                 "reimports": cfg.get("origin") == "scratch" and consoles.get(cfg.get("platform")).reimports,
-                "build_problem": None, "baseline_broken": None, "missing": missing,
+                "build_problem": None, "skip_auto_reconfigure": False, "baseline_broken": None, "missing": missing,
             }
         if cfg.get("ready"):
             self._preflight_once(slug)
@@ -5228,6 +5250,7 @@ class ForkEngine:
             **self._scope_facts(proj, fp, cfg),
             # why it doesn't build on this computer (preflight; checked once a run when its page first opens)
             "build_problem": cfg.get("build_problem") if cfg.get("ready") else None,
+            "skip_auto_reconfigure": bool(cfg.get("skip_auto_reconfigure")) if cfg.get("ready") else False,
             # why the untouched tree fails its checksum check (recorded by link/rename_symbol/split_file)
             "baseline_broken": cfg.get("baseline_broken") if cfg.get("ready") else None,
         }

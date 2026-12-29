@@ -478,7 +478,10 @@ function renderNext(ov) {
   // the project's build can't run on this computer (ForkEngine.preflight): agents don't start until it's fixed
   if (ov.build_problem) {
     box.hidden = false;
-    setHtml(box, `<div class="next-text"><b>This project doesn't build on this computer</b><span class="muted small">${esc(ov.build_problem)}. decompdecomp ran its setup again and that didn't fix it, so agents won't start on it.</span></div>`);
+    const detail = ov.skip_auto_reconfigure
+      ? `${esc(ov.build_problem)}. Its configure command wasn't run automatically when opening this folder, so agents won't start until its build is updated.`
+      : `${esc(ov.build_problem)}. decompdecomp ran its setup again and that didn't fix it, so agents won't start on it.`;
+    setHtml(box, `<div class="next-text"><b>This project doesn't build on this computer</b><span class="muted small">${detail}</span></div>`);
     return;
   }
   if (ov.kind === "fork" && ov.ready && !ov.functions) {
