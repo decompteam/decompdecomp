@@ -634,3 +634,54 @@ def test_showcase_routes_config_publish_and_opt_in_save_hook(tmp_path, monkeypat
         manager.shutdown()
         # Let any background publish thread finish cleanly before tmp_path teardown.
         time.sleep(0.05)
+
+
+def test_readme_embeds_showcase_card_only_when_slug_is_configured_and_refreshes_on_config(tmp_path, monkeypatch):
+    """Unlinked saves stay 100% local; linking a showcase slug embeds the live decompdecomp.xyz card and badge."""
+    monkeypatch.setenv("DECOMP_SITE_PROJECTS_URL", "https://decompdecomp.xyz/api/projects")
+    net, root = _seed_rom_project(tmp_path / "rm")
+
+    # 1. Default save without showcase slug: zero external image URLs in README.md, redesigned dark-carbon local SVG.
+    saves.save(net, "sample-rom")
+    readme_path = root / "progress" / "README.md"
+    initial = readme_path.read_text(encoding="utf-8")
+    assert "decompdecomp.xyz/api/card/" not in initial
+    assert "decompdecomp-progress.svg" in initial
+    assert "summary.json" in initial
+    svg_text = (root / "progress" / save_readme.CARD).read_text(encoding="utf-8")
+    assert "#1a1916" in svg_text and "#0f172a" not in svg_text
+
+    # Add custom user notes outside the tagged blocks — they must survive showcase linking/unlinking.
+    readme_path.write_text(initial + "\n## Custom Notes\nKeep these research notes.\n", encoding="utf-8")
+
+    # 2. Setting showcase_slug via /api/showcase/config immediately refreshes README.md with card + badge.
+    home = tmp_path / "rm" / ".decomp"
+    home.mkdir(parents=True, exist_ok=True)
+    secret = "test-readme-secret"
+    mcp, manager, security, _quit = server.build(net, home, 6481, secret)
+    app = mcp.streamable_http_app(transport_security=security, host="127.0.0.1")
+    headers = {"User-Agent": f"{window.TOKEN_AGENT}{secret}", "X-Decomp": "1"}
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:6481", headers=headers) as client:
+            r_set = client.post("/api/showcase/config", json={"slug": "sample-rom", "showcase_slug": "sample-rom-live"})
+            assert r_set.status_code == 200, r_set.text
+            info = r_set.json()
+            assert "https://decompdecomp.xyz/api/card/sample-rom-live" in info["card_markdown"]
+            assert "https://decompdecomp.xyz/api/badge/sample-rom-live" in info["badge_markdown"]
+
+            linked = readme_path.read_text(encoding="utf-8")
+            assert "[![Sample ROM progress](https://decompdecomp.xyz/api/card/sample-rom-live)](https://decompdecomp.xyz/projects/sample-rom-live)" in linked
+            assert "[![decompdecomp](https://decompdecomp.xyz/api/badge/sample-rom-live)](https://decompdecomp.xyz/projects/sample-rom-live)" in linked
+            assert "decompdecomp-progress.svg" in linked
+            assert linked.endswith("## Custom Notes\nKeep these research notes.\n")
+
+            # 3. Clearing showcase_slug removes the remote card and keeps user notes intact.
+            r_clr = client.post("/api/showcase/config", json={"slug": "sample-rom", "showcase_slug": ""})
+            assert r_clr.status_code == 200
+            assert r_clr.json()["card_markdown"] == ""
+            unlinked = readme_path.read_text(encoding="utf-8")
+            assert "decompdecomp.xyz/api/card/" not in unlinked
+            assert "decompdecomp-progress.svg" in unlinked
+            assert unlinked.endswith("## Custom Notes\nKeep these research notes.\n")
+    finally:
+        manager.shutdown()
