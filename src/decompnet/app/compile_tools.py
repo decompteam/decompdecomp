@@ -15,7 +15,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 
-from .. import consoles
+from .. import consoles, fakematch
 from ..forks import csource
 from ..forks.objdiff import ObjdiffError
 from ..forks.project import STATE, ForkError
@@ -446,6 +446,9 @@ def try_recipes(net, agent, slug, function, revision, recipes, apply=False):
             for name, candidate in variants if judged else ():
                 result = evaluate(candidate)
                 rows.append(name + ': ' + _compact(result, True))
+                if not apply and result['matched'] and (found := fakematch.findings(candidate)):
+                    rows.append('Note: fakematch tricks in ' + name + ' (guide("rules")):\n'
+                                + fakematch.listing(found))
                 if result['score'] is not None and result['score'] < best:
                     best, winner = result['score'], (name, candidate)
                 if result['matched']:
