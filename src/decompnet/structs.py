@@ -304,7 +304,8 @@ def extract(functions: Mapping[Any, tuple[int, bytes, list]] | Iterable[tuple[in
 
 def recover_from(facts: dict[int, Facts]) -> Structs:
     """The types `facts` (from extract()) imply: one pass recording each function's accesses, stores, returns and
-    calls, then joining a callee's type into its callers' once the callee itself uses it."""
+    calls, then joining a callee's type into its callers' once the callee itself uses it. Iterates in ascending
+    function-address order so unification matches recover() regardless of input insertion order."""
     types = _Types()
     named: dict[tuple, int] = {}
 
@@ -325,7 +326,8 @@ def recover_from(facts: dict[int, Facts]) -> Structs:
     callers: dict[int, set[int]] = defaultdict(set)
     edges = []  # (caller, its term, the callee's side: (ARGUMENT, callee, n) or (RETURN, callee))
     walked = set()
-    for function, said in facts.items():
+    for function in sorted(facts):
+        said = facts[function]
         for term, offset, size, kind in said.accesses:
             if 0 <= offset < MAX_OFFSET:
                 types.access(node(term, function), offset, size, kind, function)

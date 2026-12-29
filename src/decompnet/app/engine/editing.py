@@ -285,6 +285,7 @@ class EditMixin:
             listing = "\n".join(f"- {n}: {why}" for n, why in broken[:10])
             return f"❌ REJECTED: renaming breaks {len(broken)} matched function(s).\n{listing}"
         msg = message.strip() or ", ".join(f"rename {old} -> {new}" for old, new in pairs[:3]) + (" ..." if len(pairs) > 3 else "")
+        moved_boundary = False
         with self.store.tx() as db:
             for old, new in pairs:
                 addr = addresses[old]
@@ -292,6 +293,12 @@ class EditMixin:
                     s = trial.by_name[new]
                     db.execute("INSERT OR REPLACE INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)",
                                (proj["id"], new, s.address, s.size, s.kind))
+                    prev = syms.by_addr.get(addr)
+                    if prev is None:
+                        if s.size > 0 or syms.name_at(addr)[1] != 0:
+                            moved_boundary = True
+                    elif prev.size != s.size:
+                        moved_boundary = True
                 # By name: an address overlays share names one of their functions, never all of them (#107 review).
                 # A name only the symbols had (a function whose row kept its address's name) goes by the address.
                 if not db.execute("UPDATE functions SET name=? WHERE project_id=? AND name=?",
@@ -309,9 +316,11 @@ class EditMixin:
                 db.execute("UPDATE functions SET best_source=? WHERE id=?", (swap(r["best_source"]), r["id"]))
             self._event(db, proj["id"], agent.id, "rename", msg if len(pairs) > 1 else f"{pairs[0][0]} → {pairs[0][1]}")
         self._syms.pop(proj["id"], None)
-        # A rename can move name_at() boundaries, so structs (and per-function facts, whose datum is
-        # offset-within-symbol) go stale even though no function's bytes changed: drop both.
-        self._invalidate_facts(proj["id"])
+        if moved_boundary:
+            # Only a rename that moves a name_at() boundary (e.g. naming D_00110004 inside D_00110000) changes
+            # datum() offsets in structs and per-function facts; function renames and same-boundary data renames
+            # keep xrefs, classes, structs and _facts_cache warm, and even a data-boundary move keeps xrefs/classes.
+            self._invalidate_facts(proj["id"], drop_xrefs=False)
         if len(pairs) == 1:
             (old, new), = pairs
             return (f"✅ 0x{addresses[old]:08X} is now `{new}` (was `{old}`); {len(rewritten)} matched sources updated, "

@@ -54,6 +54,9 @@ from tests.test_structs import (
 from tests.test_structs import (
     i as mips_i,
 )
+from tests.test_structs import (
+    jal as mips_jal,
+)
 
 RF = functools.partial(mips_fields.read_facts, big_endian=False)
 DATUM = lambda a: a
@@ -78,7 +81,7 @@ def _rom_net(tmp_path, funcs: list[tuple[str, int, int, bytes, list]], *,
              big_endian: bool = False) -> tuple[RomNetwork, int, str]:
     """Create a real SQLite-backed RomNetwork project (PS2 little-endian MIPS by default) with no compiler needed."""
     root = tmp_path / "game"
-    root.mkdir(exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True)
     if rom_bytes is None:
         rom_bytes = b"\x00" * 0x40000
     (root / "game.elf").write_bytes(rom_bytes)
@@ -350,6 +353,36 @@ def test_structs_extract_and_recover_from_equal_full_recover():
     )
 
 
+def test_structs_recover_from_is_independent_of_dict_order():
+    """#493 review: recover_from() must always unify callers in ascending address order, matching recover()
+    even when its input dict was inserted out of address order."""
+    tail_addr, other_addr, callee_addr = 0x100008, 0x100100, 0x100300
+    tail_code = mips_code(mips_i(LW, A0, V0, 0), mips_jal(callee_addr), NOP, JR_RA, NOP)
+    other_code = mips_code(mips_i(LH, A0, V0, 0), mips_jal(callee_addr), NOP, JR_RA, NOP)
+    callee_code = mips_code(mips_i(LW, A0, V0, 4), JR_RA, NOP)
+    raw = [
+        (other_addr, other_code, []),
+        (callee_addr, callee_code, []),
+        (tail_addr, tail_code, []),
+    ]
+    full = structs.recover(raw, RF, DATUM)
+    extracted = structs.extract(raw, RF, DATUM)
+    unsorted_facts = {
+        other_addr: extracted[other_addr],
+        callee_addr: extracted[callee_addr],
+        tail_addr: extracted[tail_addr],
+    }
+    recovered = structs.recover_from(unsorted_facts)
+    for addr, want in (
+        (tail_addr, {0: ("s32", 1), 4: ("s32", 1)}),
+        (other_addr, {0: ("s16", 1)}),
+        (callee_addr, {0: ("s32", 1), 4: ("s32", 1)}),
+    ):
+        key = (structs.ARGUMENT, addr, 0)
+        assert struct_fields(full, key) == want
+        assert struct_fields(recovered, key) == want
+
+
 def test_structs_extract_data_start_handles_overlapping_overlays():
     """When two overlays share a start address with different sizes, an address inside the longer overlay is code
     regardless of input ordering."""
@@ -433,7 +466,7 @@ def test_incremental_classes_and_structs_across_cut_reuse_unchanged_and_match_fu
     assert set(extracted) == {split_addr, split_addr + 16}
 
     # Verify incremental outputs match full from-scratch recovery identically.
-    rows = net.store.all("SELECT vram, target, relocs FROM functions WHERE project_id=? ORDER BY id", pid)
+    rows = net.store.all("SELECT vram, target, relocs FROM functions WHERE project_id=? ORDER BY vram, id", pid)
     raw = [(r["vram"], r["target"], json.loads(r["relocs"])) for r in rows]
     full_cls = classes.recover(raw, net.reader(proj), False)
     assert set(cls_after.by_vtable) == set(full_cls.by_vtable)
@@ -452,6 +485,84 @@ def test_incremental_classes_and_structs_across_cut_reuse_unchanged_and_match_fu
         assert (st_after.type_of(key) is None) == (full_st.type_of(key) is None)
         if full_st.type_of(key) is not None:
             assert struct_fields(st_after, key) == struct_fields(full_st, key)
+
+
+def test_split_preserves_address_order_for_conflicting_callers(tmp_path, monkeypatch):
+    """#493 review: a split's tail gets the newest DB row id, but _corpus/_facts/recover_from must still
+    process functions in ascending address order so conflicting callers unify identically to full recover()."""
+    head_addr, tail_addr, other_addr, callee_addr = 0x100000, 0x100008, 0x100100, 0x100300
+    # func_00100000 will be split at 0x100008: head is jr ra; nop, tail reads arg0+0 as s32 and calls 0x100300.
+    combined_code = mips_code(
+        JR_RA, NOP,
+        mips_i(LW, A0, V0, 0), mips_jal(callee_addr), NOP, JR_RA, NOP,
+    )
+    # func_00100100 reads arg0+0 as s16 and calls 0x100300.
+    other_code = mips_code(mips_i(LH, A0, V0, 0), mips_jal(callee_addr), NOP, JR_RA, NOP)
+    # func_00100300 reads arg0+4 as s32.
+    callee_code = mips_code(mips_i(LW, A0, V0, 4), JR_RA, NOP)
+
+    funcs = [
+        ("func_00100000", head_addr, 0, combined_code, []),
+        ("func_00100100", other_addr, 0x100, other_code, []),
+        ("func_00100300", callee_addr, 0x300, callee_code, []),
+    ]
+    net, pid, slug = _rom_net(tmp_path, funcs)
+    proj = net.project_row(slug)
+
+    extracted = []
+    real_read_facts = mips_fields.read_facts
+
+    def spy_read_facts(addr, code_bytes, relocs, **kwargs):
+        extracted.append(addr)
+        return real_read_facts(addr, code_bytes, relocs, **kwargs)
+
+    monkeypatch.setattr("decompnet.arch.get", lambda name: SimpleNamespace(
+        features=frozenset({"classes", "structs", "boundaries"}),
+        field_accesses=spy_read_facts,
+        is_padding=lambda code, be: False,
+        ends_in_delay_branch=lambda code, be: False,
+    ))
+
+    # Warm caches before the split so func_00100100 and func_00100300 are cached.
+    assert net.structs(proj) is not None
+    assert set(extracted) == {head_addr, other_addr, callee_addr}
+
+    # Split func_00100000 at 0x100008: tail gets the newest row id (> func_00100100 and func_00100300).
+    extracted.clear()
+    net._cut(proj, net._function("func_00100000", slug), tail_addr, "func_00100008",
+             net.symbols(pid), None, "split", "split conflicting caller")
+    tail_row = net._function("func_00100008", slug)
+    other_row = net._function("func_00100100", slug)
+    callee_row = net._function("func_00100300", slug)
+    assert tail_row["id"] > callee_row["id"] > other_row["id"]
+
+    # _corpus must order by (vram, id), placing tail 0x100008 before 0x100100 and 0x100300.
+    assert [vram for _, vram, _, _, _ in net._corpus(pid)] == [head_addr, tail_addr, other_addr, callee_addr]
+
+    # Incremental structs() only re-extracts the split head and tail, yet matches address-sorted full recover().
+    st_after = net.structs(proj)
+    assert set(extracted) == {head_addr, tail_addr}
+
+    rows = net.store.all("SELECT vram, target, relocs FROM functions WHERE project_id=? ORDER BY id", pid)
+    raw = [(r["vram"], r["target"], json.loads(r["relocs"])) for r in rows]
+    syms = net.symbols(pid)
+    full_st = structs.recover(raw, RF, lambda a: a - syms.name_at(a)[1])
+
+    want = {
+        tail_addr: {0: ("s32", 1), 4: ("s32", 1)},
+        other_addr: {0: ("s16", 1)},
+        callee_addr: {0: ("s32", 1), 4: ("s32", 1)},
+    }
+    for addr, expected in want.items():
+        key = (structs.ARGUMENT, addr, 0)
+        assert struct_fields(full_st, key) == expected
+        assert struct_fields(st_after, key) == expected
+
+    # Restarting (cold RomNetwork reading the same SQLite DB) produces the exact same layouts.
+    cold = RomNetwork(tmp_path / "app.db", tmp_path)
+    st_cold = cold.structs(cold.project_row(slug))
+    for addr, expected in want.items():
+        assert struct_fields(st_cold, (structs.ARGUMENT, addr, 0)) == expected
 
 
 def test_insert_function_reuses_scans_and_invalidates_facts(tmp_path, monkeypatch):
@@ -501,10 +612,23 @@ def test_insert_function_reuses_scans_and_invalidates_facts(tmp_path, monkeypatc
 # 5. Complete invalidation across rename, remote layout, extend, reimport, remove
 # ---------------------------------------------------------------------------
 
-def test_rename_symbols_invalidates_facts_and_keeps_scans(tmp_path, monkeypatch):
+def test_rename_symbols_keeps_caches_unless_data_boundary_moves(tmp_path, monkeypatch):
+    """#493 review: renaming a function, an existing data symbol, or an uncovered automatic data address moves no
+    name_at() boundary and must keep xrefs, classes, structs and _facts_cache warm (zero rebuilds). Naming a new
+    symbol inside an existing data span (or changing an existing symbol's size) invalidates structs + _facts_cache
+    and recomputes accurately while keeping xrefs, classes and _scan_cache intact."""
     data_addr = 0x110000
+    inner_addr = 0x110004
+    uncovered_addr = 0x120000
+    reader_code = mips_code(
+        mips_i(LUI, 0, V0, 0x11), mips_i(LW, V0, V0, 4),
+        mips_i(LUI, 0, V0, 0x12), mips_i(LH, V0, V0, 0),
+        JR_RA, NOP,
+    )
+    reader_relocs = [[4, LO16, inner_addr], [12, LO16, uncovered_addr]]
     funcs = [
-        ("func_00100000", READ, 0, STRUCT_FUNCTIONS[0][1], STRUCT_FUNCTIONS[0][2]),
+        ("func_00100000", READ, 0, reader_code, reader_relocs),
+        ("func_00100100", CALLER, 0x100, STRUCT_FUNCTIONS[1][1], STRUCT_FUNCTIONS[1][2]),
     ]
     net, pid, slug = _rom_net(tmp_path, funcs, extra_symbols=[("D_00110000", data_addr, 16, "data")])
     proj = net.project_row(slug)
@@ -514,23 +638,132 @@ def test_rename_symbols_invalidates_facts_and_keeps_scans(tmp_path, monkeypatch)
     real_scan = classes.scan
     monkeypatch.setattr(classes, "scan", lambda c, r, be: (scanned.append(c), real_scan(c, r, be))[1])
 
-    assert net.classes(proj) is not None
-    assert net.structs(proj) is not None
-    assert len(scanned) == 1
-    gen_before = net._layout_gen.get(pid, 0)
+    from_scans_calls = 0
+    real_from_scans = classes.from_scans
 
-    # Rename an automatic data symbol inside D_00110000 (moves name_at boundaries without changing any code bytes).
+    def spy_from_scans(*args, **kwargs):
+        nonlocal from_scans_calls
+        from_scans_calls += 1
+        return real_from_scans(*args, **kwargs)
+
+    monkeypatch.setattr(classes, "from_scans", spy_from_scans)
+
+    extracted = []
+    real_read_facts = mips_fields.read_facts
+
+    def spy_read_facts(addr, code_bytes, relocs, **kwargs):
+        extracted.append(addr)
+        return real_read_facts(addr, code_bytes, relocs, **kwargs)
+
+    monkeypatch.setattr("decompnet.arch.get", lambda name: SimpleNamespace(
+        features=frozenset({"classes", "structs", "boundaries"}),
+        field_accesses=spy_read_facts,
+    ))
+
+    recover_from_calls = 0
+    real_recover_from = structs.recover_from
+
+    def spy_recover_from(*args, **kwargs):
+        nonlocal recover_from_calls
+        recover_from_calls += 1
+        return real_recover_from(*args, **kwargs)
+
+    monkeypatch.setattr(structs, "recover_from", spy_recover_from)
+
+    # Warm xrefs, classes and structs once.
+    xrefs_0 = net.xrefs(proj)
+    cls_0 = net.classes(proj)
+    st_0 = net.structs(proj)
+    facts_0 = net._facts_cache[pid]
+    scans_0 = net._scan_cache[pid]
+    gen_0 = net._layout_gen.get(pid, 0)
+    assert len(scanned) == 2 and from_scans_calls == 1
+    assert len(extracted) == 2 and recover_from_calls == 1
+    assert struct_fields(st_0, (structs.GLOBAL, data_addr)) == {4: ("s32", 1)}
+    assert struct_fields(st_0, (structs.GLOBAL, uncovered_addr)) == {0: ("s16", 1)}
+    assert st_0.type_of((structs.GLOBAL, inner_addr)) is None
+
+    # 1. Renaming a function, an existing data symbol, and an uncovered auto data symbol (size 0):
+    #    NONE of these move a name_at() boundary, so every recovery cache stays hot with zero rebuilds.
+    scanned.clear()
+    extracted.clear()
+    from_scans_calls = recover_from_calls = 0
+    for old, new in (
+        ("func_00100000", "read_globals"),
+        ("D_00110000", "g_entity"),
+        ("D_00120000", "g_flag"),
+    ):
+        res = net.rename_symbols(agent, slug, [(old, new)])
+        assert res.startswith("✅"), res
+        assert net._xrefs[pid] is xrefs_0
+        assert net.xrefs(proj) is xrefs_0
+        assert net.classes(proj) is cls_0
+        assert net.structs(proj) is st_0
+        assert net._facts_cache[pid] is facts_0
+        assert net._scan_cache[pid] is scans_0
+        assert net._layout_gen.get(pid, 0) == gen_0
+
+    assert scanned == [] and from_scans_calls == 0
+    assert extracted == [] and recover_from_calls == 0
+    # Symbol lookup and guess_struct immediately reflect the new names without rebuilding structs.
+    assert net.symbols(pid).label(data_addr) == "g_entity"
+    assert net.symbols(pid).label(uncovered_addr) == "g_flag"
+    assert "g_entity" in net.guess_struct(slug, "read_globals", "g_entity")
+    assert "g_flag" in net.guess_struct(slug, "read_globals", "g_flag")
+    assert extracted == [] and recover_from_calls == 0
+
+    # 2. Naming an automatic symbol INSIDE g_entity (0x110004 inside 0x110000..0x110010) DOES move a boundary:
+    #    drops structs and _facts_cache and bumps _layout_gen, while keeping xrefs, classes and _scan_cache warm.
     res = net.rename_symbols(agent, slug, [("D_00110004", "g_inner")])
     assert res.startswith("✅"), res
+    assert net._xrefs[pid] is xrefs_0
+    assert "structs" not in xrefs_0
+    assert xrefs_0["classes"] is cls_0
     assert pid not in net._facts_cache
-    assert pid not in net._xrefs
-    assert net._layout_gen[pid] == gen_before + 1
-    assert pid in net._scan_cache
+    assert net._scan_cache[pid] is scans_0
+    assert net._layout_gen[pid] == gen_0 + 1
 
-    scanned.clear()
-    assert net.classes(proj) is not None
-    assert scanned == []  # unchanged functions' scans reused
-    assert net.structs(proj) is not None
+    # classes() stays warm (0 scans, 0 from_scans); structs() rebuilds accurately around the new boundary.
+    assert net.classes(proj) is cls_0
+    assert scanned == [] and from_scans_calls == 0
+    st_split = net.structs(proj)
+    assert st_split is not st_0
+    assert len(extracted) == 2 and recover_from_calls == 1
+    assert struct_fields(st_split, (structs.GLOBAL, inner_addr)) == {0: ("s32", 1)}
+    assert st_split.type_of((structs.GLOBAL, data_addr)) is None
+    assert struct_fields(st_split, (structs.GLOBAL, uncovered_addr)) == {0: ("s16", 1)}
+
+    # 3. Renaming the now-existing g_inner symbol again moves NO boundary: zero rebuilds.
+    facts_split = net._facts_cache[pid]
+    gen_split = net._layout_gen[pid]
+    extracted.clear()
+    recover_from_calls = 0
+    res = net.rename_symbols(agent, slug, [("g_inner", "g_inner_hp")])
+    assert res.startswith("✅"), res
+    assert net.structs(proj) is st_split
+    assert net._facts_cache[pid] is facts_split
+    assert net._layout_gen[pid] == gen_split
+    assert extracted == [] and recover_from_calls == 0
+
+    # 4. Edge case: renaming via an alternate auto prefix (data_00110000) over a sized D_00110000 symbol
+    #    replaces size=16 with size=0; prev.size != s.size must still invalidate and recompute accurately.
+    other_net, other_pid, other_slug = _rom_net(
+        tmp_path / "alt",
+        [("func_00100000", READ, 0, reader_code, reader_relocs)],
+        extra_symbols=[("D_00110000", data_addr, 16, "data")],
+    )
+    other_proj = other_net.project_row(other_slug)
+    other_agent, _ = other_net.local_agent("renamer2")
+    st_before = other_net.structs(other_proj)
+    assert struct_fields(st_before, (structs.GLOBAL, data_addr)) == {4: ("s32", 1)}
+    gen_before = other_net._layout_gen.get(other_pid, 0)
+    res = other_net.rename_symbols(other_agent, other_slug, [("data_00110000", "g_shrunk")])
+    assert res.startswith("✅"), res
+    assert other_pid not in other_net._facts_cache
+    assert other_net._layout_gen[other_pid] == gen_before + 1
+    st_shrunk = other_net.structs(other_proj)
+    assert struct_fields(st_shrunk, (structs.GLOBAL, inner_addr)) == {0: ("s32", 1)}
+    assert st_shrunk.type_of((structs.GLOBAL, data_addr)) is None
 
 
 def test_rejected_rename_never_exposes_trial_symbols_or_poisons_facts_cache(tmp_path, monkeypatch):
@@ -816,6 +1049,7 @@ def test_stale_writeback_guard_blocks_scan_and_facts_writes_on_gen_bump_or_drop(
     monkeypatch.setattr(classes, "scan", bump_during_scan)
     assert net.classes(proj) is not None
     assert net._scan_cache.get(pid) == {}
+    assert "classes" not in net._xrefs[pid]
 
     # B. Mid-scan cache pop (remove_project / reimport) prevents resurrecting _scan_cache[pid].
     net._xrefs.pop(pid, None)
@@ -847,6 +1081,7 @@ def test_stale_writeback_guard_blocks_scan_and_facts_writes_on_gen_bump_or_drop(
     install_field_hook(bump_during_extract)
     assert net.structs(proj) is not None
     assert net._facts_cache.get(pid) == {}
+    assert "structs" not in net._xrefs[pid]
 
     # D. Mid-extract cache pop prevents resurrecting _facts_cache[pid].
     def pop_during_extract(addr, code_bytes, relocs, *, big_endian=False, datum):

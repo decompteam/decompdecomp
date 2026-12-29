@@ -269,8 +269,8 @@ class BriefMixin:
 
     def xrefs(self, proj) -> dict:
         """calls / called_by / uses / used_by, all keyed by address."""
-        if proj["id"] in self._xrefs:
-            return self._xrefs[proj["id"]]
+        if (x := self._xrefs.get(proj["id"])) is not None:
+            return x
         funcs = self.store.all("SELECT name, vram, size, relocs FROM functions WHERE project_id=?", proj["id"])
         starts = {f["vram"] for f in funcs}
         calls, called_by, uses, used_by = {}, {}, {}, {}
@@ -294,17 +294,20 @@ class BriefMixin:
         if not self.is_rom(proj) or arch.CLASSES not in self.console(proj).features:
             return None
         x = self.xrefs(proj)
-        if "classes" not in x:
-            pid = proj["id"]
-            with self._layout_lock:
-                gen = self._layout_gen.get(pid, 0)
-                cache = self._scan_cache.setdefault(pid, {})
-            big_endian = bool(self.cfg(proj).get("big_endian", True))
-            scans = self._scans(pid, self._corpus(pid), big_endian, gen=gen, cache=cache)
-            found = classes.from_scans(scans, self.reader(proj), big_endian)
-            classes.add_fields(found, scans)
-            x["classes"] = found
-        return x["classes"]
+        if (found := x.get("classes")) is not None:
+            return found
+        pid = proj["id"]
+        with self._layout_lock:
+            gen = self._layout_gen.get(pid, 0)
+            cache = self._scan_cache.setdefault(pid, {})
+        big_endian = bool(self.cfg(proj).get("big_endian", True))
+        scans = self._scans(pid, self._corpus(pid), big_endian, gen=gen, cache=cache)
+        found = classes.from_scans(scans, self.reader(proj), big_endian)
+        classes.add_fields(found, scans)
+        with self._layout_lock:
+            if self._layout_gen.get(pid, 0) == gen and self._xrefs.get(pid) is x:
+                x["classes"] = found
+        return found
 
     def _scans(self, pid: int, corpus: list, big_endian: bool, gen: int, cache: dict) -> dict[int, classes._Scan]:
         """Each function's classes.scan, keyed by vram for from_scans/add_fields; the per-function cache is keyed by
