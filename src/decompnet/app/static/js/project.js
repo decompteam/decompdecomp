@@ -466,6 +466,7 @@ const compilerSuggestions = (ov) => (ov.suggestions || []).filter((s) => s.toolc
 /* What to do next, so a first project is plug and play. */
 function renderNext(ov) {
   const box = $("nextStep");
+  if (box._working && box._slug === ov.slug) return;
   const w = workingAgents();
   const done = ov.functions > 0 && ov.matched >= ov.functions;
   const compilerOk = ov.kind === "fork" || ov.compiler.installed;
@@ -478,10 +479,51 @@ function renderNext(ov) {
   // the project's build can't run on this computer (ForkEngine.preflight): agents don't start until it's fixed
   if (ov.build_problem) {
     box.hidden = false;
+    const cmd = ov.reconfigure_command || "";
+    const cmdLine = cmd
+      ? `<span class="muted small">Configure command defined by this folder: <code>${esc(cmd)}</code></span>`
+      : "";
     const detail = ov.skip_auto_reconfigure
       ? `${esc(ov.build_problem)}. Its configure command wasn't run automatically when opening this folder, so agents won't start until its build is updated.`
       : `${esc(ov.build_problem)}. decompdecomp ran its setup again and that didn't fix it, so agents won't start on it.`;
-    setHtml(box, `<div class="next-text"><b>This project doesn't build on this computer</b><span class="muted small">${detail}</span></div>`);
+    const runBtn = cmd
+      ? `<button class="primary small-btn" id="nextReconfigure" type="button">${ov.skip_auto_reconfigure ? "Run configure" : "Try configure again"}</button>`
+      : "";
+    setHtml(box, `<div class="next-text"><b>This project doesn't build on this computer</b><span class="muted small">${detail}</span>${cmdLine}</div>${runBtn}<button class="ghost small-btn" id="nextCheckBuild" type="button">Check again</button><div class="job-feedback"><pre class="joblog" id="nextReconfigureLog" hidden></pre></div>`);
+    if ($("nextReconfigure")) $("nextReconfigure").onclick = async () => {
+      const slug = S.slug, log = $("nextReconfigureLog");
+      const controls = [$("nextReconfigure"), $("nextCheckBuild")].filter(Boolean);
+      box._working = true; box._slug = slug;
+      showJobError(log, "");
+      const finish = beginWork(log, "Running configure", controls, "Configure finished.");
+      try {
+        const { job } = await api("/api/fork/reconfigure", { method: "POST", body: { slug } });
+        await followJob(job, log, (lines) => { if (lines.length) log.hidden = false; });
+        toast("Build updated.", "match");
+        if (S.slug === slug) {
+          S.ov = await api(`/api/project?slug=${slug}`);
+          box._working = false;
+          renderStats(S.ov);
+        }
+      } catch (e) { showJobError(log, e.message); } finally { finish(); if (box._slug === slug) box._working = false; }
+    };
+    $("nextCheckBuild").onclick = async () => {
+      const slug = S.slug, log = $("nextReconfigureLog");
+      const controls = [$("nextReconfigure"), $("nextCheckBuild")].filter(Boolean);
+      box._working = true; box._slug = slug;
+      showJobError(log, "");
+      const finish = beginWork(log, "Checking build", controls, "Build checked.");
+      try {
+        const res = await api("/api/fork/reconfigure", { method: "POST", body: { slug, check_only: true } });
+        if (res.build_problem) showJobError(log, res.build_problem);
+        else if (S.slug === slug) {
+          toast("Build checks out.", "match");
+          S.ov = await api(`/api/project?slug=${slug}`);
+          box._working = false;
+          renderStats(S.ov);
+        }
+      } catch (e) { showJobError(log, e.message); } finally { finish(); if (box._slug === slug) box._working = false; }
+    };
     return;
   }
   if (ov.kind === "fork" && ov.ready && !ov.functions) {

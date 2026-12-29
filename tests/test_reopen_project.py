@@ -973,3 +973,348 @@ def test_save_on_unsetup_reopened_project_leaves_existing_best_files_untouched(t
     result = saves.save(net, reopened["slug"])
     assert result["best"] == 1
     assert best_file.read_text(encoding="utf-8") == saved_text
+
+
+@pytest.mark.parametrize("case,platform,version,compiler,game_rel,stale_ninja,run_commands", [
+    ("healthy-gc", "gc", "GCDE01", "GC/1.3.2", "orig/GCDE01/sys/main.dol", False, False),
+    ("stale-gc-unticked", "gc", "GCDE01", "GC/1.3.2", "orig/GCDE01/sys/main.dol", True, False),
+    ("stale-gc-ticked", "gc", "GCDE01", "GC/1.3.2", "orig/GCDE01/sys/main.dol", True, True),
+    ("healthy-pc", "pc", "game", "MSVC/7.1", "orig/game.exe", False, False),
+])
+def test_viewing_functions_never_runs_custom_make_on_reopened_folder(
+    tmp_path, monkeypatch, case, platform, version, compiler, game_rel, stale_ninja, run_commands,
+):
+    """Opening a builds_in_temp scratch project and viewing its project page, map, function details, or diffs
+    (both healthy-looking and stale build.ninja) must NEVER run custom_make/custom_args from objdiff.json."""
+    import types
+
+    from decompnet import consoles
+
+    folder = _make_scratch_project(tmp_path / case, platform=platform, version=version,
+                                   compiler=compiler, game_rel=game_rel)
+    custom_marker = folder / "custom-make-ran.txt"
+    (folder / "build" / version / "obj").mkdir(parents=True, exist_ok=True)
+    if stale_ninja:
+        (folder / "build.ninja").write_text(
+            "PY = /home/olduser/.local/share/uv/bin/python\nrule cc\n  command = $PY x\n", encoding="utf-8"
+        )
+        (folder / "configure.py").write_text(
+            "import sys\nopen('build.ninja', 'w', encoding='utf-8').write(f'PY = \"{sys.executable}\"\\nrule cc\\n  command = $PY x\\n')\n",
+            encoding="utf-8",
+        )
+    else:
+        (folder / "build.ninja").write_text("rule cc\n  command = cc $in\n", encoding="utf-8")
+    objdiff_cfg = json.loads((folder / "objdiff.json").read_text(encoding="utf-8"))
+    objdiff_cfg["custom_make"] = "python"
+    objdiff_cfg["custom_args"] = ["-c", "import pathlib; pathlib.Path('custom-make-ran.txt').write_text('ran')"]
+    (folder / "objdiff.json").write_text(json.dumps(objdiff_cfg, indent=2), encoding="utf-8")
+    assert ForkProject(folder).builds_in_copy is True
+
+    fake_diff = types.SimpleNamespace(
+        match_percent=100.0, matched=True, literals=[], renamed=[], rows=[["=", "0: nop", "0: nop"]],
+        refs=[], unit_scores={"clamp_val": 100.0, "open_fn": 40.0},
+        target_asm=lambda: "0x0: nop",
+    )
+    monkeypatch.setattr(ForkProject, "report", lambda self: _fake_report())
+    monkeypatch.setattr(ForkProject, "diff", lambda self, unit, sym: fake_diff)
+    monkeypatch.setattr(consoles.get(platform), "tool_args", lambda: [])
+
+    net = RomNetwork(tmp_path / f"{case}.db", tmp_path / f"{case}-ws")
+    client = _client(tmp_path / f"{case}-srv", net)
+    payload = {"source": str(folder), **({"run_commands": True} if run_commands else {})}
+    started = client.post("/api/restore", headers=HEADERS, json=payload)
+    assert started.status_code == 200, started.text
+    job = _wait_job(client, started.json()["job"])
+    assert job["state"] == "done" and job["result"]["ready"] is True, job
+    slug = job["result"]["slug"]
+    assert not custom_marker.exists()
+
+    # Every read-only GUI route must succeed from existing objects and never run custom_make.
+    assert client.get("/api/projects").status_code == 200
+    assert client.get("/api/project", params={"slug": slug}).status_code == 200
+    assert client.get("/api/live", params={"slug": slug}).status_code == 200
+    assert client.get("/api/map", params={"slug": slug}).status_code == 200
+
+    detail = client.get("/api/function", params={"slug": slug, "name": "clamp_val"})
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["asm"] == "0x0: nop"
+    assert "clamp_val" in (detail.json()["source"] or "")
+    assert not custom_marker.exists(), f"{case}: GET /api/function ran custom_make!"
+
+    diff_latest = client.get("/api/diff", params={"slug": slug, "name": "clamp_val", "which": "latest"})
+    assert diff_latest.status_code == 200, diff_latest.text
+    assert diff_latest.json()["percent"] == 100.0
+    assert not custom_marker.exists(), f"{case}: GET /api/diff?which=latest ran custom_make!"
+
+    diff_best = client.get("/api/diff", params={"slug": slug, "name": "open_fn", "which": "best"})
+    assert diff_best.status_code == 200, diff_best.text
+    assert diff_best.json()["rows"] is None
+    assert not custom_marker.exists(), f"{case}: GET /api/diff?which=best ran custom_make!"
+
+    # Read-only engine helpers (brief, file_status) must also never trigger custom_make.
+    fn_row = net._function("open_fn", slug)
+    assert "0x0: nop" in net.forks.brief(fn_row, None, "Function")
+    assert "src/main.c" in net.forks.file_status(slug, "src/main.c")
+    assert not custom_marker.exists()
+
+
+def test_save_best_writes_improvements_within_the_same_tenth_percent(tmp_path, monkeypatch):
+    """Saving must record and compare exact integer scores so real improvements within the same rounded 0.1%
+    (e.g., 2,000-insn function improving 3960 -> 3810, both showing 98.0%) are written, while regressions after
+    reopening (3810 -> 3960) still keep the better saved attempt, and legacy files without a recorded score stay
+    protected against lower percentages without blocking same-0.1% improvements."""
+    workspace = tmp_path / "Decomp"
+    folder = _make_scratch_project(workspace / "big-fn", platform="gc", version="GCDE01",
+                                   compiler="GC/1.3.2", game_rel="orig/GCDE01/sys/main.dol", title="Big Fn")
+    net1 = RomNetwork(tmp_path / "db1.db", workspace)
+    net1.forks._register("big-fn", "Big Fn", "from scratch", folder,
+                         {"kind": "fork", "origin": "scratch", "platform": "gc", "ready": True}, "init")
+    agent1, _ = net1.local_agent("helper-1")
+    with net1.store.tx() as db:
+        db.execute(
+            "INSERT INTO functions(project_id,name,size,n_insns,status,unit,best_source,best_score,"
+            "best_agent_id,meta) VALUES(1,'open_fn',8000,2000,'open','main',?,3960,?,?)",
+            ("int open_fn(void) { return 3960; }", agent1.id, json.dumps({"source": "src/main.c"})),
+        )
+    saves.save(net1, "big-fn")
+    best_file = folder / "progress" / "best" / "open_fn.c"
+    saved_3960 = best_file.read_text(encoding="utf-8")
+    assert "98.0% match (score 3960)" in saved_3960 and "return 3960;" in saved_3960
+
+    # Same DB improves 3960 -> 3810 (still 98.0% when rounded down to 0.1%): MUST overwrite with the new code.
+    with net1.store.tx() as db:
+        db.execute(
+            "UPDATE functions SET best_source=?, best_score=3810 WHERE name='open_fn'",
+            ("int open_fn(void) { return 3810; }",),
+        )
+    saves.save(net1, "big-fn")
+    saved_3810 = best_file.read_text(encoding="utf-8")
+    assert "98.0% match (score 3810)" in saved_3810 and "return 3810;" in saved_3810
+
+    # Reopen with a fresh DB (8000 bytes -> 2000 insns) and test regression vs improvement within 98.0%.
+    report = {
+        "measures": {"matched_code": 0, "total_code": 8000, "matched_code_percent": 0.0,
+                     "matched_functions": 0, "total_functions": 1},
+        "units": [{
+            "name": "main",
+            "measures": {"matched_code": 0, "total_code": 8000, "matched_data": 0, "total_data": 0},
+            "functions": [
+                {"name": "open_fn", "size": 8000, "fuzzy_match_percent": 40.0,
+                 "metadata": {"virtual_address": 0x80001000}},
+            ],
+        }],
+    }
+    monkeypatch.setattr(ForkProject, "report", lambda self: report)
+    net2 = RomNetwork(tmp_path / "db2.db", workspace)
+    net2.forks.open_existing(folder, log=lambda *_: None)
+    agent2, _ = net2.local_agent("helper-2")
+
+    # Worse attempt in the same 98.0% bucket (3960 > 3810) MUST keep the saved 3810 file.
+    with net2.store.tx() as db:
+        db.execute(
+            "UPDATE functions SET best_source=?, best_score=3960, best_agent_id=? WHERE name='open_fn'",
+            ("int open_fn(void) { return 3960; }", agent2.id),
+        )
+    saves.save(net2, "big-fn")
+    assert best_file.read_text(encoding="utf-8") == saved_3810
+
+    # Equal score (3810) also keeps the existing saved file untouched.
+    with net2.store.tx() as db:
+        db.execute(
+            "UPDATE functions SET best_source=?, best_score=3810, best_agent_id=? WHERE name='open_fn'",
+            ("int open_fn(void) { return 38100; }", agent2.id),
+        )
+    saves.save(net2, "big-fn")
+    assert best_file.read_text(encoding="utf-8") == saved_3810
+
+    # Strictly better score still inside 98.0% (3805 < 3810) MUST update the file.
+    with net2.store.tx() as db:
+        db.execute(
+            "UPDATE functions SET best_source=?, best_score=3805, best_agent_id=? WHERE name='open_fn'",
+            ("int open_fn(void) { return 3805; }", agent2.id),
+        )
+    saves.save(net2, "big-fn")
+    updated_3805 = best_file.read_text(encoding="utf-8")
+    assert "98.0% match (score 3805)" in updated_3805 and "return 3805;" in updated_3805 and "helper-2" in updated_3805
+
+    # Legacy file written without "(score N)" still protects 98.0% against 50.0%, while allowing a 98.0% update.
+    legacy = (
+        "/* open_fn: the closest attempt so far, 98.0% match, by helper-1; it belongs in src/main.c */\n\n"
+        "int open_fn(void) { return 98; }\n"
+    )
+    best_file.write_text(legacy, encoding="utf-8")
+    with net2.store.tx() as db:
+        db.execute(
+            "UPDATE functions SET best_source=?, best_score=100000, best_agent_id=? WHERE name='open_fn'",
+            ("int open_fn(void) { return 50; }", agent2.id),
+        )
+    saves.save(net2, "big-fn")
+    assert best_file.read_text(encoding="utf-8") == legacy
+
+    with net2.store.tx() as db:
+        db.execute(
+            "UPDATE functions SET best_source=?, best_score=3805, best_agent_id=? WHERE name='open_fn'",
+            ("int open_fn(void) { return 3805; }", agent2.id),
+        )
+    saves.save(net2, "big-fn")
+    upgraded = best_file.read_text(encoding="utf-8")
+    assert "98.0% match (score 3805)" in upgraded and "return 3805;" in upgraded
+
+
+def test_moved_project_unticked_exposes_reconfigure_command_and_recovers(tmp_path, monkeypatch):
+    """Opening a moved project without opting into its configure command must expose the folder's configure command
+    on the project overview and allow recovery via both POST /api/fork/reconfigure (Run configure) and manual fix
+    + check_only (Check again), without ever running configure automatically."""
+    from decompnet import consoles
+
+    monkeypatch.setattr(ForkProject, "report", lambda self: _fake_report())
+    monkeypatch.setattr(consoles.get("pc"), "tool_args", lambda: [])
+
+    def make_moved(name: str, *, fixes: bool = True) -> tuple[Path, Path]:
+        folder = _make_scratch_project(tmp_path / name, platform="pc", version="game",
+                                       compiler="MSVC/7.1", game_rel="orig/game.exe")
+        marker = folder / "configured.txt"
+        (folder / "build.ninja").write_text(
+            "PY = /home/olduser/.local/share/uv/bin/python\nrule cc\n  command = $PY x\n", encoding="utf-8"
+        )
+        if fixes:
+            (folder / "configure.py").write_text(
+                "import pathlib, sys\n"
+                "pathlib.Path('configured.txt').write_text('ran', encoding='utf-8')\n"
+                "pathlib.Path('build.ninja').write_text(f'PY = \"{sys.executable}\"\\nrule cc\\n  command = $PY x\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+        else:
+            (folder / "configure.py").write_text(
+                "import pathlib, sys\n"
+                "pathlib.Path('configured.txt').write_text('ran', encoding='utf-8')\n"
+                "sys.exit('missing sdk')\n",
+                encoding="utf-8",
+            )
+        return folder, marker
+
+    # Path A: open unticked -> inspect overview -> Check again stays read-only -> Run configure fixes build.ninja.
+    folder_a, marker_a = make_moved("moved-a", fixes=True)
+    net_a = RomNetwork(tmp_path / "a.db", tmp_path / "ws-a")
+    client_a = _client(tmp_path / "srv-a", net_a)
+    opened = _wait_job(client_a, client_a.post("/api/restore", headers=HEADERS, json={"source": str(folder_a)}).json()["job"])
+    slug_a = opened["result"]["slug"]
+    assert not marker_a.exists()
+
+    ov = client_a.get("/api/project", params={"slug": slug_a}).json()
+    assert ov["build_problem"] and "/home/olduser/" in ov["build_problem"]
+    assert ov["skip_auto_reconfigure"] is True
+    assert ov["reconfigure_command"] == "python configure.py"
+
+    check_still_bad = client_a.post("/api/fork/reconfigure", headers=HEADERS,
+                                    json={"slug": slug_a, "check_only": True})
+    assert check_still_bad.status_code == 200 and check_still_bad.json()["build_problem"]
+    assert not marker_a.exists()
+
+    started = client_a.post("/api/fork/reconfigure", headers=HEADERS, json={"slug": slug_a})
+    assert started.status_code == 200, started.text
+    job = _wait_job(client_a, started.json()["job"])
+    assert job["state"] == "done" and job["result"]["build_problem"] is None, job
+    assert marker_a.read_text(encoding="utf-8") == "ran"
+
+    ov_fixed = client_a.get("/api/project", params={"slug": slug_a}).json()
+    assert ov_fixed["build_problem"] is None
+    assert ov_fixed["skip_auto_reconfigure"] is False
+    assert ov_fixed["reconfigure_command"] is None
+
+    # Path B: user fixes build.ninja in a terminal and clicks Check again -> clears without running configure.py.
+    folder_b, marker_b = make_moved("moved-b", fixes=True)
+    net_b = RomNetwork(tmp_path / "b.db", tmp_path / "ws-b")
+    client_b = _client(tmp_path / "srv-b", net_b)
+    opened_b = _wait_job(client_b, client_b.post("/api/restore", headers=HEADERS, json={"source": str(folder_b)}).json()["job"])
+    slug_b = opened_b["result"]["slug"]
+    (folder_b / "build.ninja").write_text("rule cc\n  command = cc $in\n", encoding="utf-8")
+    checked = client_b.post("/api/fork/reconfigure", headers=HEADERS, json={"slug": slug_b, "check_only": True})
+    assert checked.status_code == 200 and checked.json()["build_problem"] is None
+    assert not marker_b.exists()
+    ov_b = client_b.get("/api/project", params={"slug": slug_b}).json()
+    assert ov_b["build_problem"] is None and ov_b["skip_auto_reconfigure"] is False
+
+    # Path C: explicit configure failure reports cleanly and keeps skip_auto_reconfigure so restarts don't retry it.
+    folder_c, marker_c = make_moved("moved-c", fixes=False)
+    net_c = RomNetwork(tmp_path / "c.db", tmp_path / "ws-c")
+    client_c = _client(tmp_path / "srv-c", net_c)
+    opened_c = _wait_job(client_c, client_c.post("/api/restore", headers=HEADERS, json={"source": str(folder_c)}).json()["job"])
+    slug_c = opened_c["result"]["slug"]
+    failed = _wait_job(client_c, client_c.post("/api/fork/reconfigure", headers=HEADERS, json={"slug": slug_c}).json()["job"])
+    assert failed["state"] == "error" and failed["error"]
+    assert marker_c.exists()
+    ov_c = client_c.get("/api/project", params={"slug": slug_c}).json()
+    assert ov_c["build_problem"] and ov_c["skip_auto_reconfigure"] is True
+
+
+def test_partly_built_folder_warns_offers_setup_and_opens_without_rollback(tmp_path, monkeypatch):
+    """A folder with 1 of 2 target objects built must report targets_present=False, warn and offer the folder's
+    setup commands, and open cleanly as ready=False (without invoking objdiff and rolling back the project) when
+    opened without running commands."""
+    from decompnet import consoles
+
+    folder = _make_scratch_project(tmp_path / "partly-built", platform="pc", version="game",
+                                   compiler="MSVC/7.1", game_rel="orig/game.exe", with_objdiff=False, with_game=True)
+    # 2 units: u1 target exists, u2 target is missing.
+    (folder / "build" / "game").mkdir(parents=True, exist_ok=True)
+    (folder / "build" / "game" / "u1.o").write_bytes(b"obj1")
+    (folder / "objdiff.json").write_text(json.dumps({
+        "custom_make": "ninja",
+        "units": [
+            {"name": "u1", "target_path": "build/game/u1.o", "base_path": "build/game/src_u1.o",
+             "metadata": {"source_path": "src/main.c"}},
+            {"name": "u2", "target_path": "build/game/u2.o", "base_path": "build/game/src_u2.o",
+             "metadata": {"source_path": "src/main.c"}},
+        ],
+    }, indent=2), encoding="utf-8")
+    manifest = json.loads((folder / ".decomp.wtf.json").read_text(encoding="utf-8"))
+    manifest["setup"] = [["python", "-c", "import pathlib; pathlib.Path('build/game/u2.o').write_bytes(b'obj2')"]]
+    (folder / ".decomp.wtf.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    # Simulate real objdiff failing if any target object is missing.
+    def strict_report(self):
+        for u in self.units():
+            if u.target is not None and not u.target.is_file():
+                raise ForkError(f"missing target object: {u.target}")
+        return _fake_report()
+
+    monkeypatch.setattr(ForkProject, "report", strict_report)
+    monkeypatch.setattr(consoles.get("pc"), "tool_args", lambda: [])
+
+    detected = ForkProject.detect(folder)
+    assert detected is not None
+    assert detected["has_objdiff"] is True
+    assert detected["target_units"] == 2
+    assert detected["missing_targets"] == 1
+    assert detected["targets_present"] is False
+    assert detected["needs_commands"] is True
+    assert detected["command_reason"] == "missing_targets"
+    assert detected["setup_commands"]
+
+    net1 = RomNetwork(tmp_path / "p1.db", tmp_path / "ws1")
+    info = saves.inspect_save(net1, str(folder))
+    assert info["targets_present"] is False and info["missing_targets"] == 1 and info["needs_commands"] is True
+    assert info["warning"] and "1 of 2 target objects" in info["warning"]
+
+    # Opening without run_commands does NOT fail or roll back: opens cleanly on Setup (ready=False).
+    res1 = net1.forks.open_existing(folder, log=lambda *_: None, run_commands=False)
+    assert res1["ready"] is False
+    assert net1.project_row(res1["slug"]) is not None
+    assert not (folder / "build" / "game" / "u2.o").exists()
+
+    # Without the game file, needs_commands is False and it still warns and opens cleanly as ready=False.
+    (folder / "orig" / "game.exe").unlink()
+    net_nogame = RomNetwork(tmp_path / "p2.db", tmp_path / "ws2")
+    info_ng = saves.inspect_save(net_nogame, str(folder))
+    assert info_ng["targets_present"] is False and info_ng["needs_commands"] is False
+    assert info_ng["warning"] and "1 of 2 target objects" in info_ng["warning"]
+    res_ng = net_nogame.forks.open_existing(folder, log=lambda *_: None, run_commands=True)
+    assert res_ng["ready"] is False
+
+    # Restoring the game file and opting in with run_commands=True builds u2.o and opens ready=True.
+    (folder / "orig" / "game.exe").write_bytes(b"fake-game-placeholder")
+    net3 = RomNetwork(tmp_path / "p3.db", tmp_path / "ws3")
+    res3 = net3.forks.open_existing(folder, log=lambda *_: None, run_commands=True)
+    assert res3["ready"] is True and res3["matched"] == 1
+    assert (folder / "build" / "game" / "u2.o").exists()

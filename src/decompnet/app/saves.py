@@ -514,23 +514,30 @@ def _render_partial(net, proj, folder: Path, names: list[str], *, headers: bool 
     return files, {"matched": matched, "best": len(functions) - matched}
 
 
-_BEST_PERCENT = re.compile(r"\A/\*[^\n]*?: the closest attempt so far,\s*([0-9]+(?:\.[0-9]+)?)%\s+match,\s*by\b")
+_BEST_HEADER = re.compile(
+    r"\A/\*[^\n]*?: the closest attempt so far,\s*([0-9]+(?:\.[0-9]+)?)%\s+match"
+    r"(?:\s*\(score\s+([0-9]+)\))?,\s*by\b"
+)
 
 
-def _saved_best_percent(text: str) -> float | None:
-    """The match percentage recorded in a saved project-mode best/<fn>.c comment header, or None."""
-    m = _BEST_PERCENT.match(text)
-    return float(m.group(1)) if m else None
+def _saved_best_meta(text: str) -> tuple[float | None, int | None]:
+    """(match percentage, exact integer score or None) recorded in a saved project-mode best/<fn>.c header."""
+    m = _BEST_HEADER.match(text)
+    if not m:
+        return None, None
+    return float(m.group(1)), (int(m.group(2)) if m.group(2) is not None else None)
 
 
 def _save_best(net, proj, folder: Path) -> dict:
-    """A project-mode game's save: each open function's closest attempt as best/<function>.c, with how close it is,
-    who wrote it and its source file in a comment at its top. Its matched C is in the project's own files.
+    """A project-mode game's save: each open function's closest attempt as best/<function>.c, with how close it is
+    (percentage and exact score), who wrote it and its source file in a comment at its top. Its matched C is in the
+    project's own files.
 
     When a project folder is re-opened after decomp.db was lost (#400), the new database has no saved best attempts
     yet, so existing files in best/ are preserved whenever the project isn't set up/measured yet, whenever an open
     function has no best attempt in the database, or whenever the database's attempt isn't better than the saved
-    file's recorded match percentage; matched functions and strictly better attempts still clean up or update."""
+    file's recorded match quality (comparing exact scores when available so improvements within the same 0.1% are
+    never dropped); matched functions and strictly better attempts still clean up or update."""
     names = {r["id"]: r["name"] for r in net.store.all("SELECT id, name FROM agents")}
     total_fns = net.store.one(
         "SELECT COUNT(*) AS n FROM functions WHERE project_id=? AND size > 0", proj["id"]
@@ -556,14 +563,21 @@ def _save_best(net, proj, folder: Path) -> dict:
             if r["best_source"] and r["best_score"] is not None:
                 pct = 100 * (1 - r["best_score"] / max(1, (r["n_insns"] or 1) * 100))
                 shown_pct = 100.0 if pct >= 100 else math.floor(max(0.0, pct) * 10) / 10
-                prior_pct = _saved_best_percent(prior[rel]) if rel in prior else None
-                if prior_pct is not None and shown_pct <= prior_pct:
+                prior_pct, prior_score = _saved_best_meta(prior[rel]) if rel in prior else (None, None)
+                # Keep the existing saved file if the DB attempt is worse (or tied at the exact same recorded score).
+                # Legacy files without an exact score still protect higher percentages while allowing same-0.1%
+                # improvements to update and upgrade the header.
+                if prior_pct is not None and (
+                    shown_pct < prior_pct
+                    or (prior_score is not None and shown_pct == prior_pct and r["best_score"] >= prior_score)
+                ):
                     files[rel] = prior[rel]
                 else:
                     source = json.loads(r["meta"] or "{}").get("source") or r["unit"]
                     files[rel] = (
-                        f"/* {r['name']}: the closest attempt so far, {percent_text(pct)} match, by "
-                        f"{names.get(r['best_agent_id'], '?')}; it belongs in {source} */\n\n"
+                        f"/* {r['name']}: the closest attempt so far, {percent_text(pct)} match "
+                        f"(score {r['best_score']}), by {names.get(r['best_agent_id'], '?')}; "
+                        f"it belongs in {source} */\n\n"
                         + r["best_source"].strip() + "\n")
             elif rel in prior:
                 files[rel] = prior[rel]
@@ -727,14 +741,22 @@ def inspect_save(net, source: str) -> dict:
         warning = None
         if error is None:
             reason = info["command_reason"]
+            total_targets = info.get("target_units") or 0
+            missing_targets = info.get("missing_targets") or 0
+            partly_built = 0 < missing_targets < total_targets
+            built_targets = total_targets - missing_targets
+            targets_note = (
+                f"Only {built_targets} of {total_targets} target objects "
+                f"{'is' if built_targets == 1 else 'are'} built in this folder yet"
+            ) if partly_built else "Target objects aren't built in this folder yet"
             if reason == "missing_objdiff":
                 warning = ("No objdiff.json in this folder yet. Building it requires running commands defined by "
                            "this folder, which may write or overwrite build files. Review the commands below before "
                            "allowing them, or open the folder without running them and set it up later.")
             elif reason == "missing_targets":
-                warning = ("Target objects aren't built in this folder yet. Building them requires running commands "
-                           "defined by this folder, which may write or overwrite build files. Review the commands "
-                           "below before allowing them, or open the folder without running them and set it up later.")
+                warning = (f"{targets_note}. Building them requires running commands defined by this folder, which "
+                           "may write or overwrite build files. Review the commands below before allowing them, or "
+                           "open the folder without running them and set it up later.")
             elif reason == "stale_build":
                 warning = (f"This folder's build.ninja needs updating ({info['build_problem']}). Updating it requires "
                            "running a command defined by this folder, which rewrites build files. Review the command "
@@ -746,11 +768,11 @@ def inspect_save(net, source: str) -> dict:
                 warning = ("No objdiff.json in this folder yet. Opening it will add it to decompdecomp so you can "
                            "finish setup on its page.")
             elif not info["targets_present"] and info["game_present"] is False and info["game_path"]:
-                warning = (f"Target objects aren't built yet and {info['game_path']} isn't in this folder. Opening "
-                           "it will add it to decompdecomp so you can supply your copy of the game and finish setup.")
+                warning = (f"{targets_note} and {info['game_path']} isn't in this folder. Opening it will add it to "
+                           "decompdecomp so you can supply your copy of the game and finish setup.")
             elif not info["targets_present"]:
-                warning = ("Target objects aren't built in this folder yet. Opening it will add it to decompdecomp "
-                           "so you can finish setup on its page.")
+                warning = (f"{targets_note}. Opening it will add it to decompdecomp so you can finish setup on its "
+                           "page.")
             elif info["build_problem"]:
                 warning = (f"This folder's build.ninja needs updating ({info['build_problem']}). Existing build "
                            "objects can still be indexed, but you will need to regenerate build.ninja before compiling.")
@@ -771,6 +793,8 @@ def inspect_save(net, source: str) -> dict:
             "compiler": info["compiler"],
             "has_objdiff": info["has_objdiff"],
             "units": info["units"],
+            "target_units": info["target_units"],
+            "missing_targets": info["missing_targets"],
             "targets_present": info["targets_present"],
             "build_problem": info["build_problem"],
             "needs_commands": info["needs_commands"],

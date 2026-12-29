@@ -1000,7 +1000,9 @@ class ForkProject:
             game_present = (root / game_path).is_file()
         units = fp._units_of(objdiff_cfg) if has_objdiff else []
         target_units = [u for u in units if u.target is not None]
-        targets_present = (any(u.target.is_file() for u in target_units) if target_units else True) if has_objdiff else False
+        missing_targets = sum(1 for u in target_units if not u.target.is_file()) if has_objdiff else 0
+        # objdiff fails if any unit's target object is missing, so a partly built folder isn't ready to measure yet.
+        targets_present = (missing_targets == 0) if has_objdiff else False
         build_problem = fp.build_problem() if has_objdiff else None
         setup_cmds = fp.preview_setup_commands(version)
         setup_commands: list[str] = []
@@ -1014,8 +1016,8 @@ class ForkProject:
                 setup_commands = [shlex.join(cmd) for cmd in setup_cmds]
                 command_reason = "missing_targets"
         elif build_problem is not None:
-            if fork_kind in ("manifest", "dtk", "configure") and setup_cmds:
-                setup_commands = [shlex.join(setup_cmds[0])]
+            if (reconfig := fp.preview_reconfigure_command(version)) is not None:
+                setup_commands = [reconfig]
                 command_reason = "stale_build"
         return {
             "root": str(root.resolve()),
@@ -1030,6 +1032,8 @@ class ForkProject:
             "program_sha1": program_sha1,
             "has_objdiff": has_objdiff,
             "units": len(units),
+            "target_units": len(target_units),
+            "missing_targets": missing_targets,
             "targets_present": targets_present,
             "build_problem": build_problem,
             "needs_commands": bool(setup_commands),
@@ -1204,6 +1208,17 @@ class ForkProject:
             cfg = _validate_objdiff(json.loads((self.root / "objdiff.json").read_text(encoding="utf-8")))
             return [[cfg.get("custom_make") or "make", *(cfg.get("custom_args") or [])]]
         return []
+
+    def preview_reconfigure_command(self, version: str | None = None) -> str | None:
+        """Read-only preview of the configure command `reconfigure()` would run, or None when this project kind has
+        no standalone configure step."""
+        if self.kind() not in ("manifest", "dtk", "configure"):
+            return None
+        try:
+            cmds = self.preview_setup_commands(version)
+        except ForkError:
+            return None
+        return shlex.join(cmds[0]) if cmds else None
 
     def setup_commands(self, version: str | None = None) -> list[list[str]]:
         """The commands that set the project up for a version of its game, as its kind of build does it."""

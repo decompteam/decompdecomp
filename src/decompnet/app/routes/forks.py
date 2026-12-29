@@ -139,6 +139,26 @@ def register(app: App) -> None:
             return fail(e)
         return JSONResponse({"job": jobs.start("fork-check", lambda log: net.forks.check(slug, log=log, build=True))})
 
+    @mcp.custom_route("/api/fork/reconfigure", methods=["POST"])
+    async def api_fork_reconfigure(request: Request) -> Response:
+        """Explicitly run the project's configure step (after reviewing its command), or re-check build.ninja
+        without running commands (`check_only`)."""
+        if (bad := guard(request, write=True)):
+            return bad
+        data = await body(request)
+        slug = str(data.get("slug", ""))
+        try:
+            fork_of(slug)
+        except NetworkError as e:
+            return fail(e)
+        if data.get("check_only"):
+            try:
+                why = await call(lambda: net.forks.preflight(slug, auto_reconfigure=False))
+            except NetworkError as e:
+                return fail(e)
+            return JSONResponse({"slug": slug, "build_problem": why})
+        return JSONResponse({"job": jobs.start("fork-reconfigure", lambda log: net.forks.reconfigure(slug, log=log))})
+
     @mcp.custom_route("/api/fork/rom-check", methods=["POST"])
     async def api_fork_rom_check(request: Request) -> Response:
         """A GameCube or Wii game from scratch: rebuild the program and compare it with the user's copy."""

@@ -636,10 +636,11 @@ class ForkEngine:
 
     # ------------------------------------------------------------------ pre-flight
 
-    def preflight(self, slug: str, log=lambda *_: None) -> str | None:
+    def preflight(self, slug: str, log=lambda *_: None, *, auto_reconfigure: bool = True) -> str | None:
         """Whether the project builds on this computer before helpers spend compiles on it: its setup finished and
         build.ninja's programs exist (ForkProject.build_problem). When they don't, the setup's configure step runs
-        again (a project folder moved from another home); what's still wrong is kept on the project (its overview
+        again (a project folder moved from another home) unless `auto_reconfigure` is False or the project was
+        reopened without opting into its configure command; what's still wrong is kept on the project (its overview
         shows it) and returned. None: it builds."""
         proj, fp, cfg = self.get(slug)
         if not cfg.get("ready"):
@@ -652,7 +653,7 @@ class ForkEngine:
                         log(f"{slug}: restored configure.py from an interrupted link trial")
             why = fp.build_problem()
             if why is not None and (fp.root / "objdiff.json").exists():
-                if cfg.get("skip_auto_reconfigure"):
+                if not auto_reconfigure or cfg.get("skip_auto_reconfigure"):
                     log(f"{slug}: {why}; not running its configure step automatically")
                 else:
                     log(f"{slug}: {why}; running its setup's configure step again")
@@ -669,6 +670,42 @@ class ForkEngine:
             elif self.get(slug)[2].get("build_problem") != why:
                 self.net._update_cfg(slug, lambda c: c.__setitem__("build_problem", why))
         return why
+
+    def reconfigure(self, slug: str, log=print) -> dict:
+        """Explicitly run the project's configure step (after the user reviewed the command on a moved or reopened
+        project) and re-check whether build.ninja's programs exist on this computer."""
+        proj, fp, cfg = self.get(slug)
+        if not cfg.get("ready"):
+            raise NetworkError("finish setting this project up before running its configure step")
+        with self._preflight_locks[proj["id"]], self._tree(proj).exclusive(), self._build_locks[proj["id"]]:
+            self._preflighted.add(proj["id"])
+            why = fp.build_problem()
+            if why is None:
+                def clear(c: dict) -> None:
+                    c.pop("skip_auto_reconfigure", None)
+                    c["build_problem"] = None
+
+                self.net._update_cfg(slug, clear)
+                log("build.ninja already checks out on this computer")
+                return {"slug": slug, "build_problem": None}
+            if not (fp.root / "objdiff.json").exists():
+                raise NetworkError(why)
+            log(f"{slug}: running its configure step")
+            try:
+                ok, tail = fp.reconfigure(cfg.get("version"), log=log)
+            except (ForkError, toolchains.ToolchainError) as e:
+                ok, tail = False, str(e)
+            why = fp.build_problem() or (None if ok else f"its setup failed: {_tail(tail, 4)}")
+            if why is None:
+                def cleared(c: dict) -> None:
+                    c.pop("skip_auto_reconfigure", None)
+                    c["build_problem"] = None
+
+                self.net._update_cfg(slug, cleared)
+                self.net.bump_generation(proj["id"])
+                return {"slug": slug, "build_problem": None}
+            self.net._update_cfg(slug, lambda c: c.__setitem__("build_problem", why))
+            raise NetworkError(why)
 
     def _preflight_once(self, slug: str) -> None:
         """The first look at a project in this run of the app (its page opened): pre-flight it in the background."""
@@ -803,6 +840,8 @@ class ForkEngine:
         it up to date takes the tree alone: it would write over a try another thread is judging, or build it. A caller
         that holds the tree for a try (try_compiler's, a run of tries) gets the copy as it is."""
         proj, fp, cfg = self.get(slug)
+        if cfg.get("skip_auto_build"):
+            cfg = self._update_cfg(proj, lambda c: c.pop("skip_auto_build", None))
         if not cfg.get("ready") or not fp.builds_in_copy:
             return proj, fp, cfg
         tree = self._tree(proj)
@@ -821,6 +860,18 @@ class ForkEngine:
                 self._build_all(proj, copy)
                 copy.copy_built()
         return proj, copy, cfg
+
+    def _view(self, slug: str):
+        """Read-only counterpart to work() for viewing functions and diffs. On a reopened project folder that hasn't
+        been explicitly built yet (`skip_auto_build`) or whose configure step wasn't run (`skip_auto_reconfigure`),
+        reads the existing objects in place (or an already-live working copy) instead of creating a working copy and
+        running custom_make from objdiff.json."""
+        proj, fp, cfg = self.get(slug)
+        if cfg.get("skip_auto_build") or cfg.get("skip_auto_reconfigure"):
+            if cfg.get("ready") and fp.builds_in_copy and (copy := fp.current_copy(as_it_is=True)) is not None:
+                return proj, copy, cfg
+            return proj, fp, cfg
+        return self.work(slug)
 
     def _update_cfg(self, proj, change) -> dict:
         """Change a project's config inside one transaction so concurrent updates (such as answering a suggestion
@@ -968,6 +1019,9 @@ class ForkEngine:
             "version": info["version"],
             "fork_kind": info["fork_kind"],
             "ready": False,
+            # Never run objdiff.json's build command simply from viewing a reopened folder's functions; cleared once
+            # the user explicitly starts a build, re-measure, or agent compile.
+            "skip_auto_build": True,
             "legal": {
                 "basis": "personal-copy",
                 "license": "personal use only" if scratch else "the project's own license",
@@ -1193,7 +1247,7 @@ class ForkEngine:
                                 if scope != GAME else "this project covers the game's own code now")
         if scope == PROGRAM and self._unanalysed(fp, cfg) and self.analyse_unanalysed(slug, log=log) is not None:
             return self.get(slug)[2].get("measures") or {}  # (measured again with what it brought in)
-        return self.sync(slug, log=log)
+        return self.sync(slug, log=log, use_copy=not cfg.get("skip_auto_build"))
 
     def _unanalysed(self, fp: ForkProject, cfg: dict) -> str | None:
         """What the project's import left unanalysed that a new analysis can bring in (Console.unanalysed), or None.
@@ -2027,7 +2081,7 @@ class ForkEngine:
     def file_status(self, slug: str, path: str) -> str:
         """A source file on its way to being linked: its functions, its data next to the original's, and why the last
         link attempt failed."""
-        proj, fp, cfg = self.work(slug)
+        proj, fp, cfg = self._view(slug)
         rel = path.strip().lstrip("./")
         units = fp.units_for(rel)
         if not units:  # a function name: its file
@@ -3374,7 +3428,7 @@ class ForkEngine:
 
     def brief(self, fn, agent: Agent | None, header: str, asm_start: int = 0) -> str:
         proj = self.net.store.one("SELECT * FROM projects WHERE id=?", fn["project_id"])
-        _, fp, cfg = self.work(proj["slug"])
+        _, fp, cfg = self._view(proj["slug"])
         meta = self._meta(fn)
         unit = fp.unit(fn["unit"])
         lines = [f"## {header}: {fn['name']}  ({proj['name']})", f"unit {unit.name}, {fn['size']} bytes"]
@@ -4833,7 +4887,7 @@ class ForkEngine:
     def release_hints(self, slug: str, fn) -> list[str]:
         """For a release pushed back: what this project knows about what to do next with the function (in an LTCG
         project: the unresolved names that change its code, and that the rest are no reason to stop)."""
-        _, fp, _ = self.work(slug)
+        _, fp, _ = self._view(slug)
         if not (fp.manifest or {}).get("ltcg"):
             return []
         unit = fp.unit(fn["unit"])
@@ -5220,7 +5274,8 @@ class ForkEngine:
                 "context_version": 0, "folder": proj["root"], "room": self.net._room_info(slug),
                 "measures": cfg.get("measures") or {}, "uncovered": None, "rebuild": None,
                 "reimports": cfg.get("origin") == "scratch" and consoles.get(cfg.get("platform")).reimports,
-                "build_problem": None, "skip_auto_reconfigure": False, "baseline_broken": None, "missing": missing,
+                "build_problem": None, "skip_auto_reconfigure": False, "reconfigure_command": None,
+                "baseline_broken": None, "missing": missing,
             }
         if cfg.get("ready"):
             self._preflight_once(slug)
@@ -5251,6 +5306,8 @@ class ForkEngine:
             # why it doesn't build on this computer (preflight; checked once a run when its page first opens)
             "build_problem": cfg.get("build_problem") if cfg.get("ready") else None,
             "skip_auto_reconfigure": bool(cfg.get("skip_auto_reconfigure")) if cfg.get("ready") else False,
+            "reconfigure_command": (fp.preview_reconfigure_command(cfg.get("version"))
+                                    if cfg.get("ready") and cfg.get("build_problem") else None),
             # why the untouched tree fails its checksum check (recorded by link/rename_symbol/split_file)
             "baseline_broken": cfg.get("baseline_broken") if cfg.get("ready") else None,
         }
@@ -5546,13 +5603,14 @@ class ForkEngine:
 
     def function_diff(self, slug: str, name: str, which: str = "latest") -> dict:
         """objdiff's diff of the function as it is in the source tree now, or of its best attempt (`which`)."""
-        proj, fp, cfg = self.work(slug)
+        proj, fp, cfg = self._view(slug)
         fn = self._fn(slug, name)
         meta = self._meta(fn)
         if which == "best" and fn["status"] != "matched":
             if not fn["best_source"]:
                 return {"kind": "best", "rows": None,
                         "message": "There's no best attempt for this function yet."}
+            proj, fp, cfg = self.work(slug)
             return self._best_diff(proj, fp, fn)
         try:
             d = fp.diff(fp.unit(fn["unit"]), meta.get("symbol") or fn["name"])
@@ -5567,7 +5625,7 @@ class ForkEngine:
                 "score": None, "percent": _floor_pct(d.match_percent, d.matched), "problems": problems}
 
     def function_detail(self, slug: str, name: str) -> dict:
-        proj, fp, cfg = self.work(slug)
+        proj, fp, cfg = self._view(slug)
         fn = self._fn(slug, name)
         meta = self._meta(fn)
         unit = fp.unit(fn["unit"])

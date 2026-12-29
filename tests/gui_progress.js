@@ -34,6 +34,7 @@ const cases = [
   ["steering", '$("setTcSave").onclick = async () => {', '\n};', "setTcLog", "setTcSave"],
   ["agents", 'if (inst) inst.onclick = async () => {', '\n  };', "log", "inst"],
   ["pages", 'b.onclick = async () => {', '\n    };', "log", "b"],
+  ["project", '$("nextReconfigure").onclick = async () => {', '\n    };', "nextReconfigureLog", "nextReconfigure"],
 ];
 function setup(file, marker, end, logId, buttonId, ranges = "") {
   const elements = new Map();
