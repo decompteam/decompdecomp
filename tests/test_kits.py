@@ -6,6 +6,7 @@ the version record a library carries)."""
 import json
 import os
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -533,7 +534,7 @@ def test_your_copy_of_a_packs_compiler_builds_the_same_object_from_your_folder(t
         _link_dir(entry, scratch / entry.name)
     monkeypatch.setenv("DECOMPNET_TOOLCHAINS", str(scratch))
     # (WSL's copy of `mine` in its /tmp: in the user's WSL home, every run would leave another one for good)
-    stage = wsl.stage_dir()
+    stage = f"/tmp/decompnet-{secrets.token_hex(8)}"
     monkeypatch.setattr(wsl, "_cache_directory", lambda: stage)
     mine = tmp_path / "my compiler"
     # (without the pack's install manifest, which a copy of the user's own doesn't have)
@@ -570,8 +571,8 @@ def _code(obj: bytes) -> dict:
 def test_each_installed_pack_is_known_as_itself():
     """A pack's own folder, read as your own copy, runs like that pack alone: its version is read as a whole number
     ("2.96" isn't "3.2"), and from a program's version record (CodeWarrior PS2 3.0.1.145). The PS1's two GCC 2.7.2s
-    are one version run two ways: a copy of either is offered as both. CodeWarrior PSP's builds are one version run one
-    way: a copy of any is offered as the first."""
+    are one version run two ways: a copy of either is offered as both. CodeWarrior PSP's builds and SN's EE-GCC 2.95.3
+    builds (114 and 136) are one version run one way: a copy of any is offered as the first."""
     from decompnet.kits import owncompiler
 
     both = {"gcc-2.7.2-psx", "gcc-2.7.2-cdk-psx"}
@@ -581,7 +582,8 @@ def test_each_installed_pack_is_known_as_itself():
             if toolchains.installed(pack) is None or toolchains.get(pack).via_vm:
                 continue  # (a pack run in the local Linux VM keeps only its archives here: no program to read)
             got = [c.like for c in kit.compilers(toolchains.require(pack))]
-            known = "mwccpsp-3.0.1-b121" if pack.startswith("mwccpsp-3.0.1-") else pack
+            known = ("mwccpsp-3.0.1-b121" if pack.startswith("mwccpsp-3.0.1-")
+                     else "ee-gcc-2.95.3" if pack == "ee-gcc-2.95.3-114" else pack)
             assert got == [known] or (pack in both and set(got) == both), (pack, got)
             checked += 1
     if not checked:

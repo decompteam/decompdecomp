@@ -198,7 +198,7 @@ the game.
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | **Nintendo 64** | ★ **Recommended** | ✓ ROM | KMC GCC 2.7.2 · IDO 5.3 / 7.1 | ✓ export | ✓ |
 | **PlayStation** | Beta | ✓ disc (BIN, ISO, CHD) or PS-X EXE | GCC 2.5.7 · 2.6.0 · 2.6.3 · 2.7.2 (and CDK) · 2.8.0 · 2.8.1 · EGCS 2.91.66 · 2.95.2 (PSY-Q), with maspsx | ✓ export | ✓ |
-| **PlayStation 2** | Beta | ✓ disc or ELF | EE-GCC 2.9 · 2.95.2/2.95.3 (SN) · 2.96 · 3.2 · CodeWarrior 2.3.3 / 3.0.1 | ✓ export | ✓ |
+| **PlayStation 2** | Beta | ✓ disc or ELF | EE-GCC 2.9 · 2.95.2 · 2.95.3 114 / 136 (SN) · 2.96 · 3.2 · CodeWarrior 2.3.3 / 3.0.1 | ✓ export | ✓ |
 | **PS3** | Beta | ✓ program (decrypted EBOOT.ELF; a SELF is refused) | ps3dev GCC (free) · your own SDK's ppu-lv2-gcc and SNC | — | |
 | **PlayStation 4** | Beta | ✓ decrypted x86-64 Orbis ELF (Linux x86-64, including WSL 2) | Public Clang 5.0.2 (verify per game) | — | ✓ |
 | **PSP** | Beta | ✓ UMD image (ISO, CSO, CHD) with its other modules, or ELF/PRX, unencrypted or decrypted | CodeWarrior for PSP 3.0.1 · PSP SDK GCC 3.3.3 · SN pspsnc | ✓ export | ✓ |
@@ -318,7 +318,8 @@ Settings → **Compile folder** (or `DECOMP_COMPILE_DIR`, which takes its place 
 folder you choose — a RAM disk is best, since a Deep permuter search compiles thousands of times and every write wears
 an SSD. Left empty, Linux uses `/dev/shm` (its own RAM disk) and macOS and Windows the app's own folder, `.decomp/tmp`
 beside your projects, on the disk. This covers the compilers that run directly on your computer: on Linux all of them,
-on macOS all but those that run in the Linux runner, and on Windows only those not run in WSL. A GameCube, Wii, DS, PC,
+on macOS all but those that run in the Linux runner, and on Windows only those not run in WSL. Those that run in WSL
+(PS2's EE-GCC and others) work in WSL's own `/dev/shm`, which is memory: there's nothing to set. A GameCube, Wii, DS, PC,
 Xbox or PS4 game started from scratch builds in a copy there too: its project folder is written only when something is
 kept. The temporary files of compilers run through wine don't go there, and forks don't use it.
 
