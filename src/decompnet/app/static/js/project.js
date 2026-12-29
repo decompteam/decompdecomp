@@ -808,7 +808,8 @@ if ($("catalogBrowse")) {
           if (!p) return;
           $("repoUrl").value = p.repo_url;
           checkRepo();
-          openForkDialog({ name: p.title, repo_url: p.repo_url, platform: p.platform || "", platform_name: p.platform_name || "", id: p.repo_url });
+          // Don't force the website's platform label: let ForkProject.detect_platform() inspect the cloned repo.
+          openForkDialog({ name: p.title, repo_url: p.repo_url, platform: "", platform_name: "", id: p.repo_url });
         };
       });
     } catch (e) {

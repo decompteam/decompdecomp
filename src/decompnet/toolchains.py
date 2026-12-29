@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import http.client
 import json
 import os
 import platform as _platform
@@ -528,8 +529,16 @@ def _download_with_mirror(
                 return
             log(f"  mirror checksum mismatch for {mirror}; falling back to upstream {url}")
             dest.unlink(missing_ok=True)
-        except (urllib.error.URLError, TimeoutError, OSError) as mirror_error:
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+            UnicodeEncodeError,
+        ) as mirror_error:
             log(f"  mirror unavailable ({mirror_error}); falling back to upstream {url}")
+            dest.unlink(missing_ok=True)
     _download(url, dest, log)
 
 

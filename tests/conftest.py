@@ -33,9 +33,12 @@ def no_compile_dir_chosen(monkeypatch):
     monkeypatch.delenv("DECOMP_COMPILE_DIR", raising=False)
     yield
     from decompnet import compiler
+    from decompnet.app import site_config, updates
 
     compiler.configure_compile_dir("")
     compiler.remove_header_caches()
+    updates.configure_checking(None)
+    site_config.reset_cache()
 
 
 def pytest_sessionfinish(session, exitstatus):

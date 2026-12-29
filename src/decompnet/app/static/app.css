@@ -334,6 +334,8 @@ a.ghost, a.primary { text-decoration: none; }
 .spin-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--match); animation: spin .8s linear infinite; vertical-align: -1px; }
 .notice { background: var(--work-bg); color: var(--ink); border: 1px solid color-mix(in srgb, var(--work) 35%, transparent); }
 .notice.room { background: var(--bg-alt); border-color: var(--line); }
+.notice.info { background: var(--move-bg); border-color: color-mix(in srgb, var(--move) 35%, transparent); }
+.notice.highlight { background: var(--hl-soft); border-color: color-mix(in srgb, var(--hl) 70%, var(--line)); }
 .notice.bad { background: var(--miss-bg); border-color: color-mix(in srgb, var(--miss) 35%, transparent); }
 #modelAdvice { display: flex; align-items: flex-start; gap: 10px; margin: 0 0 12px; }
 #modelAdvice .advice-text { display: grid; gap: 6px; flex: 1; min-width: 0; max-height: 9.5rem; overflow-y: auto; overscroll-behavior: contain; }

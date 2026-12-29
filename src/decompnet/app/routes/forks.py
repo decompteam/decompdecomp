@@ -27,6 +27,8 @@ def register(app: App) -> None:
         """Approved community decomp repositories from decompdecomp.xyz, fetched only when the user clicks Browse."""
         if (bad := guard(request)):
             return bad
+        if not site_config.projects_enabled():
+            return JSONResponse({"projects": [], "error": "Community projects lookup is disabled."})
         try:
             projects = await call(site_config.fetch_community_projects)
             return JSONResponse({"projects": projects, "error": None})

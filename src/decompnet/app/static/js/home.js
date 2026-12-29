@@ -12,7 +12,8 @@ function renderSiteNotice() {
   if (!ann || !ann.message) { box.hidden = true; return; }
   const key = `${ann.id || 0}:${ann.message}`;
   try { if (localStorage.getItem(SITE_NOTICE_KEY) === key) { box.hidden = true; return; } } catch { /* storage off */ }
-  box.className = `notice ${ann.tone === "warning" ? "bad" : "room"}`;
+  const toneClass = ann.tone === "warning" ? "bad" : ann.tone === "info" ? "info" : "highlight";
+  box.className = `notice ${toneClass}`;
   box.hidden = false;
   const link = ann.link_url && /^https:\/\//i.test(ann.link_url)
     ? ` <a href="${esc(ann.link_url)}" target="_blank" rel="noopener">${esc(ann.link_label || "Details")} →</a>`
