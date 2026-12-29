@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import queue
 import re
 import secrets
 import shutil
@@ -35,7 +36,7 @@ from starlette.routing import Route
 from decompnet.hostenv import NO_WINDOW
 
 from .. import toolchains
-from ..network import MAX_ATTEMPTS_CEILING, Agent, NetworkError, hash_token, max_attempts_of
+from ..network import MAX_ATTEMPTS_CEILING, Agent, NetworkError, hash_token, is_limit_exempt, max_attempts_of
 from . import forkroom, progress
 
 NAME = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
@@ -276,10 +277,36 @@ class Room:
             if len(events) == EVENTS_PAGE else 0
         return {"e": last, "events": events, "behind": behind}
 
-    def state(self, e: int, a: int, ctx_version: int, member: Agent, fresh: bool = False) -> dict:
+    def _helper_attempts(self) -> tuple[str, dict[str, int]]:
+        """Open functions that have at least one helper attempt: (signature, {name: count})."""
+        pid, net = self.proj["id"], self.net
+        unsaved = net.store.unsaved_counts()
+        if unsaved:
+            rows = net.store.all(
+                "SELECT id, name, attempts FROM functions WHERE project_id=? AND status='open' "
+                "AND (size IS NULL OR size > 0) AND (attempts > 0 OR id IN (SELECT value FROM json_each(?)))",
+                pid, json.dumps(list(unsaved)),
+            )
+        else:
+            rows = net.store.all(
+                "SELECT id, name, attempts FROM functions WHERE project_id=? AND status='open' "
+                "AND (size IS NULL OR size > 0) AND attempts > 0",
+                pid,
+            )
+        if not rows:
+            return "", {}
+        counts = net.helper_attempts_map(rows)
+        nonzero = {r["name"]: counts[r["id"]] for r in rows if counts[r["id"]] > 0}
+        if not nonzero:
+            return "", {}
+        sig = hashlib.sha1(json.dumps(nonzero, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:16]
+        return sig, nonzero
+
+    def state(self, e: int, a: int, ctx_version: int, member: Agent, fresh: bool = False,
+              attempts_sig: str | None = None) -> dict:
         """What changed since the guest's cursors: work product only, never ROM-derived data."""
         if self.fork:
-            return self._fork_state(e, member, fresh)
+            return self._fork_state(e, member, fresh, attempts_sig=attempts_sig)
         pid = self.proj["id"]
         net = self.net
         with net.store.tx() as db:
@@ -317,9 +344,14 @@ class Room:
             "ON a.id=c.agent_id WHERE f.project_id=?", pid)]
         out["members"] = self.members()
         out["max_attempts"] = max_attempts_of(self.cfg)
+        sig, helper_attempts = self._helper_attempts()
+        if attempts_sig != sig:
+            out["helper_attempts"] = helper_attempts
+            out["attempts_sig"] = sig
         return out
 
-    def _fork_state(self, e: int, member: Agent, fresh: bool = False) -> dict:
+    def _fork_state(self, e: int, member: Agent, fresh: bool = False,
+                    attempts_sig: str | None = None) -> dict:
         """A git project's room: events, matches (by name), claims and notes; the tree itself travels as bundles
         (GET /collab/bundle) when `head` moves."""
         pid, net = self.proj["id"], self.net
@@ -343,6 +375,10 @@ class Room:
         out["branch"] = forkroom.branch(Path(self.proj["root"]))
         out["members"] = self.members()
         out["max_attempts"] = max_attempts_of(self.cfg)
+        sig, helper_attempts = self._helper_attempts()
+        if attempts_sig != sig:
+            out["helper_attempts"] = helper_attempts
+            out["attempts_sig"] = sig
         return out
 
 
@@ -406,15 +442,21 @@ def host_app(net, rooms: dict[str, Room]) -> Starlette:
         return {"name": member.name, "room": room.slug}
 
     def state(room, member, q):
-        return room.state(int(q.get("e") or 0), int(q.get("a") or 0), int(q.get("v") or 0), member, q.get("fresh") == "1")
+        return room.state(int(q.get("e") or 0), int(q.get("a") or 0), int(q.get("v") or 0), member,
+                          q.get("fresh") == "1", attempts_sig=q.get("ah"))
 
     def claim(room, member, d):
         agent = room.agent_for(member, d.get("agent"))
-        fn = net.claim_row(agent, room.slug, d.get("function") or None, str(d.get("strategy") or "easiest"))
+        guest_cap = max_attempts_of(d)
+        fn = net.claim_row(agent, room.slug, d.get("function") or None, str(d.get("strategy") or "easiest"),
+                           max_attempts=guest_cap)
         if fn is None:  # what's left and why, as the host's own agents hear it (functions this agent said no C makes,
             # its own releases; the user told when only verdicts are left): a guest got a bare "nothing left"
-            return {"function": None, "vram": None, "why": net.nothing_to_claim(agent, net._project(room.slug)),
-                    "max_attempts": max_attempts_of(room.cfg)}
+            sig, helper_attempts = room._helper_attempts()
+            return {"function": None, "vram": None,
+                    "why": net.nothing_to_claim(agent, net._project(room.slug), max_attempts=guest_cap),
+                    "max_attempts": max_attempts_of(room.cfg),
+                    "helper_attempts": helper_attempts, "attempts_sig": sig}
         return {"function": fn["name"], "vram": fn["vram"], "attempts": net.helper_attempts(fn),
                 "max_attempts": max_attempts_of(room.cfg)}
 
@@ -425,20 +467,50 @@ def host_app(net, rooms: dict[str, Room]) -> Starlette:
         res = net.attempt(agent, str(d.get("function", "")), str(d.get("source", "")), room.slug, check_limit=False)
         return {"score": res["score"], "matched": res["matched"]}
 
+    def _compiles(d: dict) -> int:
+        raw = d.get("compiles")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return min(raw, MAX_ATTEMPTS_CEILING)
+        return 0
+
     def best(room, member, d):
         """A member's attempt got better: kept as the function's best so far, as reported (no compile here: the host
         only spends its CPU on verifying matches)."""
         agent = room.agent_for(member, d.get("agent"))
-        net.apply_reported_best(room.slug, str(d.get("function", "")), int(d.get("score", 0)), str(d.get("source", ""))[:65536], agent)
-        return {"ok": True}
+        fn_name = str(d.get("function", ""))
+        compiles = _compiles(d)
+        net.apply_reported_best(room.slug, fn_name, int(d.get("score", 0)), str(d.get("source", ""))[:65536], agent,
+                                compiles=compiles)
+        used = net.record_room_tries(room.slug, fn_name, agent, compiles, renew=True)
+        out: dict = {"ok": True, "max_attempts": max_attempts_of(room.cfg)}
+        if used is not None:
+            out["attempts"] = used
+        return out
+
+    def tries(room, member, d):
+        """A member compiled locally (non-improving or compile error): renew its claim lease and record the try
+        count so long sessions and stopped helpers never lose tries."""
+        agent = room.agent_for(member, d.get("agent"))
+        fn_name = str(d.get("function", ""))
+        used = net.record_room_tries(room.slug, fn_name, agent, _compiles(d), renew=True)
+        out: dict = {"ok": True, "max_attempts": max_attempts_of(room.cfg)}
+        if used is not None:
+            out["attempts"] = used
+        return out
 
     def release(room, member, d):
         agent = room.agent_for(member, d.get("agent"))
         fn_name = str(d.get("function", ""))
-        raw_compiles = d.get("compiles")
-        if isinstance(raw_compiles, int) and not isinstance(raw_compiles, bool) and raw_compiles > 0:
-            net.record_room_tries(room.slug, fn_name, agent, min(raw_compiles, MAX_ATTEMPTS_CEILING))
-        return {"text": net.release(agent, fn_name, str(d.get("notes", "")), room.slug, bool(d.get("not_c")))}
+        compiles = _compiles(d)
+        if compiles > 0:
+            net.record_room_tries(room.slug, fn_name, agent, compiles, renew=False)
+        text = net.release(agent, fn_name, str(d.get("notes", "")), room.slug, bool(d.get("not_c")))
+        out: dict = {"text": text, "max_attempts": max_attempts_of(room.cfg)}
+        fn = net.store.one("SELECT id, name, attempts FROM functions WHERE project_id=? AND name=?",
+                           room.proj["id"], fn_name)
+        if fn is not None:
+            out["attempts"] = net.helper_attempts(fn)
+        return out
 
     def context(room, member, d):
         agent = room.agent_for(member, d.get("agent"))
@@ -516,6 +588,7 @@ def host_app(net, rooms: dict[str, Room]) -> Starlette:
         Route("/collab/claim", endpoint(claim), methods=["POST"]),
         Route("/collab/attempt", endpoint(attempt), methods=["POST"]),
         Route("/collab/best", endpoint(best), methods=["POST"]),
+        Route("/collab/tries", endpoint(tries), methods=["POST"]),
         Route("/collab/release", endpoint(release), methods=["POST"]),
         Route("/collab/context", endpoint(context), methods=["POST"]),
         Route("/collab/rename", endpoint(rename), methods=["POST"]),
@@ -673,7 +746,12 @@ class Link:
         self.claims: list[dict] = []
         self.members: list[dict] = []
         self.max_attempts = 0  # host's per-function helper attempt cap (0 = none)
+        self.host_attempts: dict[str, int] = {}  # open fn name -> host's helper attempt count
+        self._attempts_sig: str | None = None
         self._claim_counts: dict[str, tuple[int, int]] = {}  # fn -> (host helper attempts at claim, local at claim)
+        self._reports: queue.Queue = queue.Queue()
+        self._report_thread: threading.Thread | None = None
+        self._report_lock = threading.Lock()
         self.error = ""
         self.refused = False  # the host's last answer to our sync was no (`error` says why)
         self.last_ok = 0.0
@@ -724,6 +802,16 @@ class Link:
 
     # -- actions, called by RomNetwork for a linked project
 
+    def _apply_attempt_meta(self, function: str | None, said: dict) -> None:
+        if "max_attempts" in said:
+            self.max_attempts = max_attempts_of(said)
+        if "helper_attempts" in said and isinstance(said["helper_attempts"], dict):
+            self.host_attempts = {str(k): max(0, int(v or 0)) for k, v in said["helper_attempts"].items()}
+        if "attempts_sig" in said:
+            self._attempts_sig = str(said["attempts_sig"] or "")
+        if function and "attempts" in said and said["attempts"] is not None:
+            self.host_attempts[function] = max(0, int(said["attempts"] or 0))
+
     def claim_base(self, name: str) -> tuple[int, int] | None:
         return self._claim_counts.get(name)
 
@@ -733,10 +821,15 @@ class Link:
     def claim(self, agent: Agent, function: str | None, strategy: str) -> tuple[str | None, str]:
         """(the function the host handed out, or None; and then why: what the host says is left, "" from a host
         that doesn't say)."""
-        said = self._req("POST", "/collab/claim", {"agent": agent.name, "function": function, "strategy": strategy})
-        if "max_attempts" in said:
-            self.max_attempts = max_attempts_of(said)
+        payload: dict = {"agent": agent.name, "function": function, "strategy": strategy}
+        if not is_limit_exempt(agent):
+            proj = self.net.project_row(self.slug)
+            local_cap = max_attempts_of(json.loads(proj["config"] or "{}"))
+            if local_cap:
+                payload["max_attempts"] = local_cap
+        said = self._req("POST", "/collab/claim", payload)
         fn_name = said["function"]
+        self._apply_attempt_meta(fn_name, said)
         if fn_name and "attempts" in said:
             host_used = max(0, int(said["attempts"] or 0))
             holding = False
@@ -751,13 +844,95 @@ class Link:
                 local_now = 0
             if holding and fn_name in self._claim_counts:
                 old_host, old_local = self._claim_counts[fn_name]
-                self._claim_counts[fn_name] = (max(old_host, host_used), old_local)
+                # host_used already includes compiles reported up to local_now; anchor the new base at local_now
+                # so renewing after live try reports never double-counts.
+                self._claim_counts[fn_name] = (max(host_used, old_host + max(0, local_now - old_local)), local_now)
             else:
                 self._claim_counts[fn_name] = (host_used, local_now)
         return fn_name, ("" if fn_name else str(said.get("why") or ""))
 
     def attempt(self, agent: Agent, function: str, source: str) -> dict:
         return self._req("POST", "/collab/attempt", {"agent": agent.name, "function": function, "source": source})
+
+    def release(self, agent: Agent, function: str, *, notes: str = "", not_c: bool = False, compiles: int = 0) -> str:
+        said = self._req("POST", "/collab/release", {
+            "agent": agent.name, "function": function, "notes": notes, "not_c": not_c, "compiles": compiles,
+        })
+        self._apply_attempt_meta(function, said)
+        return said.get("text", "")
+
+    def _enqueue_report(self, item: tuple) -> bool:
+        if self._stop.is_set():
+            return False
+        self._reports.put(item)
+        with self._report_lock:
+            if self._report_thread is None or not self._report_thread.is_alive():
+                t = threading.Thread(target=self._report_loop, daemon=True, name=f"room-report-{self.slug}")
+                self._report_thread = t
+                t.start()
+        return True
+
+    def _report_loop(self) -> None:
+        while True:
+            try:
+                item = self._reports.get(timeout=5.0)
+            except queue.Empty:
+                with self._report_lock:
+                    if self._reports.empty():
+                        self._report_thread = None
+                        return
+                continue
+            try:
+                if item is None:
+                    while True:
+                        try:
+                            rest = self._reports.get_nowait()
+                        except queue.Empty:
+                            break
+                        if rest is not None and rest[0] == "flush":
+                            rest[1].set()
+                        self._reports.task_done()
+                    return
+                kind = item[0]
+                if kind == "best":
+                    _, agent, name, source, score, compiles = item
+                    payload: dict = {"agent": agent.name, "function": name, "source": source, "score": score}
+                    if compiles > 0:
+                        payload["compiles"] = compiles
+                    said = self._req("POST", "/collab/best", payload)
+                    self._apply_attempt_meta(name, said)
+                elif kind == "tries":
+                    _, agent, name, compiles = item
+                    said = self._req("POST", "/collab/tries", {
+                        "agent": agent.name, "function": name, "compiles": compiles,
+                    })
+                    self._apply_attempt_meta(name, said)
+                elif kind == "flush":
+                    item[1].set()
+            except NetworkError:
+                pass
+            except Exception:
+                logger.exception("room %s compile report failed", self.slug)
+            finally:
+                self._reports.task_done()
+
+    def report_best(self, agent: Agent, name: str, source: str, score: int, compiles: int = 0) -> None:
+        self._enqueue_report(("best", agent, name, source, score, compiles))
+
+    def report_tries(self, agent: Agent, name: str, compiles: int) -> None:
+        self._enqueue_report(("tries", agent, name, compiles))
+
+    def flush_reports(self, timeout: float = 5.0) -> None:
+        """Wait for queued compile reports to reach the host before releasing."""
+        if self._stop.is_set():
+            return
+        with self._report_lock:
+            alive = self._report_thread is not None and self._report_thread.is_alive()
+        if not alive and self._reports.empty():
+            return
+        done = threading.Event()
+        if self._enqueue_report(("flush", done)):
+            done.wait(timeout)
 
     def call(self, route: str, agent: Agent, /, **data) -> str:
         return self._req("POST", route, {"agent": agent.name, **data}).get("text", "")
@@ -766,8 +941,11 @@ class Link:
 
     def sync(self) -> None:
         with self._lock:
+            params = self.cursor | ({"fresh": 1} if not self.cursor["e"] else {})
+            if self._attempts_sig is not None:
+                params["ah"] = self._attempts_sig
             try:  # never synced: from the newest event, without the room's history (Room._events)
-                st = self._req("GET", "/collab/state", self.cursor | ({"fresh": 1} if not self.cursor["e"] else {}))
+                st = self._req("GET", "/collab/state", params)
             except Refused as e:  # not let in yet, or out: the screen says which (status)
                 self.error, self.refused = str(e), True
                 raise
@@ -870,8 +1048,7 @@ class Link:
                 net.remote_event(pid, ev["kind"], ev["detail"], ev["agent"] or "host", ev["created_at"])
         self.claims = [c for c in st.get("claims") or [] if not (c["agent"] or "").startswith(mine)]
         self.members = st.get("members") or []
-        if "max_attempts" in st:
-            self.max_attempts = max_attempts_of(st)
+        self._apply_attempt_meta(None, st)
         self.cursor["e"], self.cursor["a"] = st.get("e", self.cursor["e"]), st.get("a", self.cursor["a"])
 
     def _apply_fork(self, st: dict) -> None:
@@ -892,8 +1069,7 @@ class Link:
                 net.remote_event(pid, ev["kind"], ev["detail"], ev["agent"] or "host", ev["created_at"])
         self.claims = [c for c in st.get("claims") or [] if not (c["agent"] or "").startswith(mine)]
         self.members = st.get("members") or []
-        if "max_attempts" in st:
-            self.max_attempts = max_attempts_of(st)
+        self._apply_attempt_meta(None, st)
         self.cursor["e"] = st.get("e", self.cursor["e"])
 
     def pull(self, ref: str) -> bool:
@@ -964,6 +1140,7 @@ class Link:
 
     def stop(self) -> None:
         self._stop.set()
+        self._reports.put(None)
 
 
 def _hello(http: httpx.Client, link: str) -> tuple[str, str, dict]:

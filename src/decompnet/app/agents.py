@@ -1048,14 +1048,14 @@ class Manager:
         return row["n"]
 
     def _open_under_cap(self, slug: str) -> tuple[int, int, int]:
-        """(open functions, how many reached the project's max_attempts cap, cap)."""
+        """(open functions, how many reached the effective max_attempts cap, cap)."""
         proj = self.net.project_row(slug)
-        cap = network.max_attempts_of(self.net.cfg(proj))
+        cap = self.net.effective_max_attempts(proj)
         if not cap:
             return 0, 0, 0
-        rows = self.net.store.all("SELECT id, attempts FROM functions WHERE project_id=? AND status='open' "
+        rows = self.net.store.all("SELECT id, name, attempts FROM functions WHERE project_id=? AND status='open' "
                                   "AND (size IS NULL OR size > 0)", proj["id"])
-        counts = self.net.helper_attempts_map(rows, cap)
+        counts = self.net.helper_attempts_map(rows, cap, proj=proj)
         capped = sum(counts[r["id"]] >= cap for r in rows)
         return len(rows), capped, cap
 
@@ -1069,12 +1069,47 @@ class Manager:
         waiting = self.net.awaiting_verdict(proj)
         if not waiting:
             return 0
-        cap = network.max_attempts_of(self.net.cfg(proj))
+        cap = self.net.effective_max_attempts(proj)
         rows = self.net.store.all("SELECT id, name, attempts FROM functions WHERE project_id=? AND status='open' "
                                   "AND (size IS NULL OR size > 0)", proj["id"])
-        counts = self.net.helper_attempts_map(rows, cap) if cap else {}
+        counts = self.net.helper_attempts_map(rows, cap, proj=proj) if cap else {}
         eligible = [r["name"] for r in rows if not cap or counts[r["id"]] < cap]
         return len(eligible) if eligible and all(agent_name in waiting.get(name, {}) for name in eligible) else 0
+
+    def _nothing_left_reason(self, s: Session, agent_name: str) -> str | None:
+        """Why this helper has no eligible work left (None when work remains)."""
+        task = s.options.get("task") or ""
+        if self._left(s.slug, task) == 0:
+            return f"nothing left to {'polish' if task == 'readable' else 'decompile'} here 🎉"
+        if task == "readable":
+            return None
+        total_open, capped, attempt_cap = self._open_under_cap(s.slug)
+        if attempt_cap and total_open and capped == total_open:
+            local_cap = network.max_attempts_of(self.net.cfg(self.net.project_row(s.slug)))
+            if not local_cap or attempt_cap < local_cap:
+                return (f"every open function ({total_open}) has reached the room host's limit of {attempt_cap} "
+                        f"helper attempt{'s' * (attempt_cap != 1)} per function: ask the room host to raise or clear "
+                        "the limit to continue")
+            return (f"every open function ({total_open}) has reached the project's limit of {attempt_cap} "
+                    f"helper attempt{'s' * (attempt_cap != 1)} per function: raise or clear the limit in Agents "
+                    "to continue")
+        if (ruled := self._ruled_out(s.slug, agent_name)):
+            if capped:
+                local_cap = network.max_attempts_of(self.net.cfg(self.net.project_row(s.slug)))
+                from_host = not local_cap or attempt_cap < local_cap
+                whose = "room host's" if from_host else "project's"
+                hint = ("Ask the room host to raise or clear the limit" if from_host
+                        else "Raise or clear the limit in Agents")
+                return (f"nothing left it can do: {capped} open function{'s' * (capped != 1)} reached the "
+                        f"{whose} limit of {attempt_cap} helper attempt{'s' * (attempt_cap != 1)} per function, "
+                        f"and the other {ruled} {'are ones' if ruled != 1 else 'is one'} it found no C makes. "
+                        f"{hint}, set {'them' if ruled != 1 else 'it'} aside in "
+                        f"{'their' if ruled != 1 else 'its'} panel, or start a helper of another model to look")
+            return (f"nothing left it can do: the {ruled} open function{'s' * (ruled != 1)} "
+                    f"{'are ones' if ruled != 1 else 'is one'} it found no C makes. Set "
+                    f"{'them' if ruled != 1 else 'it'} aside in {'their' if ruled != 1 else 'its'} panel, "
+                    "or start a helper of another model to look")
+        return None
 
     def account(self, s: Session, usage: dict) -> None:
         """Add what a session spent to the helper, the session and the project (kept in its config)."""
@@ -1174,35 +1209,9 @@ class Manager:
             twins.ordered.wait(ORDER_WAIT)
         failures = fast = throttles = limits = auths = 0
         while not s.stop.is_set():
-            if self._left(s.slug, task := s.options.get("task") or "") == 0:
-                self._finish(s, f"nothing left to {'polish' if task == 'readable' else 'decompile'} here 🎉")
+            if (done := self._nothing_left_reason(s, agent.name)) is not None:
+                self._finish(s, done)
                 break
-            if task != "readable":
-                total_open, capped, attempt_cap = self._open_under_cap(s.slug)
-                if attempt_cap and total_open and capped == total_open:
-                    self._finish(
-                        s,
-                        f"every open function ({total_open}) has reached the project's limit of {attempt_cap} "
-                        f"helper attempt{'s' * (attempt_cap != 1)} per function: raise or clear the limit in Agents "
-                        "to continue",
-                    )
-                    break
-                if (ruled := self._ruled_out(s.slug, agent.name)):
-                    if capped:
-                        self._finish(
-                            s,
-                            f"nothing left it can do: {capped} open function{'s' * (capped != 1)} reached the "
-                            f"project's limit of {attempt_cap} helper attempt{'s' * (attempt_cap != 1)} per function, "
-                            f"and the other {ruled} {'are ones' if ruled != 1 else 'is one'} it found no C makes. "
-                            f"Raise or clear the limit in Agents, set {'them' if ruled != 1 else 'it'} aside in "
-                            f"{'their' if ruled != 1 else 'its'} panel, or start a helper of another model to look",
-                        )
-                    else:
-                        self._finish(s, f"nothing left it can do: the {ruled} open function{'s' * (ruled != 1)} "
-                                        f"{'are ones' if ruled != 1 else 'is one'} it found no C makes. Set "
-                                        f"{'them' if ruled != 1 else 'it'} aside in {'their' if ruled != 1 else 'its'} panel, "
-                                        "or start a helper of another model to look")
-                    break
             if (cap := self.over_budget(s.slug)) is not None:
                 self._finish(s, f"the agents on this project report ≈ ${cap:.2f} in tokens, its budget (Setup)")
                 break
@@ -1272,6 +1281,9 @@ class Manager:
                 self._set(s, "waiting", "the next session starts in a moment")
                 s.stop.wait(SESSION_GAP)
                 continue
+            if (done := self._nothing_left_reason(s, agent.name)) is not None:
+                self._finish(s, done)
+                break
             failures += 1
             fast = fast + 1 if time.time() - began < FAST_FAILURE else 0
             if fast >= FAST_FAILURES_TO_PAUSE:
@@ -1305,14 +1317,15 @@ class Manager:
                 return
             agent = network.Agent(row["id"], row["name"], row["owner"], bool(row["trusted"]))
         agent_id = agent.id
-        held = self.net.store.one("SELECT f.name FROM claims c JOIN functions f ON f.id=c.function_id WHERE c.agent_id=?",
-                                  agent_id)
+        held = self.net.store.all("SELECT f.id, f.name, f.attempts FROM claims c JOIN functions f ON f.id=c.function_id "
+                                  "WHERE c.agent_id=?", agent_id)
         link = self.net.links.get(s.slug)
         if held and link is not None:
-            try:
-                link.call("/collab/release", agent, function=held["name"], notes="")
-            except Exception:  # the host lets the claim expire
-                pass
+            for row in held:
+                try:
+                    self.net.room_release(link, agent, row, notes="")
+                except Exception:  # the host lets the claim expire
+                    pass
         # its claims go now, with a note, rather than when their lease runs out; and its next run starts afresh
         self.net.release_stopped([agent_id], (s.why or "it stopped")[:200])
 

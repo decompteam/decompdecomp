@@ -188,6 +188,13 @@ def _count(net, agent, fn, source, score):
     """One batch that kept nothing counts as one compile of the claim: the current definition's score, never a best
     (a better recipe counts when it's applied, through the ordinary judge)."""
     net._record(fn, agent, score, source, 0, compiled=score is not None, best=False, via='try_recipes')
+    if getattr(net, 'links', None):
+        proj = net.store.one('SELECT slug FROM projects WHERE id=?', fn['project_id'])
+        link = net.links.get(proj['slug']) if proj is not None else None
+        if link is not None and hasattr(link, 'report_tries'):
+            compiles = net._room_claim_compiles(fn, agent)
+            if compiles > 0:
+                link.report_tries(agent, fn['name'], compiles)
 
 
 def _fresh_build(engine, proj, fp, unit):

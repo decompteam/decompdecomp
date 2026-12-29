@@ -13,13 +13,13 @@ from pathlib import Path
 from ... import consoles, scoring
 from ...forks import csource
 from ...network import (
-    LIMIT_EXEMPT,
     MACHINE_AGENTS,
     WAITING,
     Agent,
     Network,
     NetworkError,
     compile_limit,
+    is_limit_exempt,
     stall_line,
 )
 from ...rom.symbols import SymbolTable
@@ -112,7 +112,7 @@ class JudgeMixin:
     def _batch_more(self, agent: Agent, proj, first, n: int) -> list:
         """Up to n more small open functions next to `first` (same file, nearest address), claimed for the agent."""
         now = time.time()
-        cap = self.effective_max_attempts(proj) if agent.name not in LIMIT_EXEMPT else 0
+        cap = self.effective_max_attempts(proj) if not is_limit_exempt(agent) else 0
         with self.store.tx() as db:
             self.store.save_tries()
             self._expire_claims(db)
@@ -205,19 +205,29 @@ class JudgeMixin:
         link = self._link(project)
         before = self._function(function, project)["best_score"] if link else None
         res = super().attempt(agent, function, source, project)
-        if link is None or res["score"] is None:
+        if link is None:
             return res
-        name = self._function(function, project)["name"]
+        fn = self._function(function, project)
+        name = fn["name"]
         if res["matched"]:
-            link.clear_claim_count(name)
+            if hasattr(link, "clear_claim_count"):
+                link.clear_claim_count(name)
             verdict = link.attempt(agent, name, source)
             if not verdict.get("matched"):
                 res["text"] += ("\n⚠️ The room's host could not confirm this match on their copy (score "
                                 f"{verdict.get('score')}). Check that both of you use the same compiler settings.")
             else:
                 res["text"] += "\nShared with the room: the host confirmed the match."
-        elif before is None or res["score"] < before:
-            threading.Thread(target=lambda: self._report(link, agent, name, source, res["score"]), daemon=True).start()
+        else:
+            compiles = self._room_claim_compiles(fn, agent)
+            if res["score"] is not None and (before is None or res["score"] < before):
+                if hasattr(link, "report_best"):
+                    link.report_best(agent, name, source, res["score"], compiles=compiles)
+                else:
+                    threading.Thread(target=lambda: self._report(link, agent, name, source, res["score"]),
+                                     daemon=True).start()
+            elif compiles > 0 and hasattr(link, "report_tries"):
+                link.report_tries(agent, name, compiles)
         return res
 
     def _over_compile_limit(self, agent: Agent, function: str, project: str | None) -> str | None:
@@ -228,7 +238,7 @@ class JudgeMixin:
         user's 5-hour plan limit on one function (#286). A compile that beats the claim's best doesn't count against
         compile_limit. None: the compile goes ahead (not open, under both limits, or LIMIT_EXEMPT: decompdecomp's own
         workers and you in the GUI)."""
-        if agent.name in LIMIT_EXEMPT:
+        if is_limit_exempt(agent):
             return None
         try:
             fn = self._function(function, project)
@@ -260,12 +270,30 @@ class JudgeMixin:
         except NetworkError:
             pass
 
-    def apply_reported_best(self, slug: str, name: str, score: int, source: str, agent: Agent) -> None:
+    def apply_reported_best(self, slug: str, name: str, score: int, source: str, agent: Agent,
+                            compiles: int = 0) -> None:
         """Host side: a room member's better attempt, as they report it (their own compile scored it)."""
         fn = self._function(name, slug)
         if fn["status"] != "open" or score <= 0 or (fn["best_score"] is not None and score >= fn["best_score"]):
             return
         self._record(fn, agent, score, source, self._context(fn["project_id"], fn["unit"])["version"], via="room")
+        if compiles > 0 and not is_limit_exempt(agent):
+            with self.store.tx() as db:
+                slot = self._room_claim_slot(db, fn, agent, renew=False, allow_expired=True)
+                if slot is not None:
+                    key, since = slot
+                    credited = self._room_tries.get(key, 0)
+                    if credited > 0:
+                        target = max(self._room_reported.get(key, 0), compiles)
+                        self._room_reported[key] = target
+                        recorded = db.execute(
+                            "SELECT COUNT(*) AS n FROM attempts WHERE function_id=? AND agent_id=? AND created_at >= ?",
+                            (fn["id"], agent.id, since),
+                        ).fetchone()["n"]
+                        excess = min(credited, recorded + credited - target)
+                        if excess > 0:
+                            db.execute("UPDATE functions SET attempts=MAX(0, attempts-?) WHERE id=?", (excess, fn["id"]))
+                            self._room_tries[key] = credited - excess
 
     def release(self, agent: Agent, function: str, notes: str, project: str | None = None, not_c: bool = False) -> str:
         if (fork := self.fork_slug(project)):
@@ -273,10 +301,7 @@ class JudgeMixin:
         link = self._link(project)
         if link is not None:
             fn = self._function(function, project)
-            st = self.stall_status(fn["id"], agent.id)
-            compiles = st["compiles"] if st["claimed_at"] is not None and agent.name not in LIMIT_EXEMPT else 0
-            link.call("/collab/release", agent, function=fn["name"], notes=notes, not_c=not_c, compiles=compiles)
-            link.clear_claim_count(fn["name"])
+            self.room_release(link, agent, fn, notes=notes, not_c=not_c)
         said = super().release(agent, function, notes, project, not_c)
         fn = self._function(function, project)
         self.rangechecks.gave_up(self.store.one("SELECT * FROM projects WHERE id=?", fn["project_id"]), fn)
@@ -461,12 +486,12 @@ class JudgeMixin:
         return fn["best_source"] or (row["source"] if row else None)
 
     def claim_row(self, agent: Agent, project: str | None = None, function: str | None = None,
-                  strategy: str = "easiest", *, check_limit: bool = True):
+                  strategy: str = "easiest", *, check_limit: bool = True, max_attempts: int = 0):
         if function is None and project:  # a starred function goes first on ROM and fork projects alike
             proj = self._project(project)
             cfg = self.cfg(proj)
             prio = cfg.get("priority", [])
-            cap = self.effective_max_attempts(proj) if agent.name not in LIMIT_EXEMPT else 0
+            cap = self.effective_max_attempts(proj, max_attempts) if not is_limit_exempt(agent) else 0
             if prio and not self.store.one("SELECT 1 FROM claims c JOIN functions f ON f.id=c.function_id "
                                            "WHERE c.agent_id=? AND f.status='open'", agent.id):  # #283: dead claims don't count
                 with self.store.tx() as db:
@@ -486,4 +511,5 @@ class JudgeMixin:
                         function = name
                         break
         self._yield_autopilot(function, project)
-        return Network.claim_row(self, agent, project, function, strategy, check_limit=check_limit)
+        return Network.claim_row(self, agent, project, function, strategy,
+                                 check_limit=check_limit, max_attempts=max_attempts)
