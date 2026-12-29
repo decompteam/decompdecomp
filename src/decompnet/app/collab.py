@@ -1031,7 +1031,7 @@ class Link:
         payload: dict = {"agent": agent.name, "function": function, "strategy": strategy}
         local_cap = 0
         if not is_limit_exempt(agent):
-            proj = self.net.project_row(self.slug)
+            proj = self.net.project_row(self.slug, sync=False)
             local_cap = max_attempts_of(json.loads(proj["config"] or "{}"))
             if local_cap:
                 payload["max_attempts"] = local_cap
@@ -1151,7 +1151,7 @@ class Link:
     def sync(self) -> None:
         with self._lock:
             params = self.cursor | ({"fresh": 1} if not self.cursor["e"] else {})
-            proj = self.net.project_row(self.slug)
+            proj = self.net.project_row(self.slug, sync=False)
             local_cap = max_attempts_of(json.loads(proj["config"] or "{}"))
             if local_cap > 0:
                 params["lim"] = 1
