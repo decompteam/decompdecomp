@@ -118,6 +118,15 @@ Where to start on a gap:
 - **Tidying a ROM project**: its C is the database's, one function at a time, with one shared header per segment
   (`edit_context`), so there's no file to tidy (`app/readable.py`, `_untidy`). The header is the place to start: its
   types and names, then the functions' C that uses them, each still matching.
+- **Source splitting (`split_file`) on ROM projects (#232).** There's no file to divide: a ROM project's C is the
+  database's, one function at a time, the judge links each function's C on its own at its address, and the export
+  writes each function with C as its own file (`src/<segment>/<name>.c`, `rom/export_build.py`). What `split_file`
+  gives a project-mode function, a file of its own with its compiler and flags, a ROM project has by address:
+  `try_compiler` builds one function's C with another compiler, and a compiler range (Settings) gives every function
+  in it one. So `split_file`, with `read_file`, `search_code` and `edit_file`, is a project-mode tool
+  (`app/tools.py`, `FORK_ONLY`). What's left to give a ROM project's agents is reading and searching its C the way
+  those tools read a project tree: start with the shared header that `edit_context` edits, then the C the database
+  keeps.
 - **Struct layouts** read MIPS and x86 loads and stores (`arch/mips_fields.py`, `arch/x86_fields.py`); another
   processor adds its reader as its `Arch.field_accesses`, and structs.py does the rest. Still open on MIPS: the PS2's
   fifth to eighth arguments (t0-t3), and a pointer into the middle of a struct handed to a callee (`&this->pos`). On
