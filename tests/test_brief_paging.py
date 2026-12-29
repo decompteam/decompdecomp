@@ -18,7 +18,7 @@ def page(start: int) -> list[str]:
     diff.target_asm.return_value = "\n".join(LISTING)
     diff.literals, diff.match_percent = [], None
     project.unit.return_value.source = project.unit.return_value.scratch = None
-    engine.work.return_value = ({}, project, {})
+    engine._view.return_value = ({}, project, {})
     engine._class_brief.return_value = engine._struct_brief.return_value = []
     engine._debug_brief.return_value = engine._ltcg_brief.return_value = []
     engine._method_brief.return_value = engine._unresolved_lines.return_value = []
