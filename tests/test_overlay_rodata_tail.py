@@ -7,8 +7,11 @@ constants) lives in that trailing `bin` gap at the same `rom_offset - vram` mapp
 The reader uses that trailing `bin` gap ONLY for read-only data (`.rodata`, `.rdata`, `.lit4`, `.lit8`), never for
 writable `.data` or `.bss` (discovered overlays never declare `.bss`, so `.bss` addresses must return `None` rather
 than unrelated ROM bytes). It never crosses into the next mapped segment, past EOF, before the segment's start, or
-into declared `.bss` / `pad` / non-splat / missing-config gaps, and if another mapped segment also covers a tail
-address with differing bytes it raises the overlay ambiguity error instead of silently hiding it.
+into declared `.bss` / `pad` / non-splat / missing-config gaps. A function's own switch jump table (whose entries
+jump inside the function itself) selects the caller's own overlay tail even when another overlay maps over that
+VRAM; other ambiguous multi-overlay reads raise on direct `reader()` calls and turn into link problems (`exact=False`,
+keeping the instruction score, diff, and recorded attempt) inside `match.link`. `read_data` never returns unrelated
+ROM bytes for `.bss` (main's, an overlay's, or an offset inside a `.bss` array), only verified trailing jump tables.
 
 These objects are assembled here word by word so every test runs offline without external compilers.
 """
@@ -182,6 +185,7 @@ def _core(rom: bytes, segs: list[Segment], tails: dict[tuple[int, int, int], int
     net = object.__new__(Core)
     net._roms = {1: (bytes(rom), segs)}
     net._rom_tails = {1: _repro_tails() if tails is None else tails}
+    net._rom_bss_ranges = {1: []}
     return net
 
 
@@ -354,9 +358,12 @@ def test_last_overlay_bin_tail_before_eof_matches_and_wrong_entry_fails():
     assert not exact and any("differs from the ROM" in p for p in problems), problems
 
 
-def test_overlapping_tail_and_mapped_segment_rejects_differing_bytes_and_accepts_same_bytes():
-    """When an overlay's speculative tail covers an address also mapped by another segment:
-    - differing bytes raise the existing 'multiple ROM overlays' error instead of silently hiding the mapped segment;
+def test_overlapping_tail_and_mapped_segment_disambiguates_own_jtbl_and_reports_ambiguous_rodata():
+    """When an overlay's tail covers an address also mapped by another segment:
+    - a switch jump table whose entries jump inside the function itself belongs to the caller's own overlay tail
+      even when another overlay maps over that VRAM (and wrong entries still fail);
+    - generic `.rodata` (like a float constant) with differing bytes raises in direct `reader(..., rodata=True)`,
+      and in the judge turns into a link problem (`exact=False`) instead of crashing `_evaluate`;
     - identical bytes succeed unambiguously;
     - non-rodata reads (`rodata=False`) read the mapped segment cleanly;
     - callers inside the mapped segment still read their own mapped bytes."""
@@ -368,48 +375,81 @@ def test_overlapping_tail_and_mapped_segment_rejects_differing_bytes_and_accepts
     segs.append(Segment("code_other", other_rom, other_rom + other_size, other_vram))
 
     relocs = ((HI16_AT, match.R_MIPS_HI16), (LO16_AT, match.R_MIPS_LO16))
+    float_relocs = ((FLOAT_HI_AT, match.R_MIPS_HI16), (FLOAT_LO_AT, match.R_MIPS_LO16))
     target = _patched_target(FN1_NAME, FN1_VRAM, SWITCH_CODE, FN1_JTBL_VRAM, relocs, annotated=False)
     rom[FN1_ROM:FN1_ROM + len(target.code)] = target.code
     fn_row = {"name": FN1_NAME, "vram": FN1_VRAM, "size": len(target.code), "rom_offset": FN1_ROM}
     good_obj = _candidate_obj(FN1_NAME, SWITCH_CODE, list(CASES), relocs,
                               [(at, match.R_MIPS_32) for at in ENTRIES])
 
-    # 1. Full overlap with differing bytes -> raises ambiguity error in both reader and judge.
+    # 1. Direct generic rodata read with differing bytes raises; caller-owned jump table (`own=True`) selects OVL1's
+    #    tail cleanly and matches in the judge, while a wrong jump-table entry still fails.
     net = _core(bytes(rom), segs)
     with pytest.raises(NetworkError, match="multiple ROM overlays"):
         net.reader({"id": 1}, fn_row)(FN1_JTBL_VRAM, 16, rodata=True)
-    with pytest.raises(NetworkError, match="multiple ROM overlays"):
-        _judge_core(bytes(rom), segs, fn_row, target, good_obj)
+    assert net.reader({"id": 1}, fn_row)(FN1_JTBL_VRAM, 16, rodata=True, own=True) == bytes(
+        rom[FN1_JTBL_ROM:FN1_JTBL_ROM + 16])
+    _, exact, problems = _judge_core(bytes(rom), segs, fn_row, target, good_obj)
+    assert exact, problems
+    bad_cases = list(CASES)
+    bad_cases[1] = CASES[3]
+    bad_obj = _candidate_obj(FN1_NAME, SWITCH_CODE, bad_cases, relocs, [(at, match.R_MIPS_32) for at in ENTRIES])
+    _, exact, problems = _judge_core(bytes(rom), segs, fn_row, target, bad_obj)
+    assert not exact and any("differs from the ROM" in p for p in problems), problems
 
     # 2. Real #312 overlap: OVL1's bin tail reaches 0x801736F0, overlapping OVL2 (mapped at 0x8014E040..0x80150030).
-    ovl2_addr = OVL2_VRAM + 0x100
-    rom[OVL1_ROM + (ovl2_addr - OVL1_VRAM):OVL1_ROM + (ovl2_addr - OVL1_VRAM) + 4] = b"TAIL"
-    rom[OVL2_ROM + 0x100:OVL2_ROM + 0x104] = b"OVL2"
+    #    A generic `.rodata` float constant at 0x8014E140 with differing bytes raises in direct `reader(..., rodata=True)`
+    #    and becomes a link problem (`exact=False`, candidate still returned) in the judge instead of crashing.
+    ovl2_addr = OVL2_VRAM + 0x100  # 0x8014E140
+    rom[OVL1_ROM + (ovl2_addr - OVL1_VRAM):OVL1_ROM + (ovl2_addr - OVL1_VRAM) + 4] = _words([FLOAT_1_5])
+    rom[OVL2_ROM + 0x100:OVL2_ROM + 0x104] = _words([FLOAT_2_5])
     base_segs = segs[:2]
     base_net = _core(bytes(rom), base_segs)
     with pytest.raises(NetworkError, match="multiple ROM overlays"):
         base_net.reader({"id": 1}, fn_row)(ovl2_addr, 4, rodata=True)
     # Non-rodata read ignores OVL1's tail and returns OVL2's mapped bytes cleanly.
-    assert base_net.reader({"id": 1}, fn_row)(ovl2_addr, 4) == b"OVL2"
+    assert base_net.reader({"id": 1}, fn_row)(ovl2_addr, 4) == _words([FLOAT_2_5])
 
-    # 3. Partial overlap where another mapped segment starts mid-read with differing bytes -> raises ambiguity error.
+    flt_target = _patched_target(FN1_NAME, FN1_VRAM, FLOAT_CODE, ovl2_addr, float_relocs, annotated=False)
+    flt_obj = _candidate_obj(FN1_NAME, FLOAT_CODE, [FLOAT_1_5], float_relocs)
+    cand, exact, problems = _judge_core(bytes(rom), base_segs, fn_row | {"size": len(flt_target.code)},
+                                        flt_target, flt_obj)
+    assert cand is not None and exact is False
+    assert any("multiple ROM overlays" in p for p in problems), problems
+
+    # 3. A switch jump table at 0x8014E140 (in OVL1's tail, overlapped by OVL2's code) matches cleanly!
+    ovl1_jtbl_at_ovl2 = OVL1_ROM + (ovl2_addr - OVL1_VRAM)
+    jtbl_rom = bytearray(rom)
+    jtbl_rom[ovl1_jtbl_at_ovl2:ovl1_jtbl_at_ovl2 + 16] = _words([FN1_VRAM + at for at in CASES])
+    jtbl_target = _patched_target(FN1_NAME, FN1_VRAM, SWITCH_CODE, ovl2_addr, relocs, annotated=False)
+    jtbl_rom[FN1_ROM:FN1_ROM + len(jtbl_target.code)] = jtbl_target.code
+    cand, exact, problems = _judge_core(bytes(jtbl_rom), base_segs, fn_row, jtbl_target, good_obj)
+    assert cand is not None and exact is True, problems
+
+    # 4. Partial overlap where another mapped segment starts mid-read with differing bytes -> raises in direct reader
+    #    and reports a link problem in the judge for generic `.rodata`.
     part_rom = len(rom)
     rom.extend(b"DIFF" * 4)
-    part_segs = [*base_segs, Segment("partial", part_rom, part_rom + 16, FN1_JTBL_VRAM + 4)]
+    part_segs = [*base_segs, Segment("partial", part_rom, part_rom + 16, FN1_FLOAT_VRAM + 2)]
     with pytest.raises(NetworkError, match="multiple ROM overlays"):
-        _core(bytes(rom), part_segs).reader({"id": 1}, fn_row)(FN1_JTBL_VRAM, 16, rodata=True)
+        _core(bytes(rom), part_segs).reader({"id": 1}, fn_row)(FN1_FLOAT_VRAM, 4, rodata=True)
+    part_target = _patched_target(FN1_NAME, FN1_VRAM, FLOAT_CODE, FN1_FLOAT_VRAM, float_relocs, annotated=False)
+    cand, exact, problems = _judge_core(bytes(rom), part_segs, fn_row | {"size": len(part_target.code)},
+                                        part_target, flt_obj)
+    assert cand is not None and exact is False and any("multiple ROM overlays" in p for p in problems), problems
 
-    # 4. Same bytes at both the tail and the overlapping mapped segment -> unambiguous, succeeds!
+    # 5. Same bytes at both the tail and the overlapping mapped segment -> unambiguous, succeeds!
     same_rom = bytearray(rom[:other_rom + other_size])
-    at_other = other_rom + (FN1_JTBL_VRAM - other_vram)
-    same_rom[at_other:at_other + 16] = same_rom[FN1_JTBL_ROM:FN1_JTBL_ROM + 16]
+    at_other = other_rom + (FN1_FLOAT_VRAM - other_vram)
+    same_rom[at_other:at_other + 4] = same_rom[FN1_FLOAT_ROM:FN1_FLOAT_ROM + 4]
     same_net = _core(bytes(same_rom), segs)
-    assert same_net.reader({"id": 1}, fn_row)(FN1_JTBL_VRAM, 16, rodata=True) == bytes(
-        same_rom[FN1_JTBL_ROM:FN1_JTBL_ROM + 16])
-    _, exact, problems = _judge_core(bytes(same_rom), segs, fn_row, target, good_obj)
-    assert exact, problems
+    assert same_net.reader({"id": 1}, fn_row)(FN1_FLOAT_VRAM, 4, rodata=True) == bytes(
+        same_rom[FN1_FLOAT_ROM:FN1_FLOAT_ROM + 4])
+    cand, exact, problems = _judge_core(bytes(same_rom), segs, fn_row | {"size": len(part_target.code)},
+                                        part_target, flt_obj)
+    assert cand is not None and exact is True, problems
 
-    # 5. A caller inside `code_other` still reads its own mapped bytes cleanly.
+    # 6. A caller inside `code_other` still reads its own mapped bytes cleanly.
     other_fn = {"name": "other_fn", "vram": other_vram, "size": 4, "rom_offset": other_rom}
     assert net.reader({"id": 1}, other_fn)(FN1_JTBL_VRAM, 4, rodata=True) == struct.pack(">I", 0x3C0FE700)
 
@@ -579,11 +619,12 @@ def test_existing_rom_project_with_splat_yaml_maps_overlay_tails_and_protects_ma
     res = match.link(bss_obj, "main_fn", bss_target, net.symbols(pid), net.reader(proj, main_fn))
     assert res.exact, res.problems
 
-    # `read_data` inspects both overlays' `.rodata` tails while keeping `main`'s `.bss` as `.bss`.
+    # `read_data` inspects verified overlay jump tables while refusing overlay `.bss` and `main`'s `.bss`.
     out1 = net.read_data("game", f"0x{FN1_JTBL_VRAM:08X}", 16)
     assert "tail of code_801377C0" in out1 and f"{FN1_VRAM + CASES[0]:08x}" in out1.replace(" ", "").lower()
     out2 = net.read_data("game", f"0x{FN2_JTBL_VRAM:08X}", 16)
     assert "tail of code_8014E040" in out2 and f"{FN2_VRAM + CASES[0]:08x}" in out2.replace(" ", "").lower()
+    assert "not in a loaded part" in net.read_data("game", f"0x{FN1_BSS_VRAM:08X}", 16)
     assert "bss" in net.read_data("game", "g_main_bss", 16)
     assert "not in a loaded part" in net.read_data("game", f"0x{main_bss_vram + 0x20:08X}", 16)
 
@@ -690,14 +731,11 @@ def _asm_file(fn_name: str, vram: int, rom_off: int, code: bytes) -> str:
     return "\n".join(lines) + "\n"
 
 
-@pytest.mark.parametrize("with_splat_yaml", [False, True])
-def test_export_build_check_agrees_with_judge_when_main_bss_is_filed_under_overlay(tmp_path, monkeypatch, capsys,
-                                                                                   with_splat_yaml):
-    """`export.py:271` files `main`'s `.bss.s` under every code segment loaded below it (`seg['bss']` is non-empty
-    on the overlay even though `bss_size == 0` and `bss_vram is None`). `build.py check` must rely on
-    `bss_size`/`bss_vram` (and `splat.yaml` when present), never `seg['bss']`, while enforcing the `.rodata`-only
-    tail rule and overlapping-segment ambiguity check."""
-    tree = tmp_path / f"exported-{with_splat_yaml}"
+def test_export_build_check_uses_splat_yaml_tails_and_agrees_with_judge(tmp_path, monkeypatch, capsys):
+    """`build.py check` uses `split.load_tail_ends(splat.yaml)` as the single source of truth for tail bounds
+    (never `seg['bss']`, where `export.py` files `main`'s `.bss.s` under overlays, and never duplicating the tail
+    rule from `build.json`). When `splat.yaml` is missing or unreadable, tails are disabled cleanly."""
+    tree = tmp_path / "exported"
     tree.mkdir()
     rom, _ = _repro_rom()
     main_rom, main_end, main_vram = 0x1000, 0x2000, 0x80000400
@@ -724,6 +762,15 @@ def test_export_build_check_agrees_with_judge_when_main_bss_is_filed_under_overl
     rom[OVL2_ROM + 0x100:OVL2_ROM + 0x104] = _words([FLOAT_2_5])
     t_overlap = _patched_target(overlap_name, overlap_vram, FLOAT_CODE, ovl2_addr, float_relocs)
     rom[overlap_rom:overlap_rom + len(t_overlap.code)] = t_overlap.code
+
+    # Overlay switch function whose own jump table sits at OVL2's VRAM (tail overlaps OVL2, disambiguated by own=True)
+    ovl_jtbl_name, ovl_jtbl_vram, ovl_jtbl_rom = "func_ovl_jtbl_overlap", OVL1_VRAM + 0x300, OVL1_ROM + 0x300
+    ovl2_jtbl_addr = OVL2_VRAM + 0x200
+    rom[OVL1_ROM + (ovl2_jtbl_addr - OVL1_VRAM):OVL1_ROM + (ovl2_jtbl_addr - OVL1_VRAM) + 16] = _words(
+        [ovl_jtbl_vram + at for at in CASES])
+    rom[OVL2_ROM + 0x200:OVL2_ROM + 0x210] = b"\x3C\x0F\xE7\x00" * 4
+    t_ovl_jtbl = _patched_target(ovl_jtbl_name, ovl_jtbl_vram, SWITCH_CODE, ovl2_jtbl_addr, relocs)
+    rom[ovl_jtbl_rom:ovl_jtbl_rom + len(t_ovl_jtbl.code)] = t_ovl_jtbl.code
 
     # `main` function trying to place a `.rodata` jump table inside `main`'s following `incbin` blob (must fail!)
     main_fn_name = "main_fn"
@@ -781,6 +828,8 @@ def test_export_build_check_agrees_with_judge_when_main_bss_is_filed_under_overl
              "asm": f"asm/nonmatchings/code_801377C0/{ovl_bss_name}.s"},
             {"name": overlap_name, "seg": "code_801377C0", "vram": overlap_vram, "rom": overlap_rom,
              "asm": f"asm/nonmatchings/code_801377C0/{overlap_name}.s"},
+            {"name": ovl_jtbl_name, "seg": "code_801377C0", "vram": ovl_jtbl_vram, "rom": ovl_jtbl_rom,
+             "asm": f"asm/nonmatchings/code_801377C0/{ovl_jtbl_name}.s"},
             {"name": main_fn_name, "seg": "main", "vram": main_vram, "rom": main_rom,
              "asm": f"asm/nonmatchings/main/{main_fn_name}.s"},
             {"name": bv_fn_name, "seg": "bv_seg", "vram": bv_vram, "rom": bv_rom,
@@ -789,30 +838,31 @@ def test_export_build_check_agrees_with_judge_when_main_bss_is_filed_under_overl
         "symbols": {},
     }
     (tree / "build.json").write_text(json.dumps(build_json, indent=1), encoding="utf-8")
-    if with_splat_yaml:
-        (tree / "splat.yaml").write_text(yaml.safe_dump({
-            "options": {"platform": "n64", "target_path": "baserom.z64"},
-            "segments": [
-                {"name": "main", "type": "code", "start": main_rom, "vram": main_vram, "bss_size": 0x1000,
-                 "subsegments": [[main_rom, "c", "main"]]},
-                {"type": "bin", "start": main_end},
-                {"name": "bv_seg", "type": "code", "start": bv_rom, "vram": bv_vram,
-                 "subsegments": [[bv_rom, "c", "bv_seg"], {"type": "bss", "vram": bv_tail_vram}]},
-                {"type": "bin", "start": bv_end},
-                {"name": "code_801377C0", "type": "code", "start": OVL1_ROM, "vram": OVL1_VRAM,
-                 "subsegments": [[OVL1_ROM, "c", "code_801377C0"]]},
-                {"type": "bin", "start": OVL1_END},
-                {"name": "code_8014E040", "type": "code", "start": OVL2_ROM, "vram": OVL2_VRAM,
-                 "subsegments": [[OVL2_ROM, "c", "code_8014E040"]]},
-                {"type": "bin", "start": OVL2_END},
-                [ROM_SIZE],
-            ],
-        }, sort_keys=False), encoding="utf-8")
+    splat_yaml = tree / "splat.yaml"
+    splat_yaml.write_text(yaml.safe_dump({
+        "options": {"platform": "n64", "target_path": "baserom.z64"},
+        "segments": [
+            {"name": "main", "type": "code", "start": main_rom, "vram": main_vram, "bss_size": 0x1000,
+             "subsegments": [[main_rom, "c", "main"]]},
+            {"type": "bin", "start": main_end},
+            {"name": "bv_seg", "type": "code", "start": bv_rom, "vram": bv_vram,
+             "subsegments": [[bv_rom, "c", "bv_seg"], {"type": "bss", "vram": bv_tail_vram}]},
+            {"type": "bin", "start": bv_end},
+            {"name": "code_801377C0", "type": "code", "start": OVL1_ROM, "vram": OVL1_VRAM,
+             "subsegments": [[OVL1_ROM, "c", "code_801377C0"]]},
+            {"type": "bin", "start": OVL1_END},
+            {"name": "code_8014E040", "type": "code", "start": OVL2_ROM, "vram": OVL2_VRAM,
+             "subsegments": [[OVL2_ROM, "c", "code_8014E040"]]},
+            {"type": "bin", "start": OVL2_END},
+            [ROM_SIZE],
+        ],
+    }, sort_keys=False), encoding="utf-8")
 
     for seg_name, fn_name, vram, rom_off, target in (
         ("code_801377C0", FN1_NAME, FN1_VRAM, FN1_ROM, t_switch),
         ("code_801377C0", ovl_bss_name, ovl_bss_vram, ovl_bss_rom, t_ovl_bss),
         ("code_801377C0", overlap_name, overlap_vram, overlap_rom, t_overlap),
+        ("code_801377C0", ovl_jtbl_name, ovl_jtbl_vram, ovl_jtbl_rom, t_ovl_jtbl),
         ("main", main_fn_name, main_vram, main_rom, t_main),
         ("bv_seg", bv_fn_name, bv_vram, bv_rom, t_bv),
     ):
@@ -825,7 +875,7 @@ def test_export_build_check_agrees_with_judge_when_main_bss_is_filed_under_overl
 
     build_py = tree / "build.py"
     shutil.copyfile(Path(match.__file__).with_name("export_build.py"), build_py)
-    spec = importlib.util.spec_from_file_location(f"export_build_test_{with_splat_yaml}", build_py)
+    spec = importlib.util.spec_from_file_location("export_build_test", build_py)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
 
@@ -867,7 +917,319 @@ def test_export_build_check_agrees_with_judge_when_main_bss_is_filed_under_overl
     assert mod.check(bv_fn_name) is False
     assert "the ROM has no bytes at" in capsys.readouterr().out
 
-    # 5. Overlay `.rodata` tail overlapping another mapped code segment with differing bytes fails cleanly.
+    # 5. Overlay switch jump table at OVL2's VRAM matches cleanly via its own tail; generic float constant fails
+    #    cleanly with "multiple ROM overlays".
+    compiled["obj"] = _candidate_obj(ovl_jtbl_name, SWITCH_CODE, list(CASES), relocs,
+                                     [(at, match.R_MIPS_32) for at in ENTRIES])
+    assert mod.check(ovl_jtbl_name) is True
     compiled["obj"] = _candidate_obj(overlap_name, FLOAT_CODE, [FLOAT_1_5], float_relocs)
     assert mod.check(overlap_name) is False
     assert "multiple ROM overlays" in capsys.readouterr().out
+
+    # 6. Missing or unreadable `splat.yaml` uses the same single-source-of-truth rule as Core (empty tails).
+    splat_yaml.unlink()
+    compiled["obj"] = _candidate_obj(FN1_NAME, SWITCH_CODE, list(CASES), relocs,
+                                     [(at, match.R_MIPS_32) for at in ENTRIES])
+    assert mod.check(FN1_NAME) is False
+    assert "the ROM has no bytes at" in capsys.readouterr().out
+
+
+def test_ambiguous_overlay_data_returns_score_diff_and_keeps_tools_working(tmp_path, monkeypatch):
+    """When `verify_data` hits a genuinely ambiguous multi-overlay address (e.g. a non-jump-table float constant in
+    an overlay's tail overlapped by another mapped segment with differing bytes):
+    - `compile_and_diff` (`attempt`) returns the instruction score, disassembly diff, diagnostic note, and records
+      the attempt (counting toward the move-on limit) both when instructions differ and when all instructions match;
+    - it never produces a false 100% match;
+    - `search_flags`, `_judge_with`, and `test_compilers` all keep working without crashing;
+    - meanwhile, a switch jump table at the same overlapped VRAM (0x8014E140) disambiguates cleanly and matches."""
+    proj_dir = tmp_path / "ambig-game"
+    proj_dir.mkdir()
+    rom, ovl_segs = _repro_rom()
+
+    relocs = ((HI16_AT, match.R_MIPS_HI16), (LO16_AT, match.R_MIPS_LO16))
+    float_relocs = ((FLOAT_HI_AT, match.R_MIPS_HI16), (FLOAT_LO_AT, match.R_MIPS_LO16))
+
+    # Ambiguous float constant at 0x8014E140 (OVL1's tail has 1.5f; OVL2 mapped there has 2.5f).
+    ovl2_flt_vram = OVL2_VRAM + 0x100  # 0x8014E140
+    rom[OVL1_ROM + (ovl2_flt_vram - OVL1_VRAM):OVL1_ROM + (ovl2_flt_vram - OVL1_VRAM) + 4] = _words([FLOAT_1_5])
+    rom[OVL2_ROM + 0x100:OVL2_ROM + 0x104] = _words([FLOAT_2_5])
+    ambig_vram, ambig_rom = OVL1_VRAM + 0x40, OVL1_ROM + 0x40
+    t_ambig = _patched_target("func_ambig", ambig_vram, FLOAT_CODE, ovl2_flt_vram, float_relocs, annotated=True)
+    rom[ambig_rom:ambig_rom + len(t_ambig.code)] = t_ambig.code
+
+    # Overlapped jump table at 0x8014E240 (OVL1's tail has func_jtbl_overlap's table; OVL2 mapped there has code).
+    ovl2_jtbl_vram = OVL2_VRAM + 0x200
+    jtbl_vram, jtbl_rom = OVL1_VRAM + 0x100, OVL1_ROM + 0x100
+    rom[OVL1_ROM + (ovl2_jtbl_vram - OVL1_VRAM):OVL1_ROM + (ovl2_jtbl_vram - OVL1_VRAM) + 16] = _words(
+        [jtbl_vram + at for at in CASES])
+    rom[OVL2_ROM + 0x200:OVL2_ROM + 0x210] = b"\x3C\x0F\xE7\x00" * 4
+    t_jtbl = _patched_target("func_jtbl_overlap", jtbl_vram, SWITCH_CODE, ovl2_jtbl_vram, relocs)
+    rom[jtbl_rom:jtbl_rom + len(t_jtbl.code)] = t_jtbl.code
+
+    # Simple matched function in OVL2 for `test_compilers` to evaluate alongside `func_ambig`.
+    simple_code = [0x24020001, 0x03E00008, 0x00000000]  # addiu $v0, $zero, 1; jr $ra; nop
+    good_vram, good_rom = OVL2_VRAM, OVL2_ROM
+    t_good = match.RomTarget("func_good", good_vram, _words(simple_code), [])
+    rom[good_rom:good_rom + len(t_good.code)] = t_good.code
+
+    (proj_dir / "rom.z64").write_bytes(bytes(rom))
+    (proj_dir / "game.yaml").write_text(yaml.safe_dump({
+        "options": {"platform": "n64", "target_path": "rom.z64"},
+        "segments": [
+            {"name": "code_801377C0", "type": "code", "start": OVL1_ROM, "vram": OVL1_VRAM,
+             "subsegments": [[OVL1_ROM, "c", "code_801377C0"]]},
+            {"type": "bin", "start": OVL1_END},
+            {"name": "code_8014E040", "type": "code", "start": OVL2_ROM, "vram": OVL2_VRAM,
+             "subsegments": [[OVL2_ROM, "c", "code_8014E040"]]},
+            {"type": "bin", "start": OVL2_END},
+            [ROM_SIZE],
+        ],
+    }, sort_keys=False), encoding="utf-8")
+
+    cfg = {
+        "kind": "rom",
+        "platform": "n64",
+        "big_endian": True,
+        "gp": 0,
+        "rom": {"file": "rom.z64", "sha1": "0" * 40},
+        "segments": [vars(s) for s in ovl_segs],
+        "compiler": {"toolchain": "gcc-2.7.2-kmc", "flags": ["-O2", "-G0"], "timeout": 20},
+    }
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    with net.store.tx() as db:
+        pid = db.execute("INSERT INTO projects(slug,name,arch,big_endian,root,config) VALUES(?,?,?,?,?,?)",
+                         ("game", "Game", "mips", 1, str(proj_dir), json.dumps(cfg))).lastrowid
+        db.execute("INSERT INTO context_versions(project_id,version,header,created_at,unit) VALUES(?,1,'',0,'')",
+                   (pid,))
+        for name, vram, rom_off, unit, target in (
+            ("func_ambig", ambig_vram, ambig_rom, "code_801377C0", t_ambig),
+            ("func_jtbl_overlap", jtbl_vram, jtbl_rom, "code_801377C0", t_jtbl),
+            ("func_good", good_vram, good_rom, "code_8014E040", t_good),
+        ):
+            db.execute(
+                "INSERT INTO functions(project_id,name,size,n_insns,target,relocs,asm,unit,vram,rom_offset,status) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (pid, name, len(target.code), len(target.code) // 4, target.code, json.dumps(target.to_json()),
+                 f"glabel {name}\nendlabel {name}", unit, vram, rom_off, "open"))
+            db.execute("INSERT INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)",
+                       (pid, name, vram, len(target.code), "func"))
+
+    wrong_float_code = [0x3C010000, 0xC4220000, 0x03E00008, 0x00000000]  # lwc1 $f2 instead of $f0
+    obj_by_source = {
+        "ambig_wrong": _candidate_obj("func_ambig", wrong_float_code, [FLOAT_1_5], float_relocs),
+        "ambig_exact_insns": _candidate_obj("func_ambig", FLOAT_CODE, [FLOAT_1_5], float_relocs),
+        "jtbl_wrong_insn": _candidate_obj("func_jtbl_overlap", [SWITCH_CODE[0], *SWITCH_CODE[1:-1], 0x24020099],
+                                          list(CASES), relocs, [(at, match.R_MIPS_32) for at in ENTRIES]),
+        "jtbl_match": _candidate_obj("func_jtbl_overlap", SWITCH_CODE, list(CASES), relocs,
+                                     [(at, match.R_MIPS_32) for at in ENTRIES]),
+        "good_match": _candidate_obj("func_good", simple_code, [0], ()),
+    }
+
+    import decompnet.compiler as compiler_mod
+    import decompnet.project as project_mod
+    import decompnet.seeds as seeds_mod
+    import decompnet.toolchains as toolchains_mod
+
+    monkeypatch.setattr(project_mod, "compiler_config", lambda root, c: SimpleNamespace(toolchain=c["compiler"]["toolchain"]))
+
+    def fake_compile(cc, header, source, trusted=False):
+        for key, obj in obj_by_source.items():
+            if key in source:
+                return SimpleNamespace(ok=True, obj=obj, log="", language="c")
+        return SimpleNamespace(ok=False, obj=b"", log="compile error", language="c")
+
+    monkeypatch.setattr(compiler_mod, "compile_source", fake_compile)
+    monkeypatch.setattr(net, "_compile", lambda proj, header, source, fn=None: fake_compile(None, header, source))
+
+    agent, _ = net.local_agent("tester")
+    proj = net.project_row("game", sync=False)
+
+    # 1. `compile_and_diff` with wrong instructions on `func_ambig`: returns score + diff + diagnostic and records attempt.
+    res1 = net.attempt(agent, "func_ambig", "/* ambig_wrong */", "game")
+    assert res1["matched"] is False
+    assert res1["score"] is not None and res1["score"] > 1
+    assert "multiple ROM overlays" in res1["text"]
+    fn_ambig = net._function("func_ambig", "game")
+    assert net.stall_status(fn_ambig["id"], agent.id)["compiles"] == 1
+
+    # 2. `compile_and_diff` with matching instructions on `func_ambig`: NEVER falsely matches, score=1, records attempt.
+    res2 = net.attempt(agent, "func_ambig", "/* ambig_exact_insns */", "game")
+    assert res2["matched"] is False
+    assert res2["score"] == 1
+    assert "NOT A MATCH YET" in res2["text"] and "multiple ROM overlays" in res2["text"]
+    assert net._function("func_ambig", "game")["status"] == "open"
+    assert net.stall_status(fn_ambig["id"], agent.id)["compiles"] == 2
+
+    # 3. `_judge_with` never reports matched=True or 100.0% when data verification fails.
+    matched, diff, _ = net._judge_with(proj, fn_ambig, "gcc-2.7.2-kmc", ["-O2", "-G0"], "/* ambig_exact_insns */")
+    assert matched is False and diff is not None and diff.score == 1 and diff.percent < 100.0
+
+    # 4. `search_flags` keeps running across every variant without raising.
+    flags_out = net.search_flags(agent, "game", "func_ambig", source="/* ambig_exact_insns */")
+    assert "func_ambig" in flags_out and "MATCHES" not in flags_out
+
+    # 5. `test_compilers` keeps running for the whole project when `func_ambig` is in the sample.
+    monkeypatch.setattr(toolchains_mod, "installed", lambda tid: {"id": tid})
+    monkeypatch.setattr(seeds_mod, "available", lambda: True)
+    monkeypatch.setattr(
+        seeds_mod, "generate_from_asm",
+        lambda asm, name, tc, hdr, data_asm=None, valid=False: (
+            "/* ambig_exact_insns */" if name == "func_ambig"
+            else "/* good_match */" if name == "func_good"
+            else ""
+        ),
+    )
+    counts = net.test_compilers("game", ["gcc-2.7.2-kmc", "ido-5.3"], sample=24, log=lambda *_: None)
+    assert counts == {"gcc-2.7.2-kmc": 1, "ido-5.3": 1}
+
+    # 6. Meanwhile `func_jtbl_overlap` (jump table in OVL1's own tail overlapped by OVL2) works end to end:
+    #    wrong instructions return score + diff, and matching code matches cleanly!
+    net.release(agent, "func_ambig", "moving on", "game")
+    r_bad = net.attempt(agent, "func_jtbl_overlap", "/* jtbl_wrong_insn */", "game")
+    assert r_bad["matched"] is False and r_bad["score"] and "multiple ROM overlays" not in r_bad["text"]
+    r_ok = net.attempt(agent, "func_jtbl_overlap", "/* jtbl_match */", "game")
+    assert r_ok["matched"] is True and r_ok["score"] == 0
+
+
+def test_read_data_protects_main_bss_overlay_bss_and_bss_array_offsets(tmp_path):
+    """`read_data` must never show unrelated ROM bytes for `.bss`:
+    - unlabelled `.bss` in `main` (even when an earlier overlay has a multi-MB bin tail spanning across `main`);
+    - unlabelled `.bss` in an overlay with no declared `bss_size` (both referenced via `lw` and unreferenced);
+    - an offset inside a `.bss` array past its first byte (both in `main` and in an overlay's tail range);
+    while still showing verified trailing switch jump tables clamped to their valid entries."""
+    proj_dir = tmp_path / "bss-read-data"
+    proj_dir.mkdir()
+
+    rom_size = 0x300000
+    rom = bytearray(rom_size)
+    # Fill ROM with non-zero sentinel bytes so any accidental tail read would expose garbage.
+    rom[:] = b"\xDE\xAD\xBE\xEF" * (rom_size // 4)
+
+    # Layout reproducing real N64 games:
+    #   code_80180764: low-RAM overlay with a ~2.8 MB bin gap whose projected VRAM runs past `main` and `main`'s .bss
+    #   main:          resident segment at 0x80246000..0x80248000, with .bss at 0x80248000..0x80258000
+    #   code_80378800: high-RAM overlay with NO declared .bss and a trailing bin gap containing a jump table + .bss
+    main_rom, main_end, main_vram = 0x1000, 0x3000, 0x80246000
+    main_bss_vram, main_bss_size = 0x80248000, 0x10000
+
+    ovl_hi_rom, ovl_hi_end, ovl_hi_vram = 0x10000, 0x11000, 0x80378800
+    ovl_lo_rom, ovl_lo_end, ovl_lo_vram = 0x20000, 0x21000, 0x80180764  # bin gap 0x21000..0x300000 (~2.8 MB!)
+
+    # Function in code_80378800 with a switch jump table using the `addu $t1, $t0, $a0; lw $v0, lo($t1); jr $v0` form.
+    # lui $t0, hi; addu $t1, $t0, $a0; lw $v0, lo($t1); jr $v0; nop; ..., then 4 case bodies.
+    alt_switch = [
+        0x3C080000, 0x01044821, 0x8D220000, 0x00400008, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
+        *SWITCH_CODE[8:],
+    ]
+    fn_jtbl_vram, fn_jtbl_rom = ovl_hi_vram + 0x40, ovl_hi_rom + 0x40
+    jtbl_vram = ovl_hi_vram + 0x1100  # 0x80379900, in code_80378800's tail
+    jtbl_rom = ovl_hi_rom + (jtbl_vram - ovl_hi_vram)
+    rom[jtbl_rom:jtbl_rom + 16] = _words([fn_jtbl_vram + at for at in CASES])
+    # Immediately after the 16-byte jump table sits unrelated 0xDEADBEEF bytes (must NOT leak on default length=64).
+    t_jtbl = _patched_target("func_80378840", fn_jtbl_vram, alt_switch, jtbl_vram,
+                             ((0x00, match.R_MIPS_HI16), (0x08, match.R_MIPS_LO16)))
+    rom[fn_jtbl_rom:fn_jtbl_rom + len(t_jtbl.code)] = t_jtbl.code
+
+    # Function in code_80378800 loading an unlabelled overlay .bss variable at 0x8037A000.
+    ovl_bss_loaded_vram = ovl_hi_vram + 0x1800  # 0x8037A000
+    ovl_bss_unreferenced_vram = ovl_hi_vram + 0x2800  # 0x8037B000
+    fn_bss_vram, fn_bss_rom = ovl_hi_vram + 0x200, ovl_hi_rom + 0x200
+    t_bss = _patched_target("func_80378A00", fn_bss_vram, FLAT_LOAD_CODE, ovl_bss_loaded_vram,
+                            ((0x00, match.R_MIPS_HI16), (0x04, match.R_MIPS_LO16)))
+    rom[fn_bss_rom:fn_bss_rom + len(t_bss.code)] = t_bss.code
+
+    (proj_dir / "rom.z64").write_bytes(bytes(rom))
+    (proj_dir / "game.yaml").write_text(yaml.safe_dump({
+        "options": {"platform": "n64", "target_path": "rom.z64"},
+        "segments": [
+            {"name": "header", "type": "header", "start": 0x0},
+            {"name": "main", "type": "code", "start": main_rom, "vram": main_vram, "bss_size": main_bss_size,
+             "subsegments": [[main_rom, "c", "main"], {"type": "bss", "vram": main_bss_vram}]},
+            {"type": "bin", "start": main_end},
+            {"name": "code_80378800", "type": "code", "start": ovl_hi_rom, "vram": ovl_hi_vram,
+             "subsegments": [[ovl_hi_rom, "c", "code_80378800"]]},
+            {"type": "bin", "start": ovl_hi_end},
+            {"name": "code_80180764", "type": "code", "start": ovl_lo_rom, "vram": ovl_lo_vram,
+             "subsegments": [[ovl_lo_rom, "c", "code_80180764"]]},
+            {"type": "bin", "start": ovl_lo_end},
+            [rom_size],
+        ],
+    }, sort_keys=False), encoding="utf-8")
+
+    segs = [
+        Segment("main", main_rom, main_end, main_vram),
+        Segment("code_80378800", ovl_hi_rom, ovl_hi_end, ovl_hi_vram),
+        Segment("code_80180764", ovl_lo_rom, ovl_lo_end, ovl_lo_vram),
+    ]
+    cfg = {
+        "kind": "rom",
+        "platform": "n64",
+        "big_endian": True,
+        "gp": 0,
+        "rom": {"file": "rom.z64", "sha1": "0" * 40},
+        "segments": [vars(s) for s in segs],
+        "compiler": {"toolchain": "gcc-2.7.2-kmc", "flags": [], "timeout": 20},
+    }
+    net = RomNetwork(tmp_path / "bss.db", tmp_path)
+    with net.store.tx() as db:
+        pid = db.execute("INSERT INTO projects(slug,name,arch,big_endian,root,config) VALUES(?,?,?,?,?,?)",
+                         ("game", "Game", "mips", 1, str(proj_dir), json.dumps(cfg))).lastrowid
+        db.execute("INSERT INTO context_versions(project_id,version,header,created_at,unit) VALUES(?,1,'',0,'')",
+                   (pid,))
+        for name, vram, rom_off, unit, target in (
+            ("func_80378840", fn_jtbl_vram, fn_jtbl_rom, "code_80378800", t_jtbl),
+            ("func_80378A00", fn_bss_vram, fn_bss_rom, "code_80378800", t_bss),
+        ):
+            db.execute(
+                "INSERT INTO functions(project_id,name,size,n_insns,target,relocs,asm,unit,vram,rom_offset,status) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (pid, name, len(target.code), len(target.code) // 4, target.code, json.dumps(target.to_json()),
+                 "", unit, vram, rom_off, "open"))
+            db.execute("INSERT INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)",
+                       (pid, name, vram, len(target.code), "func"))
+        # `.bss` array in `main` and a `.bss` array inside `code_80378800`'s tail range
+        db.execute("INSERT INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)",
+                   (pid, "g_main_array", main_bss_vram + 0x100, 0x100, "bss"))
+        db.execute("INSERT INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)",
+                   (pid, "g_ovl_array", ovl_hi_vram + 0x3800, 0x80, "bss"))
+
+    # 1. Unlabelled `.bss` in `main` (covered by `code_80180764`'s 2.8 MB tail) must NOT return tail bytes!
+    out = net.read_data("game", f"0x{main_bss_vram + 0x1000:08X}", 16)
+    assert "not in a loaded part" in out and "tail of" not in out and "de ad" not in out.lower()
+
+    # 2. Offset inside `main`'s `.bss` array past its first byte reports `.bss`, never tail bytes!
+    out = net.read_data("game", f"0x{main_bss_vram + 0x120:08X}", 16)
+    assert "g_main_array+0x20" in out and "uninitialized data (.bss)" in out and "tail of" not in out
+
+    # 3. Unlabelled overlay `.bss` in `code_80378800` (both loaded via `lw` and unreferenced) must NOT return tail bytes!
+    for addr in (ovl_bss_loaded_vram, ovl_bss_unreferenced_vram):
+        out = net.read_data("game", f"0x{addr:08X}", 16)
+        assert "not in a loaded part" in out and "tail of" not in out and "de ad" not in out.lower()
+
+    # 4. Offset inside an overlay `.bss` array reports `.bss`, never tail bytes!
+    out = net.read_data("game", f"0x{ovl_hi_vram + 0x3820:08X}", 16)
+    assert "g_ovl_array+0x20" in out and "uninitialized data (.bss)" in out and "tail of" not in out
+
+    # 5. Verified trailing jump table in `code_80378800` still works (and clamps cleanly on default length=64 so
+    #    unrelated 0xDEADBEEF bytes right after the 16-byte jump table never leak!).
+    out = net.read_data("game", f"0x{jtbl_vram:08X}", 64)
+    assert "tail of code_80378800" in out
+    assert f"{fn_jtbl_vram + CASES[0]:08x}" in out.replace(" ", "").lower()
+    assert f"{fn_jtbl_vram + CASES[3]:08x}" in out.replace(" ", "").lower()
+    assert "deadbeef" not in out.replace(" ", "").lower()
+
+    # 6. Mid-table read inside the same jump table also works.
+    mid = net.read_data("game", f"0x{jtbl_vram + 8:08X}", 16)
+    assert "tail of code_80378800" in mid
+    assert f"{fn_jtbl_vram + CASES[2]:08x}" in mid.replace(" ", "").lower()
+    assert "deadbeef" not in mid.replace(" ", "").lower()
+
+
+def test_match_link_requires_rodata_aware_reader():
+    """`match.link` passes `rodata` and `own` directly to the reader without an `inspect.signature` fallback."""
+    relocs = ((FLOAT_HI_AT, match.R_MIPS_HI16), (FLOAT_LO_AT, match.R_MIPS_LO16))
+    target = _patched_target(FN1_NAME, FN1_VRAM, FLOAT_CODE, FN1_FLOAT_VRAM, relocs)
+    obj = _candidate_obj(FN1_NAME, FLOAT_CODE, [FLOAT_1_5], relocs)
+    syms = SymbolTable([Symbol(FN1_NAME, FN1_VRAM, len(target.code), "func")])
+    with pytest.raises(TypeError):
+        match.link(obj, FN1_NAME, target, syms, lambda addr, n: None)

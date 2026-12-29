@@ -391,30 +391,7 @@ def check(name: str) -> bool:
     code_segs = [split.Segment(s["name"], s["start"], min(s["end"] if s["end"] is not None else len(image), len(image)),
                                s["vram"])
                  for s in segs if s["kind"] == "code"]
-    tails: dict[tuple[int, int, int], int] | None = None
-    splat_yaml = ROOT / "splat.yaml"
-    if splat_yaml.exists():
-        import yaml
-
-        try:
-            tails = split.tail_ends_from_config(splat_yaml, len(image))
-        except (OSError, yaml.YAMLError, ValueError, TypeError, KeyError):
-            tails = None
-    if tails is None:
-        tails = {}
-        for i, seg in enumerate(segs):
-            if seg["kind"] != "code":
-                continue
-            end = min(seg["end"] if seg["end"] is not None else len(image), len(image))
-            key = (seg["start"], end, seg["vram"])
-            # export.py files main's .bss.s under every code segment loaded below it, so check only the segment's
-            # own bss_size/bss_vram, never seg["bss"].
-            if (not seg.get("bss_size") and seg.get("bss_vram") is None
-                    and i + 1 < len(segs) and segs[i + 1].get("incbin") and segs[i + 1]["start"] == end):
-                next_start = segs[i + 2]["start"] if i + 2 < len(segs) else len(image)
-                tails[key] = max(end, min(next_start, len(image)))
-            else:
-                tails[key] = end
+    tails = split.load_tail_ends(ROOT / "splat.yaml", len(image))
     read = split.rom_reader(image, code_segs, tails, (fn["vram"], len(target.code), fn["rom"]))
 
     cfg = compiler_config(ROOT, {"compiler": compiler_for(B, fn["vram"])})
@@ -425,11 +402,7 @@ def check(name: str) -> bool:
     if not res.ok:
         print(res.log)
         return False
-    try:
-        linked = match.link(res.obj, name, target, table, read)
-    except split.RomError as e:
-        print(f"{name}: {e}")
-        return False
+    linked = match.link(res.obj, name, target, table, read)
     if not linked.exact:
         print(f"{name}: not identical yet")
         for p in linked.problems:

@@ -126,7 +126,7 @@ def _target(order: str, table: list[int], code: list[int] = CODE,
 
 
 def _read(image: dict[int, bytes]):
-    def read(addr: int, n: int) -> bytes | None:
+    def read(addr: int, n: int, *, rodata: bool = False, own: bool = False) -> bytes | None:
         for base, data in image.items():
             if base <= addr and addr + n <= base + len(data):
                 return data[addr - base:addr - base + n]

@@ -61,7 +61,7 @@ def truth() -> SymbolTable:
 
 
 def reader(rom: bytes, segments):
-    def read(addr, n):
+    def read(addr, n, *, rodata=False, own=False):
         for seg in segments:
             if seg.contains(addr, n):
                 at = seg.rom_start + addr - seg.vram

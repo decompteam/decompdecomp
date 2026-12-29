@@ -101,7 +101,7 @@ def game(tmp_path_factory):
         sec = elf.get_section_by_name(name)
         image[sec["sh_addr"]] = sec.data()
 
-    def read(addr, n):
+    def read(addr, n, *, rodata=False, own=False):
         for base, data in image.items():
             if base <= addr and addr + n <= base + len(data):
                 return data[addr - base:addr - base + n]

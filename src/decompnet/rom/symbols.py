@@ -77,17 +77,37 @@ class SymbolTable:
         m = AUTO_NAME.match(name)
         return int(m.group(1), 16) if m else None
 
-    def name_at(self, address: int) -> tuple[str, int]:
-        """(name, offset) for an address: an exact symbol, the symbol that contains it, or an automatic name."""
+    def containing(self, address: int) -> Symbol | None:
+        """The symbol at `address`, or the symbol whose `[address, address + size)` range covers it."""
         sym = self.by_addr.get(address)
         if sym is not None:
-            return sym.name, 0
+            return sym
         i = bisect.bisect_right(self.starts, address) - 1
         if i >= 0:
-            start = self.starts[i]
-            sym = self.by_addr[start]
-            if address < start + sym.size:
-                return sym.name, address - start
+            sym = self.by_addr[self.starts[i]]
+            if address < sym.address + sym.size:
+                return sym
+        return None
+
+    def overlaps_bss(self, address: int, length: int) -> bool:
+        """Whether `[address, address + length)` overlaps any known `.bss` symbol."""
+        if length <= 0:
+            return False
+        sym = self.containing(address)
+        if sym is not None and sym.kind == "bss":
+            return True
+        nxt = self.next_after(address)
+        while nxt is not None and nxt < address + length:
+            if self.by_addr[nxt].kind == "bss":
+                return True
+            nxt = self.next_after(nxt)
+        return False
+
+    def name_at(self, address: int) -> tuple[str, int]:
+        """(name, offset) for an address: an exact symbol, the symbol that contains it, or an automatic name."""
+        sym = self.containing(address)
+        if sym is not None:
+            return sym.name, address - sym.address
         return f"D_{address:08X}", 0
 
     def next_after(self, address: int) -> int | None:

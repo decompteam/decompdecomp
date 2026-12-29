@@ -541,12 +541,14 @@ class BriefMixin:
         if addr is None:
             raise NetworkError(f"`{what}` is not an address or a known symbol")
         length = max(4, min(int(length), 512))
-        sym = syms.by_addr.get(addr)
+        sym = syms.containing(addr)
         data = self.reader(proj)(addr, length)
         tail_seg = None
         if data is None and not (sym and sym.kind == "bss"):
             if (tail := self._read_tail(proj, addr, length)) is not None:
                 data, tail_seg = tail
+                if syms.overlaps_bss(addr, len(data)):
+                    data, tail_seg = None, None
         head = f"{syms.label(addr)} at 0x{addr:08X}" + (f" (tail of {tail_seg})" if tail_seg else "")
         if data is None:
             if sym and sym.kind == "bss":

@@ -71,7 +71,7 @@ def _judge(obj, table_word=TABLE_WORD):
     rom[ROM_BASE:ROM_BASE + len(code)] = code
     rom[ROM_BASE + TABLE_OFFSET:ROM_BASE + TABLE_OFFSET + 4] = table_word.to_bytes(4, "big")
 
-    def read(addr, n):
+    def read(addr, n, *, rodata=False, own=False):
         if VRAM <= addr and addr + n <= VRAM + len(rom) - ROM_BASE:
             return bytes(rom[ROM_BASE + addr - VRAM:ROM_BASE + addr - VRAM + n])
         return None

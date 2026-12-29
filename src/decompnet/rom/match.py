@@ -16,7 +16,6 @@ reads, both sides are shown with the same names (the symbol table's names for th
 
 from __future__ import annotations
 
-import inspect
 import re
 import struct
 from dataclasses import dataclass
@@ -29,6 +28,7 @@ from elftools.elf.relocation import RelocationSection
 from .. import scoring
 from ..arch import mips
 from ..elfobj import MASKS_BY_ARCH, FunctionObj, Reloc, canonical_symbol, section_target, symbol_at, unmangle
+from . import RomError
 from .link import LinkResult, significant  # (re-exported: callers still ask match.LinkResult)
 from .split import RomFunction
 from .symbols import AUTO_NAME, SymbolTable
@@ -178,14 +178,6 @@ class _Linker:
     def __init__(self, obj: bytes, name: str, target: RomTarget, symbols: SymbolTable, read: ReadFn):
         self.elf = ELFFile(BytesIO(obj))
         self.name, self.target, self.symbols, self.read = name, target, symbols, read
-        try:
-            params = inspect.signature(read).parameters
-        except (TypeError, ValueError):
-            params = {}
-        self._read_takes_rodata = (
-            "rodata" in params
-            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
-        )
         self.symtab = self.elf.get_section_by_name(".symtab")
         self.problems: list[str] = []
         self.local_map: dict[tuple[int, int], int] = {}  # (section index, offset) -> ROM address
@@ -398,11 +390,9 @@ class _Linker:
             return None, None
         return None, (s["st_shndx"], in_sec)
 
-    def _read_section(self, sec, addr: int, n: int) -> bytes | None:
+    def _read_section(self, sec, addr: int, n: int, *, own: bool = False) -> bytes | None:
         """Read ROM bytes for a datum in `sec`, allowing unmapped overlay tails only for read-only sections (#312)."""
-        if self._read_takes_rodata:
-            return self.read(addr, n, rodata=_is_rodata(sec))
-        return self.read(addr, n)
+        return self.read(addr, n, rodata=_is_rodata(sec), own=own)
 
     def place_pointees(self) -> None:
         """Data the candidate's data points at (a table of strings) goes where the ROM's pointers point."""
@@ -418,7 +408,14 @@ class _Linker:
                 if rtype != R_MIPS_32 or not off <= at <= off + length - 4:
                     continue
                 _, own = self._pointee(s, int.from_bytes(data[at:at + 4], self.target.order))
-                if own is None or own in self.data or (rom := self._read_section(sec, addr + at - off, 4)) is None:
+                if own is None or own in self.data:
+                    continue
+                try:
+                    rom = self._read_section(sec, addr + at - off, 4)
+                except RomError as e:
+                    self.problem(str(e))
+                    continue
+                if rom is None:
                     continue
                 self.local_map[own] = self.data[own] = int.from_bytes(rom, self.target.order)
                 self.widths[own] = None
@@ -455,16 +452,23 @@ class _Linker:
         if length <= 0:
             return
         mine = bytearray(sec.data()[off:off + length])
+        own_targets: dict[int, int] = {}  # relative offset in datum -> offset inside self.name
         for at, rtype, s in self._relocs_in(shndx):  # relocated words inside the data, e.g. jump tables
             at -= off
             if rtype != R_MIPS_32 or not 0 <= at <= length - 4:
                 continue
-            dest, own = self._pointee(s, int.from_bytes(mine[at:at + 4], self.target.order))
+            raw_val = int.from_bytes(mine[at:at + 4], self.target.order)
+            dest, own = self._pointee(s, raw_val)
             if own is not None:
                 dest = self.local_map.get(own)
             if dest is None:
                 self.problem(f"can't place a pointer inside your data at {sec.name}+0x{off + at:X}")
                 return
+            if s["st_shndx"] == self.fn_shndx and own is None:
+                in_sec = raw_val if s["st_info"]["type"] == "STT_SECTION" else s["st_value"] + raw_val
+                hit = symbol_at(self.symtab, self.fn_shndx, in_sec)
+                if hit and hit[0] == self.name:
+                    own_targets[at] = hit[1]
             mine[at:at + 4] = (dest & 0xFFFFFFFF).to_bytes(4, self.target.order)
         run = self._address_run(shndx, off, length)
         if run and self._anonymous(shndx, off):
@@ -474,7 +478,17 @@ class _Linker:
             del mine[max(run, self.widths.get((shndx, off)) or 0):]
         width = None if run else self.widths.get((shndx, off))
         n = self.significant(bytes(mine), addr, width)
-        rom = self._read_section(sec, addr, n)
+        # A switch jump table whose entries jump to internal labels inside the function being judged always lives
+        # in the function's own segment/overlay, even when another overlay maps over the same VRAM (#312).
+        own_jtbl = (run >= 8 and 0 < n <= run
+                    and all(at in own_targets for at in range(0, run, 4))
+                    and any(own_targets[at] > 0 for at in range(0, run, 4)))
+        try:
+            rom = self._read_section(sec, addr, n, own=own_jtbl)
+        except RomError as e:
+            # Ambiguous multi-overlay data must prevent a false match without replacing the score, diff, or attempt.
+            self.problem(str(e))
+            return
         if rom is None:
             # #335: a table of addresses the candidate's code indexes, reached only through an address in the ROM's
             # code where the ROM stores nothing, was skipped unverified: a wrong entry could match that way (a
