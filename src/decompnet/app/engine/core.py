@@ -38,8 +38,6 @@ class Core(Network):
         self.links: dict = {}  # slug -> collab.Link, for projects joined from a friend's room
         self.rooms: dict = {}  # slug -> collab.Room, for projects this computer shares
         self._remote_ids: dict[str, int] = {}
-        self._room_tries: dict[tuple, int] = {}  # (fn_id, agent_id, claim_key) -> guest tries already added
-        self._room_reported: dict[tuple, int] = {}  # (fn_id, agent_id, claim_key) -> max guest compiles reported
         self._ops: dict[int, tuple] = {}  # project id -> (the game's layout, look-alike index)
         self._warmed: dict[int, tuple] = {}  # project id -> the layout its briefs' caches were built for
         self._warming: dict[int, threading.Lock] = {}  # project id -> held while they build

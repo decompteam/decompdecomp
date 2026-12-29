@@ -1054,3 +1054,301 @@ def test_fork_release_restoring_best_source_does_not_spend_attempt(tmp_path, mon
     } == {"func_a", "func_b"}
 
 
+def _stub_guest_local_compile(kind: str, guest, scores_iter, monkeypatch):
+    """Stub only the local compiler/diff call on `guest` so real claim/attempt/room hooks execute."""
+    def fake_local_compile(fn_name, agent, code):
+        score = next(scores_iter)
+        fn = guest._function(fn_name, "game")
+        # Replicate local auto-claim behavior of Network.attempt / ForkEngine._attempt when unclaimed.
+        with guest.store.tx() as db:
+            guest._expire_claims(db)
+            claim = db.execute("SELECT agent_id FROM claims WHERE function_id=?", (fn["id"],)).fetchone()
+            if claim is None and fn["status"] != "matched":
+                now = time.time()
+                db.execute("INSERT INTO claims VALUES(?,?,?,?)", (fn["id"], agent.id, now, now + guest.claim_ttl))
+                guest._event(db, fn["project_id"], agent.id, "claim", fn["name"])
+            elif claim is not None and claim["agent_id"] != agent.id:
+                raise NetworkError(f"{fn['name']} is claimed by {guest._agent_name(claim['agent_id'])}")
+        guest._record(fn, agent, score, code, 1)
+        return {"text": "compiled", "score": score, "matched": False}
+
+    if kind == "rom":
+        monkeypatch.setattr(
+            network.Network, "attempt",
+            lambda self, agent, function, source, project=None: fake_local_compile(function, agent, source),
+        )
+    else:
+        monkeypatch.setattr(
+            guest.forks, "_attempt",
+            lambda agent, slug, function, source, *a, **kw: fake_local_compile(function, agent, source),
+        )
+
+
+@pytest.mark.parametrize("kind", ["rom", "fork"])
+def test_room_host_restart_and_lease_expiry_reclaim_never_double_count_guest_tries(tmp_path, kind, monkeypatch):
+    """Finding #1: restarting the host mid-claim (and re-claiming after host lease expiry while the guest still
+    holds its local claim) must persist counted guest tries in SQLite so 6 + 1 compiles count as 7, never 13."""
+    host, guest, _client, _token = _room_pair(
+        tmp_path, kind, [("func_a", 10, 0, "open"), ("func_b", 12, 0, "open")],
+        host_cap=20, monkeypatch=monkeypatch,
+    )
+    if kind == "fork":
+        monkeypatch.setattr(guest.forks, "brief", lambda fn, agent, header: f"## {header}: {fn['name']}")
+
+    guest_agent, _ = guest.local_agent("claude-1")
+    guest.claim(guest_agent, "game", "func_a")
+    # 6 compiles before host restart (mix of errors, non-improving, and one improving best at #3)
+    # Note: func_a has 10 instructions (stall_budget=3, compile_limit=6), so include improving tries along the way
+    # to test both improving and non-improving reports without hitting the per-claim _no_gain limit.
+    _stub_guest_local_compile(
+        kind, guest,
+        iter([None, None, 700, None, 650, None, None, 600, None]),
+        monkeypatch,
+    )
+    for i in range(1, 7):
+        res = guest.attempt(guest_agent, "func_a", f"int func_a(void) {{ return {i}; }}", "game")
+        assert "Not compiled:" not in res["text"]
+        guest.links["game"].flush_reports()
+        assert host.helper_attempts(host._function("func_a", "game")) == i
+        assert guest.helper_attempts(guest._function("func_a", "game")) == i
+
+    # Simulate a full host restart: brand-new RomNetwork + Room + TestClient on the same SQLite DB
+    host2 = RomNetwork(tmp_path / "host" / "app.db", tmp_path / "host")
+    room2 = collab.Room(host2, "game")
+    host2.rooms["game"] = room2
+    client2 = TestClient(collab.host_app(host2, host2.rooms), base_url="https://abc.trycloudflare.com")
+    guest.links["game"].client = client2
+
+    # 7th compile (non-improving) after host restart -> MUST be 7, not 13!
+    res7 = guest.attempt(guest_agent, "func_a", "int func_a(void) { return 7; }", "game")
+    assert "Not compiled:" not in res7["text"]
+    guest.links["game"].flush_reports()
+    assert host2.helper_attempts(host2._function("func_a", "game")) == 7
+    assert guest.helper_attempts(guest._function("func_a", "game")) == 7
+
+    # 8th compile (improving best) after host restart -> MUST be 8, not 9 or 14!
+    res8 = guest.attempt(guest_agent, "func_a", "int func_a(void) { return 8; }", "game")
+    assert "Not compiled:" not in res8["text"]
+    guest.links["game"].flush_reports()
+    assert host2.helper_attempts(host2._function("func_a", "game")) == 8
+    assert guest.helper_attempts(guest._function("func_a", "game")) == 8
+
+    # Now expire the host's claim while guest still holds its local claim, then guest re-claims and compiles again
+    with host2.store.tx() as db:
+        db.execute("UPDATE claims SET expires_at=0 WHERE function_id=?", (_fid(host2, "func_a"),))
+        host2._expire_claims(db)
+    assert host2.store.one("SELECT 1 FROM claims WHERE function_id=?", _fid(host2, "func_a")) is None
+
+    # Guest re-claims on host (host creates a new claim event) while guest keeps its same local claim_id
+    guest.claim(guest_agent, "game", "func_a")
+    guest.attempt(guest_agent, "func_a", "int func_a(void) { return 9; }", "game")
+    guest.links["game"].flush_reports()
+    assert host2.helper_attempts(host2._function("func_a", "game")) == 9
+    assert guest.helper_attempts(guest._function("func_a", "game")) == 9
+
+    # Release must keep the count at exactly 9 (stub restore attempt only during release)
+    orig_fork_attempt = guest.forks.attempt
+    if kind == "fork":
+        monkeypatch.setattr(guest.forks, "attempt", lambda *a, **kw: {"score": 600, "matched": False})
+    guest.release(guest_agent, "func_a", "done", "game")
+    if kind == "fork":
+        monkeypatch.setattr(guest.forks, "attempt", orig_fork_attempt)
+    assert host2.helper_attempts(host2._function("func_a", "game")) == 9
+
+    # A separate second claim on func_a by the same guest gets a fresh claim_id and counts new tries cleanly
+    guest.claim(guest_agent, "game", "func_a")
+    _stub_guest_local_compile(kind, guest, iter([None, None]), monkeypatch)
+    guest.attempt(guest_agent, "func_a", "int func_a(void) { return 10; }", "game")
+    guest.attempt(guest_agent, "func_a", "int func_a(void) { return 11; }", "game")
+    guest.links["game"].flush_reports()
+    assert host2.helper_attempts(host2._function("func_a", "game")) == 11
+    assert guest.helper_attempts(guest._function("func_a", "game")) == 11
+    if kind == "fork":
+        monkeypatch.setattr(guest.forks, "attempt", lambda *a, **kw: {"score": 600, "matched": False})
+    guest.release(guest_agent, "func_a", "second claim done", "game")
+    assert host2.helper_attempts(host2._function("func_a", "game")) == 11
+    guest.links["game"].stop()
+
+
+@pytest.mark.parametrize("kind", ["rom", "fork"])
+def test_room_guest_unclaimed_compiles_count_and_enforce_limit(tmp_path, kind, monkeypatch):
+    """Finding #2: calling compile_and_diff on a room guest without calling claim_function first must count every
+    compile on both guest and host and stop at max_attempts instead of allowing endless failing compiles."""
+    host, guest, _client, _token = _room_pair(
+        tmp_path, kind, [("func_a", 10, 0, "open"), ("func_b", 12, 0, "open")],
+        host_cap=3, monkeypatch=monkeypatch,
+    )
+    guest.links["game"].sync()
+    assert guest.links["game"].max_attempts == 3
+
+    guest_agent, _ = guest.local_agent("claude-1")
+    _stub_guest_local_compile(kind, guest, iter([None] * 10), monkeypatch)
+
+    # Never call guest.claim(): compile directly 3 times, verify immediate local + host counting, then 4th refused!
+    for i in range(1, 4):
+        res = guest.attempt(guest_agent, "func_a", f"int func_a(void) {{ return {i}; }}", "game")
+        assert res["score"] is None and not res["matched"]
+        assert "Not compiled:" not in res["text"]
+        assert guest.helper_attempts(guest._function("func_a", "game")) == i
+        guest.links["game"].flush_reports()
+        assert host.helper_attempts(host._function("func_a", "game")) == i
+
+    # 4th compile is refused on the guest immediately (at 3/3)
+    refused = guest.attempt(guest_agent, "func_a", "int func_a(void) { return 4; }", "game")
+    assert refused["score"] is None and "reached the project's limit of 3 helper attempts" in refused["text"]
+    assert host.helper_attempts(host._function("func_a", "game")) == 3
+
+    # Releasing drops the guest's local claim cleanly even though the host never held a claim, and preserves 3/3
+    said = guest.release_function(guest_agent, "func_a", "hit limit without claiming", "game")
+    assert said.startswith("Released func_a")
+    assert _held(guest, guest_agent) is None
+    assert host.helper_attempts(host._function("func_a", "game")) == 3
+    assert guest.helper_attempts(guest._function("func_a", "game")) == 3
+
+    # A second helper on the guest cannot compile func_a unclaimed either — limit still holds after release!
+    guest_agent2, _ = guest.local_agent("claude-2")
+    refused2 = guest.attempt(guest_agent2, "func_a", "int func_a(void) { return 5; }", "game")
+    assert refused2["score"] is None and "reached the project's limit of 3 helper attempts" in refused2["text"]
+    assert host.helper_attempts(host._function("func_a", "game")) == 3
+    guest.links["game"].stop()
+
+
+@pytest.mark.parametrize("kind", ["rom", "fork"])
+def test_room_state_omits_attempts_without_limit_and_sends_incremental_deltas(tmp_path, kind, monkeypatch):
+    """Finding #3: /collab/state omits helper_attempts when neither host nor guest has a limit; when a limit is
+    active (host max_attempts > 0 or guest lim=1), it sends the snapshot once and only incremental deltas on
+    subsequent polls, with clean recovery on host restart."""
+    fns = [(f"fn_{i}", 10, i + 1, "open") for i in range(10)]
+    host, guest, client, token = _room_pair(tmp_path, kind, fns, host_cap=0, guest_cap=0, monkeypatch=monkeypatch)
+    headers = {"authorization": f"Bearer {token}"}
+
+    # 1. Neither host nor guest has a limit -> no helper_attempts, no delta, no cursor, and _helper_attempts not called
+    called = []
+    orig_snapshot = host.rooms["game"]._helper_attempts
+    monkeypatch.setattr(host.rooms["game"], "_helper_attempts",
+                        lambda **kw: (called.append(1), orig_snapshot(**kw))[1])
+    st0 = client.get("/collab/state?room=game&fresh=1", headers=headers).json()
+    assert st0["max_attempts"] == 0
+    assert "helper_attempts" not in st0
+    assert "helper_attempts_delta" not in st0
+    assert "attempts_cursor" not in st0
+    assert not called
+
+    # 2. Guest sets a local limit (lim=1) -> Link.sync() requests snapshot once, then incremental deltas only!
+    guest.set_max_attempts("game", 20)
+    st1 = client.get("/collab/state?room=game&fresh=1&lim=1", headers=headers).json()
+    assert len(called) == 1
+    assert st1["helper_attempts"] == {f"fn_{i}": i + 1 for i in range(10)}
+    cursor1 = st1["attempts_cursor"]
+    assert cursor1
+
+    # Next poll with unchanged counts sends neither full map nor delta (and does not rebuild snapshot)
+    st2 = client.get(f"/collab/state?room=game&e={st1['e']}&lim=1&ac={cursor1}", headers=headers).json()
+    assert len(called) == 1
+    assert "helper_attempts" not in st2
+    assert "helper_attempts_delta" not in st2
+    assert st2["attempts_cursor"] == cursor1
+
+    # One function gets a new helper try (including unsaved in-memory try) -> delta contains ONLY that function!
+    host_helper, _ = host.local_agent("host-helper-1")
+    _record_tries(host, host_helper, "fn_3", [500, 600])  # 600 stays in Store.unsaved
+    assert host.store.unsaved
+    st3 = client.get(f"/collab/state?room=game&e={st2['e']}&lim=1&ac={cursor1}", headers=headers).json()
+    assert len(called) == 1
+    assert "helper_attempts" not in st3
+    assert st3["helper_attempts_delta"] == {"fn_3": 6}
+    cursor3 = st3["attempts_cursor"]
+    assert cursor3 != cursor1
+
+    # An exempt try on fn_4 must NOT show up in helper_attempts_delta
+    host_you, _ = host.local_agent("you")
+    _record_tries(host, host_you, "fn_4", [900])
+    st4 = client.get(f"/collab/state?room=game&e={st3['e']}&lim=1&ac={cursor3}", headers=headers).json()
+    assert "helper_attempts" not in st4 and "helper_attempts_delta" not in st4
+
+    # Matching fn_2 sends a 0 removal delta for fn_2 only
+    with host.store.tx() as db:
+        db.execute("UPDATE functions SET status='matched', matched_source='int fn_2(){}' WHERE name='fn_2'")
+    st5 = client.get(f"/collab/state?room=game&e={st4['e']}&lim=1&ac={st4['attempts_cursor']}", headers=headers).json()
+    assert "helper_attempts" not in st5
+    assert st5["helper_attempts_delta"] == {"fn_2": 0}
+
+    # Verify Link.sync() applies initial snapshot and incremental deltas end-to-end
+    guest.links["game"].sync()
+    assert guest.links["game"].host_attempts["fn_3"] == 6
+    assert "fn_2" not in guest.links["game"].host_attempts
+    assert guest.links["game"].host_attempts["fn_0"] == 1
+    _record_tries(host, host_helper, "fn_7", [400])
+    guest.links["game"].sync()
+    assert guest.links["game"].host_attempts["fn_7"] == 9
+    assert guest.links["game"].host_attempts["fn_3"] == 6
+
+    # Turning the limit on at the host (with guest local cap cleared) activates sync seamlessly
+    guest.set_max_attempts("game", 0)
+    guest.links["game"].sync()  # neither side has a limit -> cleared
+    assert guest.links["game"].host_attempts == {}
+    assert guest.links["game"]._attempts_cursor is None
+
+    host.set_max_attempts("game", 15)
+    guest.links["game"].sync()  # host cap active -> guest fetches full snapshot once
+    assert guest.links["game"].max_attempts == 15
+    assert guest.links["game"].host_attempts["fn_7"] == 9
+    assert guest.links["game"]._attempts_cursor is not None
+
+    # After host restart (new epoch), a guest passing its old cursor receives a fresh snapshot
+    host2 = RomNetwork(tmp_path / "host" / "app.db", tmp_path / "host")
+    host2.rooms["game"] = collab.Room(host2, "game")
+    client2 = TestClient(collab.host_app(host2, host2.rooms), base_url="https://abc.trycloudflare.com")
+    st_restart = client2.get(
+        f"/collab/state?room=game&e={st5['e']}&ac={guest.links['game']._attempts_cursor}", headers=headers,
+    ).json()
+    assert "helper_attempts" in st_restart
+    assert st_restart["helper_attempts"]["fn_7"] == 9
+    assert st_restart["attempts_cursor"] != guest.links["game"]._attempts_cursor
+    guest.links["game"].stop()
+
+
+def test_local_helper_attempts_map_scans_unsaved_once_instead_of_per_row(tmp_path, monkeypatch):
+    """Finding #4: _local_helper_attempts_map reads store.unsaved_counts() once up front (O(N + M)) rather than
+    calling store.counted() per row (O(N * M)), while staying exact with unsaved tries and exempt tries."""
+    fns = [(f"fn_{i}", 10, i % 5, "open") for i in range(60)]
+    net, _ = _project(tmp_path, "rom", fns, max_attempts=0)
+    helper, _ = net.local_agent("helper-1")
+    you, _ = net.local_agent("you")
+    # Seed saved bests first, then add non-improving tries so all 3 stay in Store.unsaved simultaneously.
+    _record_tries(net, helper, "fn_0", [500])
+    _record_tries(net, you, "fn_1", [500])
+    _record_tries(net, helper, "fn_0", [600, 700])
+    _record_tries(net, you, "fn_1", [600])
+    assert len(net.store.unsaved) == 3
+
+    counted_calls = 0
+    unsaved_calls = 0
+    orig_counted = net.store.counted
+    orig_unsaved = net.store.unsaved_counts
+
+    def spy_counted(row):
+        nonlocal counted_calls
+        counted_calls += 1
+        return orig_counted(row)
+
+    def spy_unsaved():
+        nonlocal unsaved_calls
+        unsaved_calls += 1
+        return orig_unsaved()
+
+    monkeypatch.setattr(net.store, "counted", spy_counted)
+    monkeypatch.setattr(net.store, "unsaved_counts", spy_unsaved)
+
+    rows = net.store.all("SELECT id, name, attempts FROM functions ORDER BY id")
+    counts = net._local_helper_attempts_map(rows)
+    assert counted_calls == 0
+    assert unsaved_calls == 1
+    by_name = {r["name"]: counts[r["id"]] for r in rows}
+    assert by_name["fn_0"] == 3  # 0 initial + 3 helper tries (2 in memory)
+    assert by_name["fn_1"] == 1  # 1 initial + 2 exempt 'you' tries (excluded)
+    assert by_name["fn_2"] == 2
+    assert by_name["fn_5"] == 0
+
+
+

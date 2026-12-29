@@ -3676,9 +3676,20 @@ class ForkEngine:
         it builds (twins' tries come unclaimed: a 30-minute claim each kept agents off them, then counted as given up).
         `comment`: (polishing) the comment right above the definition goes into the file, in place of the file's.
         `record`: False when restoring the best version on release so it doesn't spend another helper attempt."""
+        link_before = self.net.links.get(slug) if record else None
+        fn_before = self._fn(slug, function) if link_before is not None else None
+        created_session = (
+            self.net._begin_room_claim_session(link_before, fn_before, agent)
+            if (link_before is not None and fn_before is not None and keep and quiet is None)
+            else False
+        )
         held = None if keep else self._hold_for_try(slug, function, agent)
         try:
             res = self._attempt(agent, slug, function, source, keep, prelude, quiet, comment, record=record)
+        except BaseException:
+            if created_session and fn_before is not None:
+                self.net._discard_empty_room_session(link_before, fn_before, agent)
+            raise
         finally:
             if held is not None:
                 with self.net.store.tx() as db:
@@ -3690,7 +3701,7 @@ class ForkEngine:
         name = fn["name"]
         if res["matched"]:  # the host builds it in its own tree, against its own copy, and commits it for everyone
             if hasattr(link, "clear_claim_count"):
-                link.clear_claim_count(name)
+                link.clear_claim_count(name, agent.id)
             try:
                 verdict = link.attempt(agent, name, source)
             except NetworkError as e:
@@ -3703,15 +3714,17 @@ class ForkEngine:
                 res["text"] += ("\n⚠️ The room's host could not confirm this match in its tree (score "
                                 f"{verdict.get('score')}): it may have changed since; this copy follows the host's.")
         else:
-            compiles = self.net._room_claim_compiles(fn, agent)
+            compiles, claim_id = self.net._room_claim_report(link, fn, agent)
+            if created_session and compiles == 0:
+                self.net._discard_empty_room_session(link, fn, agent)
             if res["score"] is not None and (fn["best_score"] is None or res["score"] <= fn["best_score"]):
                 if hasattr(link, "report_best"):
-                    link.report_best(agent, name, source, res["score"], compiles=compiles)
+                    link.report_best(agent, name, source, res["score"], compiles=compiles, claim_id=claim_id)
                 else:
                     threading.Thread(target=self._report_best, args=(link, agent, name, source, res["score"]),
                                      daemon=True).start()
             elif compiles > 0 and hasattr(link, "report_tries"):
-                link.report_tries(agent, name, compiles)
+                link.report_tries(agent, name, compiles, claim_id=claim_id)
         return res
 
     def _hold_for_try(self, slug: str, function: str, agent: Agent) -> int | None:

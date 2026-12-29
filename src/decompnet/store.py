@@ -92,6 +92,13 @@ CREATE TABLE IF NOT EXISTS waits(
 CREATE TABLE IF NOT EXISTS twin_misses(
   function_id INTEGER NOT NULL, source_hash TEXT NOT NULL, project_id INTEGER, at REAL, why TEXT,
   PRIMARY KEY(function_id, source_hash));
+-- a room guest's counted compiles per claim (app/engine/rooms.py): persisted so host restarts and
+-- expired-then-reclaimed host leases never double-count cumulative guest reports
+CREATE TABLE IF NOT EXISTS room_tries(
+  function_id INTEGER NOT NULL, agent_id INTEGER NOT NULL, claim_id TEXT NOT NULL,
+  credited INTEGER NOT NULL DEFAULT 0, best_recorded INTEGER NOT NULL DEFAULT 0,
+  reported INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY(function_id, agent_id, claim_id));
 """
 
 # Columns added after the first release; applied in place to existing databases.

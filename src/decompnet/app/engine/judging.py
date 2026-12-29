@@ -203,15 +203,22 @@ class JudgeMixin:
         if (fork := self.fork_slug(project)):
             return self.forks.attempt(agent, fork, function, source)
         link = self._link(project)
-        before = self._function(function, project)["best_score"] if link else None
-        res = super().attempt(agent, function, source, project)
+        fn_before = self._function(function, project) if link else None
+        before = fn_before["best_score"] if fn_before is not None else None
+        created_session = self._begin_room_claim_session(link, fn_before, agent) if link is not None else False
+        try:
+            res = super().attempt(agent, function, source, project)
+        except BaseException:
+            if created_session and fn_before is not None:
+                self._discard_empty_room_session(link, fn_before, agent)
+            raise
         if link is None:
             return res
         fn = self._function(function, project)
         name = fn["name"]
         if res["matched"]:
             if hasattr(link, "clear_claim_count"):
-                link.clear_claim_count(name)
+                link.clear_claim_count(name, agent.id)
             verdict = link.attempt(agent, name, source)
             if not verdict.get("matched"):
                 res["text"] += ("\n⚠️ The room's host could not confirm this match on their copy (score "
@@ -219,15 +226,17 @@ class JudgeMixin:
             else:
                 res["text"] += "\nShared with the room: the host confirmed the match."
         else:
-            compiles = self._room_claim_compiles(fn, agent)
+            compiles, claim_id = self._room_claim_report(link, fn, agent)
+            if created_session and compiles == 0:
+                self._discard_empty_room_session(link, fn, agent)
             if res["score"] is not None and (before is None or res["score"] < before):
                 if hasattr(link, "report_best"):
-                    link.report_best(agent, name, source, res["score"], compiles=compiles)
+                    link.report_best(agent, name, source, res["score"], compiles=compiles, claim_id=claim_id)
                 else:
                     threading.Thread(target=lambda: self._report(link, agent, name, source, res["score"]),
                                      daemon=True).start()
             elif compiles > 0 and hasattr(link, "report_tries"):
-                link.report_tries(agent, name, compiles)
+                link.report_tries(agent, name, compiles, claim_id=claim_id)
         return res
 
     def _over_compile_limit(self, agent: Agent, function: str, project: str | None) -> str | None:
@@ -271,29 +280,53 @@ class JudgeMixin:
             pass
 
     def apply_reported_best(self, slug: str, name: str, score: int, source: str, agent: Agent,
-                            compiles: int = 0) -> None:
+                            compiles: int = 0, claim_id: str = "") -> None:
         """Host side: a room member's better attempt, as they report it (their own compile scored it)."""
         fn = self._function(name, slug)
         if fn["status"] != "open" or score <= 0 or (fn["best_score"] is not None and score >= fn["best_score"]):
             return
         self._record(fn, agent, score, source, self._context(fn["project_id"], fn["unit"])["version"], via="room")
-        if compiles > 0 and not is_limit_exempt(agent):
-            with self.store.tx() as db:
-                slot = self._room_claim_slot(db, fn, agent, renew=False, allow_expired=True)
-                if slot is not None:
-                    key, since = slot
-                    credited = self._room_tries.get(key, 0)
-                    if credited > 0:
-                        target = max(self._room_reported.get(key, 0), compiles)
-                        self._room_reported[key] = target
-                        recorded = db.execute(
-                            "SELECT COUNT(*) AS n FROM attempts WHERE function_id=? AND agent_id=? AND created_at >= ?",
-                            (fn["id"], agent.id, since),
-                        ).fetchone()["n"]
-                        excess = min(credited, recorded + credited - target)
-                        if excess > 0:
-                            db.execute("UPDATE functions SET attempts=MAX(0, attempts-?) WHERE id=?", (excess, fn["id"]))
-                            self._room_tries[key] = credited - excess
+        if is_limit_exempt(agent):
+            return
+        now = time.time()
+        with self.store.tx() as db:
+            key = self._resolve_room_try_key(db, fn, agent, claim_id, renew=False, allow_expired=True)
+            if key is None:
+                return
+            row = db.execute(
+                "SELECT credited, best_recorded, reported, closed FROM room_tries "
+                "WHERE function_id=? AND agent_id=? AND claim_id=?",
+                (fn["id"], agent.id, key),
+            ).fetchone()
+            credited = row["credited"] if row is not None else 0
+            best_recorded = row["best_recorded"] if row is not None else 0
+            if row is None and not key.startswith("c:"):
+                # Pre-existing best attempts on this host claim slot (e.g. a legacy guest before room_tries):
+                # the count already includes the attempt we just inserted above.
+                since = self._host_claim_since(db, fn, agent, key)
+                if since is not None:
+                    best_recorded = db.execute(
+                        "SELECT COUNT(*) AS n FROM attempts "
+                        "WHERE function_id=? AND agent_id=? AND created_at >= ?",
+                        (fn["id"], agent.id, since),
+                    ).fetchone()["n"]
+                else:
+                    best_recorded = 1
+            else:
+                best_recorded += 1
+            prev_reported = row["reported"] if row is not None else 0
+            closed = row["closed"] if row is not None else 0
+            target = max(prev_reported, compiles) if compiles > 0 else max(prev_reported, credited + best_recorded)
+            excess = min(credited, max(0, credited + best_recorded - target))
+            if excess > 0:
+                db.execute("UPDATE functions SET attempts=MAX(0, attempts-?) WHERE id=?", (excess, fn["id"]))
+                credited -= excess
+            db.execute(
+                "INSERT OR REPLACE INTO room_tries"
+                "(function_id, agent_id, claim_id, credited, best_recorded, reported, closed, updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (fn["id"], agent.id, key, credited, best_recorded, target, closed, now),
+            )
 
     def release(self, agent: Agent, function: str, notes: str, project: str | None = None, not_c: bool = False) -> str:
         if (fork := self.fork_slug(project)):

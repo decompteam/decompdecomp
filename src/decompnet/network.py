@@ -915,7 +915,8 @@ class Network:
     def _local_helper_attempts_map(self, rows, cap: int = 0) -> dict[int, int]:
         """Function id -> local helper attempts for `rows`. When `cap > 0`, skips the attempts table for rows
         whose total attempts are already below `cap`."""
-        totals = {r["id"]: self.store.counted(r)["attempts"] for r in rows}
+        unsaved = self.store.unsaved_counts()
+        totals = {r["id"]: (r["attempts"] or 0) + unsaved.get(r["id"], (0,))[0] for r in rows}
         check = [fid for fid, n in totals.items() if n > 0 and (not cap or n >= cap)]
         if not check:
             return totals
@@ -1791,8 +1792,8 @@ class Network:
         with self.store.tx() as db:
             self.store.save_tries()  # (function ids are reused: a later project must not get this one's)
             ids = [r["id"] for r in db.execute("SELECT id FROM functions WHERE project_id=?", (proj["id"],))]
-            # compiler_tests too: function ids are reused, so a later project would show this one's comparison
-            for table in ("claims", "attempts", "compiler_tests"):
+            # compiler_tests and room_tries too: function ids are reused, so a later project would inherit this one's
+            for table in ("claims", "attempts", "compiler_tests", "room_tries"):
                 db.executemany(f"DELETE FROM {table} WHERE function_id=?", [(i,) for i in ids])
             for table in ("notes", "events", "context_versions", "functions", "symbols", "twin_misses"):
                 db.execute(f"DELETE FROM {table} WHERE project_id=?", (proj["id"],))

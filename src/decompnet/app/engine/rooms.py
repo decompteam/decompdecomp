@@ -8,10 +8,13 @@ import json
 import re
 import secrets
 import time
+from contextlib import nullcontext
 
 from ...consoles import ROM, Console
 from ...network import Agent, NetworkError, _min_cap, is_limit_exempt, max_attempts_of
 from ...rom.symbols import AUTO_NAME, Symbol
+
+_ROOM_CLAIM_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
 
 
 class RoomMixin:
@@ -88,9 +91,70 @@ class RoomMixin:
                 slug = p["slug"] if p is not None else None
         return self.links.get(slug) if slug else None
 
+    def _max_attempt_id(self) -> int:
+        saved = self.store.one("SELECT COALESCE(MAX(id), 0) AS m FROM attempts")["m"]
+        unsaved = self.store.unsaved[-1][0] if self.store.unsaved else 0
+        return max(saved, unsaved)
+
+    def _claim_start_attempt_id(self, fn_id: int, agent_id: int, claimed_at: float) -> int:
+        row = self.store.one(
+            "SELECT COALESCE(MAX(id), 0) AS m FROM attempts "
+            "WHERE function_id=? AND agent_id=? AND created_at < ?",
+            fn_id, agent_id, claimed_at, tries=True,
+        )
+        return row["m"] if row is not None else 0
+
+    @staticmethod
+    def _link_attempts_view(link) -> tuple[dict[str, int] | None, bool]:
+        if hasattr(link, "host_attempts_snapshot"):
+            return link.host_attempts_snapshot()
+        host_attempts = getattr(link, "host_attempts", None)
+        has_room = (getattr(link, "_attempts_cursor", None) is not None
+                    or getattr(link, "_attempts_sig", None) is not None)
+        return (dict(host_attempts) if isinstance(host_attempts, dict) else host_attempts), has_room
+
+    def _begin_room_claim_session(self, link, fn, agent: Agent) -> bool:
+        """Guest side: ensure `link` has an anchored claim session for `fn` before compiling, so unclaimed
+        compile_and_diff / try_recipes calls count immediately in helper_attempts and send a stable claim_id."""
+        if (link is None or fn is None or fn["status"] != "open" or is_limit_exempt(agent)
+                or not hasattr(link, "begin_claim_session")):
+            return False
+        name = fn["name"]
+        existing = link.claim_session(name) if hasattr(link, "claim_session") else None
+        if existing is not None and existing["agent_id"] == agent.id:
+            return False
+        local_now = self._local_helper_attempts(fn)
+        host_attempts, has_room = self._link_attempts_view(link)
+        host_base = (host_attempts.get(name, 0)
+                     if host_attempts is not None and (name in host_attempts or has_room)
+                     else local_now)
+        _, created = link.begin_claim_session(
+            name, agent.id,
+            host_base=host_base,
+            local_base=local_now,
+            start_attempt_id=self._max_attempt_id(),
+        )
+        return created
+
+    def _discard_empty_room_session(self, link, fn, agent: Agent) -> None:
+        """Drop a speculatively created unclaimed room session when the compile didn't acquire a local claim."""
+        if link is None or fn is None or not hasattr(link, "clear_claim_count"):
+            return
+        if not self.store.one("SELECT 1 FROM claims WHERE function_id=? AND agent_id=?", fn["id"], agent.id):
+            link.clear_claim_count(fn["name"], agent.id)
+
+    def _room_session_for(self, link, name: str):
+        if hasattr(link, "claim_session"):
+            return link.claim_session(name)
+        claim_base = getattr(link, "claim_base", None)
+        base = claim_base(name) if claim_base else None
+        if base is None:
+            return None
+        return {"host_base": base[0], "local_base": base[1], "agent_id": None, "claim_id": ""}
+
     def helper_attempts(self, fn, *, proj=None, include_room: bool = True) -> int:
         """Helper attempts on `fn` that count toward max_attempts: on a room guest, reflects the host's synced
-        count plus any local helper compiles since a claim began."""
+        count plus any local helper compiles in an active claim (claimed or auto-claimed on compile)."""
         link = self._room_link_for(fn, proj) if include_room else None
         if link is None:
             return self._local_helper_attempts(fn)
@@ -98,16 +162,33 @@ class RoomMixin:
         if name is None:
             row = self.store.one("SELECT name FROM functions WHERE id=?", fn["id"])
             name = row["name"] if row is not None else None
-        host_attempts = getattr(link, "host_attempts", None)
-        has_room_counts = getattr(link, "_attempts_sig", None) is not None
-        claim_base = getattr(link, "claim_base", None)
-        base = claim_base(name) if (claim_base and name) else None
-        if base is not None:
+        host_attempts, has_room_counts = self._link_attempts_view(link)
+        session = self._room_session_for(link, name) if name else None
+        if session is not None:
             local = self._local_helper_attempts(fn)
-            host_at_claim, local_at_claim = base
-            claim_total = host_at_claim + max(0, local - local_at_claim)
+            claim_total = session["host_base"] + max(0, local - session["local_base"])
             host_known = host_attempts.get(name, 0) if host_attempts else 0
             return max(host_known, claim_total)
+        if name:
+            claim = self.store.one("SELECT agent_id, claimed_at FROM claims WHERE function_id=?", fn["id"])
+            if claim is not None and not is_limit_exempt(self._agent_name(claim["agent_id"])):
+                st = self.stall_status(fn["id"], claim["agent_id"])
+                if st["compiles"] > 0:
+                    local = self._local_helper_attempts(fn)
+                    host_known = host_attempts.get(name, 0) if host_attempts else 0
+                    base = (host_known
+                            if host_attempts is not None and (name in host_attempts or has_room_counts)
+                            else max(0, local - st["compiles"]))
+                    if hasattr(link, "begin_claim_session"):
+                        link.begin_claim_session(
+                            name, claim["agent_id"],
+                            host_base=base,
+                            local_base=max(0, local - st["compiles"]),
+                            start_attempt_id=self._claim_start_attempt_id(
+                                fn["id"], claim["agent_id"], claim["claimed_at"] or 0.0
+                            ),
+                        )
+                    return max(host_known, base + st["compiles"])
         if host_attempts is not None and name and (name in host_attempts or has_room_counts):
             return host_attempts.get(name, 0)
         return self._local_helper_attempts(fn)
@@ -121,9 +202,7 @@ class RoomMixin:
         link = self._room_link_for(rows[0], proj)
         if link is None:
             return self._local_helper_attempts_map(rows, cap)
-        host_attempts = getattr(link, "host_attempts", None)
-        has_room_counts = getattr(link, "_attempts_sig", None) is not None
-        claim_base = getattr(link, "claim_base", None)
+        host_attempts, has_room_counts = self._link_attempts_view(link)
         missing_names = [r["id"] for r in rows if "name" not in r.keys()]
         id_to_name: dict[int, str] = {}
         if missing_names:
@@ -133,14 +212,33 @@ class RoomMixin:
             ):
                 id_to_name[r["id"]] = r["name"]
         names = {r["id"]: (r["name"] if "name" in r.keys() else id_to_name.get(r["id"], "")) for r in rows}
+        pid = proj["id"] if proj is not None else (rows[0]["project_id"] if "project_id" in rows[0].keys() else None)
+        if pid is None:
+            p = self.store.one("SELECT project_id FROM functions WHERE id=?", rows[0]["id"])
+            pid = p["project_id"] if p is not None else None
+        local_claims: dict[int, object] = {}
+        if pid is not None:
+            for c in self.store.all(
+                "SELECT c.function_id, c.agent_id, c.claimed_at, a.name AS agent "
+                "FROM claims c JOIN functions f ON f.id=c.function_id JOIN agents a ON a.id=c.agent_id "
+                "WHERE f.project_id=?",
+                pid,
+            ):
+                if not is_limit_exempt(c["agent"]):
+                    local_claims[c["function_id"]] = c
         claimed_rows = []
         fallback_rows = []
         bases: dict[int, tuple[int, int]] = {}
+        unanchored: dict[int, object] = {}
         for r in rows:
-            name = names[r["id"]]
-            base = claim_base(name) if (claim_base and name) else None
-            if base is not None:
-                bases[r["id"]] = base
+            fid = r["id"]
+            name = names[fid]
+            session = self._room_session_for(link, name) if name else None
+            if session is not None:
+                bases[fid] = (session["host_base"], session["local_base"])
+                claimed_rows.append(r)
+            elif fid in local_claims:
+                unanchored[fid] = local_claims[fid]
                 claimed_rows.append(r)
             elif host_attempts is None or (name not in host_attempts and not has_room_counts):
                 fallback_rows.append(r)
@@ -156,50 +254,103 @@ class RoomMixin:
                 claim_total = host_at_claim + max(0, local_claimed[fid] - local_at_claim)
                 host_known = host_attempts.get(name, 0) if host_attempts else 0
                 out[fid] = max(host_known, claim_total)
+            elif fid in unanchored:
+                c = unanchored[fid]
+                st = self.stall_status(fid, c["agent_id"])
+                host_known = host_attempts.get(name, 0) if host_attempts else 0
+                if st["compiles"] > 0:
+                    base = (host_known
+                            if host_attempts is not None and (name in host_attempts or has_room_counts)
+                            else max(0, local_claimed[fid] - st["compiles"]))
+                    if name and hasattr(link, "begin_claim_session"):
+                        link.begin_claim_session(
+                            name, c["agent_id"],
+                            host_base=base,
+                            local_base=max(0, local_claimed[fid] - st["compiles"]),
+                            start_attempt_id=self._claim_start_attempt_id(fid, c["agent_id"], c["claimed_at"] or 0.0),
+                        )
+                    out[fid] = max(host_known, base + st["compiles"])
+                elif host_attempts is not None and name and (name in host_attempts or has_room_counts):
+                    out[fid] = host_known
+                else:
+                    out[fid] = local_claimed[fid]
             elif host_attempts is not None and name and (name in host_attempts or has_room_counts):
                 out[fid] = host_attempts.get(name, 0)
             else:
                 out[fid] = local_fallback[fid]
         return out
 
-    def _room_claim_compiles(self, fn, agent: Agent) -> int:
-        """Non-exempt compiles recorded locally on `agent`'s current claim of `fn` (including unsaved tries)."""
+    def _apply_room_release_host_fallback(self, link, fn, agent: Agent, known: int) -> None:
+        if hasattr(link, "host_attempts"):
+            with getattr(link, "_meta_lock", nullcontext()):
+                link.host_attempts[fn["name"]] = max(link.host_attempts.get(fn["name"], 0), known)
+        if hasattr(link, "clear_claim_count"):
+            link.clear_claim_count(fn["name"], agent.id)
+
+    def _room_claim_report(self, link, fn, agent: Agent) -> tuple[int, str]:
+        """Guest side: (non-exempt compiles in `agent`'s current claim of `fn`, stable claim_id).
+        Uses the session's monotonic start_attempt_id when available so back-to-back claims inside the same
+        coarse clock tick never bleed into each other."""
         if is_limit_exempt(agent):
-            return 0
+            return 0, ""
+        name = fn["name"]
+        session = link.claim_session(name) if (link is not None and hasattr(link, "claim_session")) else None
+        if session is not None and session["agent_id"] == agent.id:
+            compiles = self.store.one(
+                "SELECT COUNT(*) AS n FROM attempts WHERE function_id=? AND agent_id=? AND id > ?",
+                fn["id"], agent.id, session["start_attempt_id"], tries=True,
+            )["n"]
+            return compiles, session["claim_id"]
         st = self.stall_status(fn["id"], agent.id)
-        return st["compiles"] if st["claimed_at"] is not None else 0
+        if st["claimed_at"] is None:
+            return 0, ""
+        compiles = st["compiles"]
+        if link is not None and hasattr(link, "begin_claim_session"):
+            local_now = self._local_helper_attempts(fn)
+            host_attempts, has_room = self._link_attempts_view(link)
+            host_base = (host_attempts.get(name, 0)
+                         if host_attempts is not None and (name in host_attempts or has_room)
+                         else max(0, local_now - compiles))
+            session, _ = link.begin_claim_session(
+                name, agent.id,
+                host_base=host_base,
+                local_base=max(0, local_now - compiles),
+                start_attempt_id=self._claim_start_attempt_id(fn["id"], agent.id, st["claimed_at"]),
+            )
+            return compiles, session["claim_id"]
+        return compiles, ""
 
     def room_release(self, link, agent: Agent, fn, notes: str = "", not_c: bool = False) -> None:
         """Guest side: flush any queued compile reports, release `fn` on the host with this claim's compile count
-        so none are lost on release/stop/pause, and refresh local room tracking."""
+        and claim_id so none are lost on release/stop/pause, and refresh local room tracking."""
         if hasattr(link, "flush_reports"):
             link.flush_reports()
-        compiles = self._room_claim_compiles(fn, agent)
+        compiles, claim_id = self._room_claim_report(link, fn, agent)
         known = self.helper_attempts(fn)
         try:
             if hasattr(link, "release"):
-                link.release(agent, fn["name"], notes=notes, not_c=not_c, compiles=compiles)
+                link.release(agent, fn["name"], notes=notes, not_c=not_c, compiles=compiles, claim_id=claim_id)
             else:
-                link.call("/collab/release", agent, function=fn["name"], notes=notes, not_c=not_c, compiles=compiles)
+                link.call("/collab/release", agent, function=fn["name"], notes=notes, not_c=not_c,
+                          compiles=compiles, claim_id=claim_id)
         except NetworkError as e:
-            # If the host lease already expired, /collab/release still credited `compiles` before net.release failed;
-            # let the caller drop its stale local mirror claim instead of wedging the helper on it.
+            # If the host lease already expired (or the guest compiled without claiming on the host first),
+            # /collab/release still credited `compiles` before net.release failed; let the caller drop its local
+            # claim instead of wedging the helper on it.
             if "don't hold a claim" not in str(e):
                 raise
-            if hasattr(link, "host_attempts"):
-                link.host_attempts[fn["name"]] = max(link.host_attempts.get(fn["name"], 0), known)
+            self._apply_room_release_host_fallback(link, fn, agent, known)
+            return
         if hasattr(link, "clear_claim_count"):
-            link.clear_claim_count(fn["name"])
+            link.clear_claim_count(fn["name"], agent.id)
 
-    def _room_claim_slot(self, db, fn, agent: Agent, *, renew: bool, allow_expired: bool):
-        """Host side: (slot_key, since) for `agent`'s active claim on `fn` (renewing its lease when `renew`), or
-        for its most recent expired claim when `allow_expired` and no release/match followed it. Returns None if
-        the agent never claimed `fn` or already released/matched it."""
-        now = time.time()
-        claim = db.execute("SELECT claimed_at, expires_at FROM claims WHERE function_id=? AND agent_id=?",
+    def _host_claim_slot(self, db, fn, agent: Agent, *, allow_expired: bool) -> str | None:
+        """Host side: stable SQLite key for `agent`'s active claim on `fn`, or its most recent expired claim when
+        `allow_expired` and no release/match followed it (fallback for legacy guests that omit claim_id)."""
+        claim = db.execute("SELECT claimed_at FROM claims WHERE function_id=? AND agent_id=?",
                            (fn["id"], agent.id)).fetchone()
         claim_ev = db.execute(
-            "SELECT id, created_at FROM events WHERE project_id=? AND agent_id=? AND kind='claim' AND detail=? "
+            "SELECT id FROM events WHERE project_id=? AND agent_id=? AND kind='claim' AND detail=? "
             "ORDER BY id DESC LIMIT 1",
             (fn["project_id"], agent.id, fn["name"]),
         ).fetchone()
@@ -211,28 +362,39 @@ class RoomMixin:
                 (fn["project_id"], agent.id, fn["name"], claim_ev["id"]),
             ).fetchone()
             if ended is None:
-                open_ev = ("active", claim_ev)
+                open_ev = ("active", claim_ev["id"])
             elif ended["kind"] == "expired":
-                open_ev = ("expired", claim_ev)
+                open_ev = ("expired", claim_ev["id"])
         if claim is not None:
-            if renew:
-                db.execute(
-                    "UPDATE claims SET expires_at=MAX(COALESCE(expires_at, 0), ?) "
-                    "WHERE function_id=? AND agent_id=?",
-                    (now + self.claim_ttl, fn["id"], agent.id),
-                )
-            since = claim["claimed_at"] or 0.0
             if open_ev is not None and open_ev[0] == "active":
-                return (fn["id"], agent.id, ("ev", open_ev[1]["id"])), min(since, open_ev[1]["created_at"] or since)
-            return (fn["id"], agent.id, ("ts", since)), since
+                return f"ev:{open_ev[1]}"
+            return f"ts:{claim['claimed_at'] or 0.0:.6f}"
         if allow_expired and open_ev is not None and open_ev[0] == "expired":
-            return (fn["id"], agent.id, ("ev", open_ev[1]["id"])), (open_ev[1]["created_at"] or 0.0)
+            return f"ev:{open_ev[1]}"
         return None
 
-    def record_room_tries(self, slug: str, name: str, agent: Agent, reported: int, *, renew: bool = False) -> int | None:
+    def _resolve_room_try_key(self, db, fn, agent: Agent, claim_id: str, *,
+                              renew: bool, allow_expired: bool) -> str | None:
+        """Host side: renew any active host lease for `(fn, agent)` when `renew`, and return the persistent
+        `room_tries.claim_id` key. A guest-supplied `claim_id` works across host restarts, expired-then-reclaimed
+        leases, and unclaimed compile_and_diff runs; older guests fall back to the host's claim slot."""
+        now = time.time()
+        if renew:
+            db.execute(
+                "UPDATE claims SET expires_at=MAX(COALESCE(expires_at, 0), ?) "
+                "WHERE function_id=? AND agent_id=?",
+                (now + self.claim_ttl, fn["id"], agent.id),
+            )
+        if claim_id and _ROOM_CLAIM_ID.match(claim_id):
+            return f"c:{claim_id}"
+        return self._host_claim_slot(db, fn, agent, allow_expired=allow_expired)
+
+    def record_room_tries(self, slug: str, name: str, agent: Agent, reported: int, *,
+                          renew: bool = False, claim_id: str = "", close: bool = False) -> int | None:
         """Host side: idempotently count a room guest's local helper compiles (live or on release) that didn't
-        already reach the host via /collab/best, and optionally renew the host claim lease so long sessions keep
-        their hold and never lose their try count."""
+        already reach the host via /collab/best, persisted in room_tries so host restarts and expired-then-reclaimed
+        leases never double-count. Also renews any active host claim lease when `renew` and closes the claim_id on
+        release so replayed reports can't inflate the count."""
         try:
             fn = self._function(name, slug)
         except NetworkError:
@@ -240,27 +402,80 @@ class RoomMixin:
         if fn["status"] != "open":
             return self.helper_attempts(fn)
         exempt = is_limit_exempt(agent)
-        if not renew and (exempt or reported <= 0):
+        if not renew and not close and (exempt or reported <= 0):
             return self.helper_attempts(fn)
         now = time.time()
         with self.store.tx() as db:
             self.store.save_tries()
-            slot = self._room_claim_slot(db, fn, agent, renew=renew, allow_expired=True)
-            if slot is not None and not exempt and reported > 0:
-                key, since = slot
-                recorded = db.execute(
-                    "SELECT COUNT(*) AS n FROM attempts WHERE function_id=? AND agent_id=? AND created_at >= ?",
-                    (fn["id"], agent.id, since),
-                ).fetchone()["n"]
-                credited = self._room_tries.get(key, 0)
-                if reported > self._room_reported.get(key, 0):
-                    self._room_reported[key] = reported
-                missing = reported - (recorded + credited)
-                if missing > 0:
-                    db.execute("UPDATE functions SET attempts=attempts+?, last_checked=COALESCE(last_checked, ?) "
-                               "WHERE id=?", (missing, now, fn["id"]))
-                    self._room_tries[key] = credited + missing
+            key = self._resolve_room_try_key(db, fn, agent, claim_id, renew=renew, allow_expired=True)
+            if key is not None and not exempt and (reported > 0 or close):
+                row = db.execute(
+                    "SELECT credited, best_recorded, reported, closed FROM room_tries "
+                    "WHERE function_id=? AND agent_id=? AND claim_id=?",
+                    (fn["id"], agent.id, key),
+                ).fetchone()
+                if row is None or not row["closed"]:
+                    credited = row["credited"] if row is not None else 0
+                    best_recorded = row["best_recorded"] if row is not None else 0
+                    prev_reported = row["reported"] if row is not None else 0
+                    new_reported = max(prev_reported, max(0, reported))
+                    # When a legacy guest omits claim_id and has no room_tries row yet (or sent /collab/best
+                    # without compiles before /collab/tries), count its attempts recorded on this host claim slot
+                    # so those best rows aren't counted a second time.
+                    if not key.startswith("c:") and best_recorded == 0:
+                        since = self._host_claim_since(db, fn, agent, key)
+                        if since is not None:
+                            best_recorded = db.execute(
+                                "SELECT COUNT(*) AS n FROM attempts "
+                                "WHERE function_id=? AND agent_id=? AND created_at >= ?",
+                                (fn["id"], agent.id, since),
+                            ).fetchone()["n"]
+                    missing = max(0, new_reported - (credited + best_recorded))
+                    if missing > 0:
+                        db.execute("UPDATE functions SET attempts=attempts+?, last_checked=COALESCE(last_checked, ?) "
+                                   "WHERE id=?", (missing, now, fn["id"]))
+                        credited += missing
+                    if credited > 0 or best_recorded > 0 or new_reported > 0 or close:
+                        db.execute(
+                            "INSERT OR REPLACE INTO room_tries"
+                            "(function_id, agent_id, claim_id, credited, best_recorded, reported, closed, updated_at) "
+                            "VALUES(?,?,?,?,?,?,?,?)",
+                            (fn["id"], agent.id, key, credited, best_recorded, new_reported, int(bool(close)), now),
+                        )
+                if close and key.startswith("c:"):
+                    # Also close any matching active/expired host claim slot so a later legacy report without
+                    # claim_id can't double-credit tries already counted under `c:<claim_id>`.
+                    host_key = self._host_claim_slot(db, fn, agent, allow_expired=True)
+                    if host_key is not None:
+                        db.execute(
+                            "INSERT INTO room_tries(function_id, agent_id, claim_id, closed, updated_at) "
+                            "VALUES(?,?,?,1,?) "
+                            "ON CONFLICT(function_id, agent_id, claim_id) DO UPDATE SET closed=1, updated_at=excluded.updated_at",
+                            (fn["id"], agent.id, host_key, now),
+                        )
         return self.helper_attempts(self._function(name, slug))
+
+    @staticmethod
+    def _host_claim_since(db, fn, agent: Agent, key: str) -> float | None:
+        if key.startswith("ev:"):
+            try:
+                ev_id = int(key[3:])
+            except ValueError:
+                return None
+            row = db.execute("SELECT created_at FROM events WHERE id=?", (ev_id,)).fetchone()
+            claim = db.execute("SELECT claimed_at FROM claims WHERE function_id=? AND agent_id=?",
+                               (fn["id"], agent.id)).fetchone()
+            ev_t = row["created_at"] if row is not None and row["created_at"] is not None else None
+            cl_t = claim["claimed_at"] if claim is not None and claim["claimed_at"] is not None else None
+            if ev_t is not None and cl_t is not None:
+                return min(ev_t, cl_t)
+            return ev_t if ev_t is not None else cl_t
+        if key.startswith("ts:"):
+            try:
+                return float(key[3:])
+            except ValueError:
+                return None
+        return None
 
     def _remote_agent(self, name: str) -> int:
         label = "@" + name
