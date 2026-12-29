@@ -1186,6 +1186,7 @@ function renderShowcasePanel(info) {
     const parts = [];
     if (info.last_published_at) parts.push(`<span>Last published ${esc(info.last_published_at)}</span>`);
     else if (info.showcase_configured) parts.push(`<span>Ready to publish progress.</span>`);
+    if (info.card_markdown) parts.push(`<span>Saved README.md embeds your showcase progress card.</span>`);
     const link = _safeShowcaseHref(info.project_url);
     if (link) parts.push(`<a class="link" href="${esc(link)}" target="_blank" rel="noopener noreferrer">View on showcase ↗</a>`);
     $("showcaseStatus").innerHTML = parts.join("");

@@ -18,7 +18,7 @@ from starlette.responses import JSONResponse, Response
 from ... import consoles, hostenv, toolchains
 from ...forks.project import SCOPES
 from ...network import NetworkError
-from .. import deep_permuter, saves, site_config
+from .. import deep_permuter, save_readme, saves, site_config
 from ..engine import parse_ranges
 from . import App
 
@@ -359,6 +359,7 @@ def register(app: App) -> None:
         })
         raw_token = sc.get("token") if isinstance(sc.get("token"), str) else ""
         sc_slug = str(sc.get("slug") or "")
+        card_md, badge_md = save_readme.showcase_markdown(cfg, proj["name"] or proj["slug"])
         return {
             "enabled": site_config.projects_enabled(),
             "site_origin": site_config.site_origin(),
@@ -386,6 +387,8 @@ def register(app: App) -> None:
             "include_models": bool(sc.get("include_models")),
             "last_published_at": str(sc.get("last_published_at") or ""),
             "project_url": str(sc.get("project_url") or ""),
+            "card_markdown": card_md,
+            "badge_markdown": badge_md,
         }
 
     def _record_showcase_publish(project_id: int, published_at: str, project_url: str) -> None:
@@ -486,6 +489,8 @@ def register(app: App) -> None:
                     sc["include_models"] = bool(data["include_models"])
                 cfg["showcase"] = sc
                 db.execute("UPDATE projects SET config=? WHERE id=?", (json.dumps(cfg), proj["id"]))
+            if "showcase_slug" in data:
+                saves.refresh_readme_if_present(net, slug)
             return _showcase_info(slug)
 
         try:

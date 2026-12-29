@@ -417,6 +417,8 @@ This is a saved decompilation project created with [decompdecomp](https://github
 AI agents were used during the decompilation; their C attempts were kept only when decompdecomp's byte-for-byte
 judge accepted them as matches.
 
+{save_readme.block('visuals', '')}
+
 ## Project details
 
 {save_readme.block('details', details)}
@@ -435,6 +437,7 @@ include/common.h      the shared header every function is compiled with (common_
 {MANIFEST}     the game's fingerprint (its SHA-1, never the game), the compiler and its flags, the
                       functions' layout and names, notes, instructions, which functions helpers take first, what agents
                       learned, who matched what
+{save_readme.SUMMARY}          compact aggregate progress statistics (no game data or code)
 README.md             this file
 ```
 
@@ -538,6 +541,8 @@ def _save_best(net, proj, folder: Path) -> dict:
 Saved by [decompdecomp](https://github.com/decompteam/decompdecomp). Each file in `best/` is the closest C an agent wrote
 for a function of the game that doesn't match byte for byte yet: its comment says how close,
 who wrote it and which source file it belongs in. They compile, but they're not the original's code.
+
+{save_readme.block('visuals', '')}
 
 The matched functions aren't here: they're in the project's own source files (and its git history), where every
 match was judged byte for byte. No game data is in this folder.
@@ -655,6 +660,29 @@ def project_repo_url(net, proj) -> str | None:
         return detect_git_remote(Path(proj["root"]))
     except (NetworkError, OSError):
         return None
+
+
+def refresh_readme_if_present(net, slug: str) -> bool:
+    """Refresh an already-saved progress README (e.g. after linking or unlinking a showcase slug)."""
+    proj = net.store.one("SELECT * FROM projects WHERE slug=?", slug)
+    if proj is None:
+        return False
+    folder = save_folder(net, slug)
+    readme_path = folder / "README.md"
+    if not readme_path.exists() or readme_path.is_symlink() or readme_path.is_dir():
+        return False
+    try:
+        chosen = bool(net.cfg(proj).get("progress_folder") or net.cfg(proj).get("save_folder"))
+        _check_progress_folder(folder, chosen=chosen)
+        best_count = net.store.one(
+            "SELECT COUNT(*) AS n FROM functions WHERE project_id=? AND status='open' AND size > 0 "
+            "AND best_source IS NOT NULL AND best_score IS NOT NULL",
+            proj["id"],
+        )["n"]
+        save_readme.update(net, proj, folder, readme_path.read_text(encoding="utf-8"), int(best_count))
+        return True
+    except (NetworkError, OSError):
+        return False
 
 
 def build_showcase_snapshot(net, proj, *, include_models: bool = False) -> dict:
