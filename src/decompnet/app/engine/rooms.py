@@ -5,6 +5,7 @@ the host, and the host's events (matches, notes, the header, the layout) arrive 
 from __future__ import annotations
 
 import json
+import logging
 import re
 import secrets
 import time
@@ -20,7 +21,7 @@ class RoomMixin:
     def link_project(self, slug: str, info: dict, client=None, start: bool = True, *, sync: bool = True):
         from ..collab import Link
 
-        proj = self._project(slug) if sync else self._project(slug, sync=False)
+        proj = self._project(slug, sync=sync)
         cfg = json.loads(proj["config"])  # a copy of its own: changed below
         old_link = cfg.get("link") or {}
         same_room = old_link.get("room") == info.get("room") and (
@@ -43,7 +44,10 @@ class RoomMixin:
         for p in self.store.all("SELECT slug, config FROM projects"):
             info = json.loads(p["config"]).get("link")
             if info and p["slug"] not in self.links:
-                self.link_project(p["slug"], info, sync=False)
+                try:
+                    self.link_project(p["slug"], info, sync=False)
+                except Exception:  # (a locked database, say) the rooms after it still link
+                    logging.getLogger("decompdecomp").exception("could not reconnect %s to its room", p["slug"])
 
     def unlink(self, slug: str) -> None:
         link = self.links.pop(slug, None)

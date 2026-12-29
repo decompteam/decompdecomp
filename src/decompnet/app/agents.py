@@ -395,8 +395,7 @@ class Session:
                 "slug": self.slug, "agent": self.agent_name, "model": self.model, "state": self.state, "why": self.why,
                 "todo": self.todo, "until": self.until, "stopped_by": self.stopped_by,
                 "last_message": self.last_message, "runs": self.runs, "restarts": self.restarts, "error": self.error,
-                "started_at": self.started_at, "usd": round(self.usd, 4), "tokens": self.tokens,
-                "feed": feed}
+                "started_at": self.started_at, "usd": round(self.usd, 4), "tokens": self.tokens, "feed": feed}
 
 
 def spin_advice(recent: list[dict]) -> dict[tuple[str, str], str]:
@@ -827,9 +826,6 @@ class Manager:
         and they carry on when it starts again). Its function is free at once, not when its thread notices (an API
         helper waits on its model meanwhile, and its claim showed up as a "connected agent")."""
         by = BY_QUIT if sid is None else by
-        if sid is None:
-            with self._lock:
-                self._down = True
         for s in list(self.sessions.values()):
             if sid not in (None, s.id):
                 continue
@@ -1358,17 +1354,25 @@ class Manager:
                        f"matched{spent}")
         self._save(s)
 
-    def prompt(self, s: Session) -> str:
+    def prompt(self, s: Session, *, guides: bool = True) -> str:
         text = self._prompt(s)
-        # the know-how every session reads first, given up front (saves each session its first tool calls)
-        ov = self.net.overview(s.slug)  # (only its platform's parts: tools.for_platform)
-        text += "\nKnow-how you'd otherwise read with guide() (more topics: guide()):\n\n" + tools.up_front(
-            ov.get("platform") or "", ov.get("kind") or "", ov["compiler"]["toolchain"])
+        if guides:
+            # the know-how every session reads first, given up front (saves each session its first tool calls)
+            ov = self.net.overview(s.slug)  # (only its platform's parts: tools.for_platform)
+            text += "\nKnow-how you'd otherwise read with guide() (more topics: guide()):\n\n" + tools.up_front(
+                ov.get("platform") or "", ov.get("kind") or "", ov["compiler"]["toolchain"])
+        else:
+            from types import SimpleNamespace
+
+            from .tool_policy import visible
+            text = text.replace("guides are below", "guides are left out, to fit this model's context")
+            if visible(self.net, s.slug, ["guide"], SimpleNamespace(name=s.agent_name)):
+                text += "\n(Up-front guides omitted to fit this model's context; call guide() when you need a topic.)\n"
         if (known := self.net.knowledge.for_prompt(s.slug)):
             text += f"\n{known}\n"
         if (wish := self.net.instructions(s.slug)):
             text += f"\nThe user's instructions for this project (they come first):\n{wish}\n"
-        if (order := self.net.claim_order(s.slug)):
+        if s.options.get("task") != "readable" and (order := self.net.claim_order(s.slug)):  # (claim_readable has its own)
             text += (f"\nThe project's owner chose the order helpers take functions in: {network.CLAIM_ORDERS[order]}. "
                      "claim_function without a function follows it; one you name still comes.\n")
         if (cap := self.net.max_attempts(s.slug)):
@@ -1387,7 +1391,7 @@ class Manager:
         def offers(fork: bool, console, **kw) -> set[str]:
             """The tools this helper gets: its console's, less those Agents & models turned off, so the prompt
             never points it at a tool its calls would be refused."""
-            return set(visible(self.net, s.slug, tools.tool_names(fork, console, **kw),
+            return set(visible(self.net, s.slug, tools.tool_names(fork, console, task="work", **kw),
                                SimpleNamespace(name=s.agent_name)))
         ov = self.net.overview(s.slug)
         count = s.options.get("per_session", PER_SESSION)
