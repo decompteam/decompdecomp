@@ -55,8 +55,9 @@ def test_an_old_prompt_calling_an_unoffered_tool_gets_a_sentence(tmp_path):
 
 
 def test_a_rom_engine_that_can_join_offers_it_to_rom_consoles(monkeypatch):
-    """#192 adds ROM joins in the engine, not on Console: once its join_functions handler exists (and FORK_ONLY no
-    longer hides the tool), every ROM console gets it. Project mode still asks the console: PC joins, GameCube not."""
+    """ROM joins are the engine's, not on Console (none yet: ROADMAP.md): once its join_functions handler exists (and
+    FORK_ONLY no longer hides the tool), every ROM console gets it. Project mode still asks the console: PC joins,
+    GameCube not."""
     monkeypatch.setattr(tools, "FORK_ONLY", tools.FORK_ONLY - {"join_functions"})
     monkeypatch.setattr(tools.RomNetwork, "join_functions", lambda *args, **kwargs: "", raising=False)
     for platform in ("n64", "ps2", "gba"):
@@ -66,8 +67,8 @@ def test_a_rom_engine_that_can_join_offers_it_to_rom_consoles(monkeypatch):
 
 
 def test_the_rom_prompt_names_joins_only_when_the_engine_has_them(tmp_path, monkeypatch):
-    """A ROM prompt follows the same gate as its tool list: no join_functions before #192, and the join guidance
-    once the engine has it."""
+    """A ROM prompt follows the same gate as its tool list: no join_functions while the engine can't join, and the
+    join guidance once it has it."""
     net = RomNetwork(tmp_path / "app.db", tmp_path / "ws")
     manager = agents.Manager(net, tmp_path, "http://127.0.0.1:1/mcp")
     session = agents.Session("1", "claude", "claude-1", "rom", "claude-1", {})
@@ -80,7 +81,7 @@ def test_the_rom_prompt_names_joins_only_when_the_engine_has_them(tmp_path, monk
 
 
 def test_a_rom_project_without_engine_joins_names_the_engine(tmp_path, monkeypatch):
-    """The refusal follows the same gate: ROM joins are the engine's (#192), not a console's, so say so."""
+    """The refusal follows the same gate: ROM joins are the engine's, not a console's, so say so."""
     monkeypatch.setattr(tools, "FORK_ONLY", tools.FORK_ONLY - {"join_functions"})
     net = RomNetwork(tmp_path / "app.db", tmp_path / "ws")
     with net.store.tx() as db:
