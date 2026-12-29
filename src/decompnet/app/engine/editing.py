@@ -219,6 +219,7 @@ class EditMixin:
             return super().rename_symbol(agent, project, old, new, message)
         link = self._link(project)
         if link is not None:
+            link.flush_reports()
             text = link.call("/collab/rename", agent, old=old, new=new, message=message)
             if text.startswith("✅"):
                 link.sync()

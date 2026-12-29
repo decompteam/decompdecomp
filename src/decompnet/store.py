@@ -99,6 +99,19 @@ CREATE TABLE IF NOT EXISTS room_tries(
   credited INTEGER NOT NULL DEFAULT 0, best_recorded INTEGER NOT NULL DEFAULT 0,
   reported INTEGER NOT NULL DEFAULT 0, closed INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL DEFAULT 0,
   PRIMARY KEY(function_id, agent_id, claim_id));
+-- a room guest's active claim session per function (app/engine/rooms.py): keyed by function_id and persisted
+-- so mid-claim renames and guest app restarts (manual MCP claims) keep the same claim_id and starting counts
+CREATE TABLE IF NOT EXISTS room_claim_sessions(
+  function_id INTEGER PRIMARY KEY, agent_id INTEGER NOT NULL,
+  room TEXT NOT NULL DEFAULT '', member TEXT NOT NULL DEFAULT '',
+  claim_id TEXT NOT NULL, host_base INTEGER NOT NULL DEFAULT 0,
+  local_base INTEGER NOT NULL DEFAULT 0, start_attempt_id INTEGER NOT NULL DEFAULT 0,
+  updated_at REAL NOT NULL DEFAULT 0);
+CREATE TRIGGER IF NOT EXISTS room_claim_sessions_after_claim_delete
+AFTER DELETE ON claims
+BEGIN
+  DELETE FROM room_claim_sessions WHERE function_id=OLD.function_id;
+END;
 """
 
 # Columns added after the first release; applied in place to existing databases.

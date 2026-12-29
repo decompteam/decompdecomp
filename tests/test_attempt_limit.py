@@ -916,23 +916,27 @@ def test_room_guest_compiles_renew_host_lease_and_survive_lease_expiry(tmp_path,
     assert guest.helper_attempts(guest._function("func_a", "game")) == 3
 
     # Releasing must NOT double-count the 3 tries that already reached the host
+    _, claim1_id = guest._room_claim_report(guest.links["game"], guest._function("func_a", "game"), guest_agent)
+    assert claim1_id
     if kind == "fork":
         monkeypatch.setattr(guest.forks, "attempt", lambda *a, **kw: {"score": 500, "matched": False})
     guest.release(guest_agent, "func_a", "done", "game")
     assert host.helper_attempts(host._function("func_a", "game")) == 3
 
-    # Anti-abuse: reporting tries after release or on an unclaimed function adds 0 on host
+    # Anti-abuse: reporting tries without a claim_id, or replaying a closed claim_id after release, adds 0 on host
     r_after = client.post("/collab/tries?room=game", headers=headers,
-                          json={"agent": "claude-1", "function": "func_a", "compiles": 9})
+                          json={"agent": "claude-1", "function": "func_a", "compiles": 9, "claim_id": claim1_id})
     assert r_after.status_code == 200 and host.helper_attempts(host._function("func_a", "game")) == 3
-    r_unclaimed = client.post("/collab/tries?room=game", headers=headers,
-                              json={"agent": "claude-1", "function": "func_b", "compiles": 9})
-    assert r_unclaimed.status_code == 200 and host.helper_attempts(host._function("func_b", "game")) == 0
+    r_no_id = client.post("/collab/tries?room=game", headers=headers,
+                          json={"agent": "claude-1", "function": "func_b", "compiles": 9})
+    assert r_no_id.status_code == 200 and host.helper_attempts(host._function("func_b", "game")) == 0
 
     # Lease expiry fallback: guest claims func_b, makes 4 local compiles without live reports, host expires claim
     guest2, _ = guest.local_agent("claude-2")
     guest.claim(guest2, "game", "func_b")
     _record_tries(guest, guest2, "func_b", [800, 850, 900, None])
+    _, claim2_id = guest._room_claim_report(guest.links["game"], guest._function("func_b", "game"), guest2)
+    assert claim2_id
     with host.store.tx() as db:
         db.execute("UPDATE claims SET expires_at=0 WHERE function_id=?", (_fid(host, "func_b"),))
         host._expire_claims(db)
@@ -944,34 +948,46 @@ def test_room_guest_compiles_renew_host_lease_and_survive_lease_expiry(tmp_path,
     assert _held(guest, guest2) is None
     assert host.helper_attempts(host._function("func_b", "game")) == 4
 
-    # Re-sending the same expired-claim tries does NOT double-count
+    # Re-sending the same closed claim_id after release does NOT double-count
     r_dup = client.post("/collab/tries?room=game", headers=headers,
-                        json={"agent": "claude-2", "function": "func_b", "compiles": 4})
+                        json={"agent": "claude-2", "function": "func_b", "compiles": 4, "claim_id": claim2_id})
     assert r_dup.status_code == 200 and host.helper_attempts(host._function("func_b", "game")) == 4
 
     # Out-of-order /collab/tries(compiles=2) arriving before /collab/best(compiles=1) counts 2, not 3
     guest3, _ = guest.local_agent("claude-3")
     guest.claim(guest3, "game", "func_a")
+    _, claim3_id = guest._room_claim_report(guest.links["game"], guest._function("func_a", "game"), guest3)
+    assert claim3_id
     r_t = client.post("/collab/tries?room=game", headers=headers,
-                      json={"agent": "claude-3", "function": "func_a", "compiles": 2})
+                      json={"agent": "claude-3", "function": "func_a", "compiles": 2, "claim_id": claim3_id})
     assert r_t.status_code == 200 and host.helper_attempts(host._function("func_a", "game")) == 5
     r_b = client.post(
         "/collab/best?room=game", headers=headers,
-        json={"agent": "claude-3", "function": "func_a", "score": 300, "source": "int func_a(void) { return 3; }", "compiles": 1},
+        json={"agent": "claude-3", "function": "func_a", "score": 300, "source": "int func_a(void) { return 3; }",
+              "compiles": 1, "claim_id": claim3_id},
     )
     assert r_b.status_code == 200 and host.helper_attempts(host._function("func_a", "game")) == 5
+    r_rel3 = client.post(
+        "/collab/release?room=game", headers=headers,
+        json={"agent": "claude-3", "function": "func_a", "notes": "done", "compiles": 2, "claim_id": claim3_id},
+    )
+    assert r_rel3.status_code == 200 and host.helper_attempts(host._function("func_a", "game")) == 5
 
-    # Backwards compatibility: older guest omitting `compiles` on /collab/best and /collab/release
+    # Real older guest (from before this PR): only sends /collab/best and /collab/release without compiles or claim_id;
+    # its improving bests still count through _record and release does not double-count.
+    r_old_claim = client.post("/collab/claim?room=game", headers=headers,
+                              json={"agent": "old-guest-1", "function": "func_a"})
+    assert r_old_claim.status_code == 200 and r_old_claim.json()["function"] == "func_a"
     r_old_best = client.post(
         "/collab/best?room=game", headers=headers,
-        json={"agent": "claude-3", "function": "func_a", "score": 200, "source": "int func_a(void) { return 4; }"},
+        json={"agent": "old-guest-1", "function": "func_a", "score": 200, "source": "int func_a(void) { return 4; }"},
     )
-    assert r_old_best.status_code == 200
+    assert r_old_best.status_code == 200 and host.helper_attempts(host._function("func_a", "game")) == 6
     r_old_rel = client.post(
         "/collab/release?room=game", headers=headers,
-        json={"agent": "claude-3", "function": "func_a", "notes": "old guest"},
+        json={"agent": "old-guest-1", "function": "func_a", "notes": "old guest"},
     )
-    assert r_old_rel.status_code == 200
+    assert r_old_rel.status_code == 200 and host.helper_attempts(host._function("func_a", "game")) == 6
     guest.links["game"].stop()
 
 
@@ -1349,6 +1365,186 @@ def test_local_helper_attempts_map_scans_unsaved_once_instead_of_per_row(tmp_pat
     assert by_name["fn_1"] == 1  # 1 initial + 2 exempt 'you' tries (excluded)
     assert by_name["fn_2"] == 2
     assert by_name["fn_5"] == 0
+
+
+@pytest.mark.parametrize("renamer", ["guest", "host"])
+@pytest.mark.parametrize("host_cap", [10, 20])
+def test_room_mid_claim_rename_does_not_double_count_guest_tries(tmp_path, renamer, host_cap, monkeypatch):
+    """Renaming a function mid-claim in ROM mode (whether initiated by the guest helper or on the host) must keep
+    the persisted claim session keyed by function_id so 5 compiles + rename + 1 compile counts as 6 (never refused
+    at 10/10 with limit 10, never saved as 10 or 11 on the host)."""
+    host, guest, _client, _token = _room_pair(
+        tmp_path, "rom",
+        [("func_80001000", 40, 0, "open"), ("func_80001100", 40, 0, "open")],
+        host_cap=host_cap, monkeypatch=monkeypatch,
+    )
+    for engine in (host, guest):
+        pid = engine.project_row("game")["id"]
+        with engine.store.tx() as db:
+            db.execute("INSERT INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)",
+                       (pid, "func_80001000", 0x80001000, 160, "func"))
+            db.execute("INSERT INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)",
+                       (pid, "func_80001100", 0x80001100, 160, "func"))
+
+    guest_agent, _ = guest.local_agent("claude-1")
+    guest.claim(guest_agent, "game", "func_80001000")
+    _stub_guest_local_compile(
+        "rom", guest,
+        iter([900, 950, None, 800, None, 750]),
+        monkeypatch,
+    )
+
+    for i in range(1, 6):
+        res = guest.attempt(guest_agent, "func_80001000", f"int func_80001000(void) {{ return {i}; }}", "game")
+        assert "Not compiled:" not in res["text"]
+        guest.links["game"].flush_reports()
+        assert host.helper_attempts(host._function("func_80001000", "game")) == i
+        assert guest.helper_attempts(guest._function("func_80001000", "game")) == i
+
+    # Rename the function mid-claim (either from the guest or directly on the host followed by sync)
+    if renamer == "guest":
+        said = guest.rename_symbol(guest_agent, "game", "func_80001000", "my_func")
+        assert said.startswith("✅")
+    else:
+        host_agent, _ = host.local_agent("host-helper-1")
+        said = host.rename_symbol(host_agent, "game", "func_80001000", "my_func")
+        assert said.startswith("✅")
+        guest.links["game"].sync()
+
+    # After rename, BOTH helper_attempts and helper_attempts_map MUST still show 5 (not 10!)
+    fn_guest = guest._function("my_func", "game")
+    assert guest.helper_attempts(fn_guest) == 5
+    assert guest.helper_attempts_map([fn_guest], host_cap)[fn_guest["id"]] == 5
+    assert host.helper_attempts(host._function("my_func", "game")) == 5
+
+    # 6th compile succeeds (not refused with 10/10 when host_cap=10) and counts as 6 on both sides (not 11!)
+    res6 = guest.attempt(guest_agent, "my_func", "int my_func(void) { return 6; }", "game")
+    assert "Not compiled:" not in res6["text"]
+    guest.links["game"].flush_reports()
+    assert guest.helper_attempts(guest._function("my_func", "game")) == 6
+    assert host.helper_attempts(host._function("my_func", "game")) == 6
+
+    # Releasing keeps the exact count of 6 on the host
+    rel = guest.release(guest_agent, "my_func", "done after rename", "game")
+    assert rel.startswith("Released my_func")
+    assert host.helper_attempts(host._function("my_func", "game")) == 6
+    assert guest.helper_attempts(guest._function("my_func", "game")) == 6
+    guest.links["game"].stop()
+
+
+def test_room_mid_claim_rename_then_immediate_release_keeps_exact_count(tmp_path, monkeypatch):
+    """5 compiles + rename + immediate release (no 6th compile) must save 5 on the host, never 10."""
+    host, guest, _client, _token = _room_pair(
+        tmp_path, "rom", [("func_80001000", 40, 0, "open")], host_cap=10, monkeypatch=monkeypatch,
+    )
+    for engine in (host, guest):
+        pid = engine.project_row("game")["id"]
+        with engine.store.tx() as db:
+            db.execute("INSERT INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)",
+                       (pid, "func_80001000", 0x80001000, 160, "func"))
+
+    guest_agent, _ = guest.local_agent("claude-1")
+    guest.claim(guest_agent, "game", "func_80001000")
+    _stub_guest_local_compile("rom", guest, iter([900, None, 850, None, 800]), monkeypatch)
+    for i in range(1, 6):
+        guest.attempt(guest_agent, "func_80001000", f"int func_80001000(void) {{ return {i}; }}", "game")
+    guest.links["game"].flush_reports()
+    assert host.helper_attempts(host._function("func_80001000", "game")) == 5
+
+    assert guest.rename_symbol(guest_agent, "game", "func_80001000", "renamed_fn").startswith("✅")
+    assert guest.release(guest_agent, "renamed_fn", "releasing right after rename", "game").startswith("Released")
+    assert host.helper_attempts(host._function("renamed_fn", "game")) == 5
+    guest.links["game"].stop()
+
+
+@pytest.mark.parametrize("kind", ["rom", "fork"])
+@pytest.mark.parametrize("host_cap", [10, 20])
+def test_room_guest_restart_preserves_manual_mcp_claim_session_without_double_counting(
+    tmp_path, kind, host_cap, monkeypatch,
+):
+    """When the guest app restarts while an outside agent (manual MCP) holds a claim, release_local_claims
+    keeps the manual MCP claim and its persisted room_claim_sessions row survives restart, so 5 compiles +
+    guest restart + 1 compile counts as 6 on both guest and host (never refused as 10/10, never counted as 11),
+    for both claimed and unclaimed-auto-claim sessions in ROM and project modes."""
+    host, guest, client, _token = _room_pair(
+        tmp_path, kind,
+        [("func_a", 40, 0, "open"), ("func_b", 40, 0, "open"), ("func_c", 40, 0, "open")],
+        host_cap=host_cap, monkeypatch=monkeypatch,
+    )
+    if kind == "fork":
+        monkeypatch.setattr(guest.forks, "brief", lambda fn, agent, header: f"## {header}: {fn['name']}")
+
+    # Register two manual MCP agents (origin='manual-mcp', kept across restart) and one local helper (released)
+    tok_a = guest.register_agent("manual-1", "you", origin="manual-mcp")
+    manual_a = guest.authenticate(tok_a)
+    tok_c = guest.register_agent("manual-2", "you", origin="manual-mcp")
+    manual_c = guest.authenticate(tok_c)
+    local_helper, _ = guest.local_agent("claude-1")
+
+    guest.claim(manual_a, "game", "func_a")
+    guest.claim(local_helper, "game", "func_b")
+    _stub_guest_local_compile(
+        kind, guest,
+        iter([900, None, 850, None, 800, 900, None, 850, None, 800]),
+        monkeypatch,
+    )
+
+    # 5 compiles on claimed func_a and 5 compiles on unclaimed-auto-claimed func_c before restart
+    for i in range(1, 6):
+        res_a = guest.attempt(manual_a, "func_a", f"int func_a(void) {{ return {i}; }}", "game")
+        assert "Not compiled:" not in res_a["text"]
+    for i in range(1, 6):
+        res_c = guest.attempt(manual_c, "func_c", f"int func_c(void) {{ return {i}; }}", "game")
+        assert "Not compiled:" not in res_c["text"]
+    guest.links["game"].flush_reports()
+    assert host.helper_attempts(host._function("func_a", "game")) == 5
+    assert host.helper_attempts(host._function("func_c", "game")) == 5
+
+    # Clean guest app shutdown (flushes unsaved tries and stops link)
+    guest.store.save_tries()
+    guest.links["game"].stop()
+
+    # Full guest app restart on the same SQLite DB
+    guest2 = RomNetwork(tmp_path / "guest" / "app.db", tmp_path / "guest")
+    freed = guest2.release_local_claims("the app restarted")
+    assert freed == ["func_b"]  # local helper claim released; manual MCP claims kept!
+    assert _held(guest2, manual_a) == "func_a"
+    assert _held(guest2, manual_c) == "func_c"
+
+    info = json.loads(guest2.project_row("game", sync=False)["config"])["link"]
+    guest2.link_project("game", info, client=client, start=False, sync=False)
+    guest2.links["game"].sync()
+
+    # Both helper_attempts and helper_attempts_map MUST still report 5 (not 10!)
+    fn_a2 = guest2._function("func_a", "game")
+    fn_c2 = guest2._function("func_c", "game")
+    assert guest2.helper_attempts(fn_a2) == 5
+    assert guest2.helper_attempts(fn_c2) == 5
+    counts_map = guest2.helper_attempts_map([fn_a2, fn_c2], host_cap)
+    assert counts_map[fn_a2["id"]] == 5 and counts_map[fn_c2["id"]] == 5
+
+    # 6th compile on both func_a and func_c succeeds (not refused at 10/10) and totals 6 on both sides (not 11!)
+    _stub_guest_local_compile(kind, guest2, iter([750, 750]), monkeypatch)
+    res_a6 = guest2.attempt(manual_a, "func_a", "int func_a(void) { return 6; }", "game")
+    res_c6 = guest2.attempt(manual_c, "func_c", "int func_c(void) { return 6; }", "game")
+    assert "Not compiled:" not in res_a6["text"]
+    assert "Not compiled:" not in res_c6["text"]
+    guest2.links["game"].flush_reports()
+    assert guest2.helper_attempts(guest2._function("func_a", "game")) == 6
+    assert host.helper_attempts(host._function("func_a", "game")) == 6
+    assert guest2.helper_attempts(guest2._function("func_c", "game")) == 6
+    assert host.helper_attempts(host._function("func_c", "game")) == 6
+
+    # Releasing both keeps 6 on host and removes the persisted sessions cleanly
+    if kind == "fork":
+        monkeypatch.setattr(guest2.forks, "attempt", lambda *a, **kw: {"score": 750, "matched": False})
+    assert guest2.release(manual_a, "func_a", "done after restart", "game").startswith("Released func_a")
+    assert guest2.release(manual_c, "func_c", "done after restart", "game").startswith("Released func_c")
+    assert host.helper_attempts(host._function("func_a", "game")) == 6
+    assert host.helper_attempts(host._function("func_c", "game")) == 6
+    assert guest2.store.one("SELECT COUNT(*) AS n FROM room_claim_sessions")["n"] == 0
+    guest2.links["game"].stop()
+
 
 
 

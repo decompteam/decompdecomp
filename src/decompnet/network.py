@@ -1792,8 +1792,9 @@ class Network:
         with self.store.tx() as db:
             self.store.save_tries()  # (function ids are reused: a later project must not get this one's)
             ids = [r["id"] for r in db.execute("SELECT id FROM functions WHERE project_id=?", (proj["id"],))]
-            # compiler_tests and room_tries too: function ids are reused, so a later project would inherit this one's
-            for table in ("claims", "attempts", "compiler_tests", "room_tries"):
+            # compiler_tests, room_tries and room_claim_sessions too: function ids are reused, so a later project
+            # would inherit this one's
+            for table in ("claims", "attempts", "compiler_tests", "room_tries", "room_claim_sessions"):
                 db.executemany(f"DELETE FROM {table} WHERE function_id=?", [(i,) for i in ids])
             for table in ("notes", "events", "context_versions", "functions", "symbols", "twin_misses"):
                 db.execute(f"DELETE FROM {table} WHERE project_id=?", (proj["id"],))

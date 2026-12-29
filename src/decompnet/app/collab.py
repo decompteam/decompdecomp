@@ -659,11 +659,8 @@ def host_app(net, rooms: dict[str, Room]) -> Starlette:
             raise NetworkError("say in notes why no C makes it: the next agents and the user read it")
         compiles = _compiles(d)
         claim_id = _claim_id(d)
-        if compiles > 0 or claim_id:
+        if claim_id:
             net.record_room_tries(room.slug, fn_name, agent, compiles, renew=False, claim_id=claim_id, close=True)
-        else:
-            # Legacy guest omitting claim_id and compiles: still close the active host claim slot on release.
-            net.record_room_tries(room.slug, fn_name, agent, 0, renew=False, close=True)
         text = net.release(agent, fn_name, notes, room.slug, not_c)
         out: dict = {"text": text, "max_attempts": max_attempts_of(room.cfg)}
         fn = net.store.one("SELECT id, name, attempts FROM functions WHERE project_id=? AND name=?",
@@ -908,7 +905,7 @@ class Link:
         self.max_attempts = 0  # host's per-function helper attempt cap (0 = none)
         self.host_attempts: dict[str, int] = {}  # open fn name -> host's helper attempt count
         self._attempts_cursor: str | None = None
-        self._claim_sessions: dict[str, dict] = {}  # fn -> {agent_id, claim_id, host_base, local_base, start_attempt_id}
+        self._claimed_attempts: dict[tuple[str, int], int] = {}  # (fn name, agent id) -> host attempts from /collab/claim
         self._meta_lock = threading.Lock()
         self._reports: queue.Queue = queue.Queue()
         self._report_thread: threading.Thread | None = None
@@ -999,9 +996,7 @@ class Link:
                                 self.host_attempts.pop(str(k), None)
                     if has_cursor:
                         self._attempts_cursor = str(said["attempts_cursor"] or "")
-                    elif "attempts_sig" in said:
-                        self._attempts_cursor = str(said["attempts_sig"] or "")
-            elif is_state and "attempts_sig" not in said:
+            elif is_state:
                 # Host omitted attempt counts on /collab/state because neither side has a limit active.
                 self._attempts_cursor = None
                 self.host_attempts = {}
@@ -1012,42 +1007,22 @@ class Link:
         with self._meta_lock:
             return dict(self.host_attempts), self._attempts_cursor is not None
 
-    def begin_claim_session(self, name: str, agent_id: int, *, host_base: int, local_base: int,
-                            start_attempt_id: int) -> tuple[dict, bool]:
+    def pop_claimed_attempts(self, name: str, agent_id: int) -> int | None:
         with self._meta_lock:
-            existing = self._claim_sessions.get(name)
-            if existing is not None and existing["agent_id"] == agent_id:
-                return dict(existing), False
-            session = {
-                "agent_id": agent_id,
-                "claim_id": secrets.token_hex(8),
-                "host_base": max(0, int(host_base)),
-                "local_base": max(0, int(local_base)),
-                "start_attempt_id": max(0, int(start_attempt_id)),
-            }
-            self._claim_sessions[name] = session
-            return dict(session), True
+            return self._claimed_attempts.pop((name, agent_id), None)
 
-    def claim_session(self, name: str) -> dict | None:
+    def note_host_attempts(self, name: str, count: int) -> None:
         with self._meta_lock:
-            session = self._claim_sessions.get(name)
-            return dict(session) if session is not None else None
+            self.host_attempts[name] = max(self.host_attempts.get(name, 0), max(0, int(count)))
 
-    def claim_base(self, name: str) -> tuple[int, int] | None:
-        session = self.claim_session(name)
-        return (session["host_base"], session["local_base"]) if session is not None else None
-
-    def clear_claim_count(self, name: str, agent_id: int | None = None) -> None:
+    def rename_host_attempts(self, moves: dict[str, str]) -> None:
+        if not moves:
+            return
         with self._meta_lock:
-            if agent_id is None or (self._claim_sessions.get(name) or {}).get("agent_id") == agent_id:
-                self._claim_sessions.pop(name, None)
-
-    def note_reported(self, name: str, claim_id: str, compiles: int, host_total: int) -> None:
-        with self._meta_lock:
-            self.host_attempts[name] = max(0, int(host_total))
-            session = self._claim_sessions.get(name)
-            if session is not None and session["claim_id"] == claim_id:
-                session["host_base"] = max(session["host_base"], max(0, int(host_total) - max(0, int(compiles))))
+            for old, new in moves.items():
+                if old != new and old in self.host_attempts:
+                    count = self.host_attempts.pop(old)
+                    self.host_attempts[new] = max(self.host_attempts.get(new, 0), count)
 
     def claim(self, agent: Agent, function: str | None, strategy: str) -> tuple[str | None, str]:
         """(the function the host handed out, or None; and then why: what the host says is left, "" from a host
@@ -1066,33 +1041,8 @@ class Link:
         fn_name = said["function"]
         self._apply_attempt_meta(fn_name, said)
         if fn_name and "attempts" in said and not is_limit_exempt(agent):
-            host_used = max(0, int(said["attempts"] or 0))
-            holding = False
-            try:
-                row = self.net._function(fn_name, self.slug)
-                local_now = self.net.helper_attempts(row, include_room=False)
-                holding = bool(self.net.store.one(
-                    "SELECT 1 FROM claims WHERE function_id=? AND agent_id=? AND expires_at>?",
-                    row["id"], agent.id, time.time(),
-                ))
-            except NetworkError:
-                local_now = 0
-            max_aid = self.net._max_attempt_id() if hasattr(self.net, "_max_attempt_id") else 0
             with self._meta_lock:
-                old = self._claim_sessions.get(fn_name)
-                if holding and old is not None and old["agent_id"] == agent.id:
-                    # Keep the same claim_id and start_attempt_id across renewals and host lease-expiry reclaims so
-                    # the host's persisted room_tries ledger never double-counts earlier compiles of this local claim.
-                    done = max(0, local_now - old["local_base"])
-                    old["host_base"] = max(old["host_base"], max(0, host_used - done))
-                else:
-                    self._claim_sessions[fn_name] = {
-                        "agent_id": agent.id,
-                        "claim_id": secrets.token_hex(8),
-                        "host_base": host_used,
-                        "local_base": local_now,
-                        "start_attempt_id": max_aid,
-                    }
+                self._claimed_attempts[(fn_name, agent.id)] = max(0, int(said["attempts"] or 0))
         return fn_name, ("" if fn_name else str(said.get("why") or ""))
 
     def attempt(self, agent: Agent, function: str, source: str) -> dict:
@@ -1143,25 +1093,27 @@ class Link:
                     return
                 kind = item[0]
                 if kind == "best":
-                    _, agent, name, source, score, compiles, claim_id = item
+                    _, agent, fn_id, name, source, score, compiles, claim_id = item
                     payload: dict = {"agent": agent.name, "function": name, "source": source, "score": score}
                     if compiles > 0:
                         payload["compiles"] = compiles
                     if claim_id:
                         payload["claim_id"] = claim_id
                     said = self._req("POST", "/collab/best", payload)
-                    self._apply_attempt_meta(name, said)
+                    row = self.net.store.one("SELECT name FROM functions WHERE id=?", fn_id)
+                    self._apply_attempt_meta(row["name"] if row is not None else name, said)
                     if claim_id and "attempts" in said and said["attempts"] is not None:
-                        self.note_reported(name, claim_id, compiles, int(said["attempts"] or 0))
+                        self.net._note_room_reported(fn_id, claim_id, compiles, int(said["attempts"] or 0))
                 elif kind == "tries":
-                    _, agent, name, compiles, claim_id = item
+                    _, agent, fn_id, name, compiles, claim_id = item
                     payload = {"agent": agent.name, "function": name, "compiles": compiles}
                     if claim_id:
                         payload["claim_id"] = claim_id
                     said = self._req("POST", "/collab/tries", payload)
-                    self._apply_attempt_meta(name, said)
+                    row = self.net.store.one("SELECT name FROM functions WHERE id=?", fn_id)
+                    self._apply_attempt_meta(row["name"] if row is not None else name, said)
                     if claim_id and "attempts" in said and said["attempts"] is not None:
-                        self.note_reported(name, claim_id, compiles, int(said["attempts"] or 0))
+                        self.net._note_room_reported(fn_id, claim_id, compiles, int(said["attempts"] or 0))
                 elif kind == "flush":
                     item[1].set()
             except NetworkError:
@@ -1171,12 +1123,12 @@ class Link:
             finally:
                 self._reports.task_done()
 
-    def report_best(self, agent: Agent, name: str, source: str, score: int,
+    def report_best(self, agent: Agent, fn_id: int, name: str, source: str, score: int,
                     compiles: int = 0, claim_id: str = "") -> None:
-        self._enqueue_report(("best", agent, name, source, score, compiles, claim_id))
+        self._enqueue_report(("best", agent, fn_id, name, source, score, compiles, claim_id))
 
-    def report_tries(self, agent: Agent, name: str, compiles: int, claim_id: str = "") -> None:
-        self._enqueue_report(("tries", agent, name, compiles, claim_id))
+    def report_tries(self, agent: Agent, fn_id: int, name: str, compiles: int, claim_id: str = "") -> None:
+        self._enqueue_report(("tries", agent, fn_id, name, compiles, claim_id))
 
     def flush_reports(self, timeout: float = 5.0) -> None:
         """Wait for queued compile reports to reach the host before releasing."""

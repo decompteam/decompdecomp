@@ -181,10 +181,8 @@ def _hold(net, agent, fn, function, slug):
             # short: a Deep permuter search holds its function past its deadline, and a batch's write would end that)
             db.execute('UPDATE claims SET expires_at=MAX(COALESCE(expires_at, 0), ?) WHERE function_id=?',
                        (now + net.claim_ttl, fn['id']))
-    if getattr(net, 'links', None):
-        link = net.links.get(slug)
-        if link is not None and hasattr(net, '_begin_room_claim_session'):
-            net._begin_room_claim_session(link, fn, agent)
+    if (link := net.links.get(slug)) is not None:
+        net._begin_room_claim_session(link, fn, agent)
     return None
 
 
@@ -192,13 +190,12 @@ def _count(net, agent, fn, source, score):
     """One batch that kept nothing counts as one compile of the claim: the current definition's score, never a best
     (a better recipe counts when it's applied, through the ordinary judge)."""
     net._record(fn, agent, score, source, 0, compiled=score is not None, best=False, via='try_recipes')
-    if getattr(net, 'links', None):
-        proj = net.store.one('SELECT slug FROM projects WHERE id=?', fn['project_id'])
-        link = net.links.get(proj['slug']) if proj is not None else None
-        if link is not None and hasattr(link, 'report_tries'):
-            compiles, claim_id = net._room_claim_report(link, fn, agent)
-            if compiles > 0:
-                link.report_tries(agent, fn['name'], compiles, claim_id=claim_id)
+    proj = net.store.one('SELECT slug FROM projects WHERE id=?', fn['project_id'])
+    link = net.links.get(proj['slug']) if proj is not None else None
+    if link is not None:
+        compiles, claim_id = net._room_claim_report(link, fn, agent)
+        if compiles > 0:
+            link.report_tries(agent, fn['id'], fn['name'], compiles, claim_id=claim_id)
 
 
 def _fresh_build(engine, proj, fp, unit):

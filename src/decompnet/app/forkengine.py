@@ -3650,6 +3650,7 @@ class ForkEngine:
         except NetworkError:  # the host has a newer tree (new files, a split): follow it, then claim here
             link.sync()
             fn = self.net.claim_row(agent, slug, name, strategy, check_limit=False)
+        self.net._anchor_room_claim(link, fn, agent)
         return self.brief(fn, agent, "CLAIMED")
 
     def get_function(self, agent: Agent | None, slug: str, function: str) -> str:
@@ -3700,8 +3701,7 @@ class ForkEngine:
         fn = self._fn(slug, function)
         name = fn["name"]
         if res["matched"]:  # the host builds it in its own tree, against its own copy, and commits it for everyone
-            if hasattr(link, "clear_claim_count"):
-                link.clear_claim_count(name, agent.id)
+            self.net._clear_room_claim_session(fn["id"], agent.id)
             try:
                 verdict = link.attempt(agent, name, source)
             except NetworkError as e:
@@ -3718,13 +3718,9 @@ class ForkEngine:
             if created_session and compiles == 0:
                 self.net._discard_empty_room_session(link, fn, agent)
             if res["score"] is not None and (fn["best_score"] is None or res["score"] <= fn["best_score"]):
-                if hasattr(link, "report_best"):
-                    link.report_best(agent, name, source, res["score"], compiles=compiles, claim_id=claim_id)
-                else:
-                    threading.Thread(target=self._report_best, args=(link, agent, name, source, res["score"]),
-                                     daemon=True).start()
-            elif compiles > 0 and hasattr(link, "report_tries"):
-                link.report_tries(agent, name, compiles, claim_id=claim_id)
+                link.report_best(agent, fn["id"], name, source, res["score"], compiles=compiles, claim_id=claim_id)
+            elif compiles > 0:
+                link.report_tries(agent, fn["id"], name, compiles, claim_id=claim_id)
         return res
 
     def _hold_for_try(self, slug: str, function: str, agent: Agent) -> int | None:
@@ -3742,13 +3738,6 @@ class ForkEngine:
     def _follow(link) -> None:
         try:
             link.sync()
-        except NetworkError:
-            pass
-
-    @staticmethod
-    def _report_best(link, agent: Agent, name: str, source: str, score: int) -> None:
-        try:
-            link.call("/collab/best", agent, function=name, source=source, score=score)
         except NetworkError:
             pass
 
