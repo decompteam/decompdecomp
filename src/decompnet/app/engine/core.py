@@ -11,6 +11,7 @@ import secrets
 import struct
 import threading
 from pathlib import Path
+from typing import NamedTuple
 
 from ... import consoles, hostenv
 from ...arch import mips
@@ -22,6 +23,15 @@ from .common import _ADDRESS
 
 class _OverlayReadError(NetworkError, split.RomError):
     """Ambiguous overlay read: a NetworkError for direct callers and a RomError for the linker."""
+
+
+class _RomData(NamedTuple):
+    """A project's loaded ROM image, mapped segments, and splat tail/bss layout, published atomically as one entry."""
+
+    rom: bytes
+    segments: list[split.Segment]
+    tails: dict[tuple[int, int, int], int]
+    bss_ranges: list[tuple[int, int]]
 
 
 def _mips_tail_refs(code: bytes, big_endian: bool) -> tuple[set[int], bool]:
@@ -83,9 +93,8 @@ class Core(Network):
         self.workspace = Path(workspace)
         self._syms: dict[int, SymbolTable] = {}
         self._sym_override: dict[int, SymbolTable] = {}
-        self._roms: dict[int, tuple[bytes, list[split.Segment]]] = {}
-        self._rom_tails: dict[int, dict[tuple[int, int, int], int]] = {}
-        self._rom_bss_ranges: dict[int, list[tuple[int, int]]] = {}
+        self._roms: dict[int, _RomData] = {}
+        self._rom_lock = threading.Lock()
         self._xrefs: dict[int, dict] = {}
         self._draft_locks: dict[int, threading.Lock] = {}  # function id -> held while its machine draft is made
         self._headers: dict[tuple, object] = {}  # (project id, header version, for m2c) -> its declarations
@@ -258,17 +267,37 @@ class Core(Network):
             self._syms[project_id] = table
         return self._syms[project_id]
 
-    def _rom(self, proj) -> tuple[bytes, list[split.Segment]]:
-        if proj["id"] not in self._roms:
+    def _rom_data(self, proj) -> _RomData:
+        """Load and cache a project's ROM bytes, segments, and splat tail/bss layout as one atomic entry.
+
+        All four fields are published together only after `splat.yaml` finishes parsing, serialized under `_rom_lock`,
+        so concurrent first compiles wait for the complete entry rather than seeing the ROM loaded with empty tails
+        (which would make `verify_data` skip constants in the tail).
+        """
+        pid = proj["id"]
+        entry = self._roms.get(pid)
+        if entry is not None:
+            return entry
+        with self._rom_lock:
+            entry = self._roms.get(pid)
+            if entry is not None:
+                return entry
             cfg = self.cfg(proj)
             root = Path(proj["root"])
             rom = (root / cfg["rom"]["file"]).read_bytes()
             segs = [split.Segment(**s) for s in cfg["segments"]]
-            self._roms[proj["id"]] = (rom, segs)
             tails, bss_ranges = self._load_rom_layout(root, len(rom), cfg)
-            self._rom_tails[proj["id"]] = tails
-            self._rom_bss_ranges[proj["id"]] = bss_ranges
-        return self._roms[proj["id"]]
+            entry = _RomData(rom, segs, tails, bss_ranges)
+            self._roms[pid] = entry
+            return entry
+
+    def _clear_rom_cache(self, pid: int) -> None:
+        with self._rom_lock:
+            self._roms.pop(pid, None)
+
+    def _rom(self, proj) -> tuple[bytes, list[split.Segment]]:
+        cached = self._rom_data(proj)
+        return cached.rom, cached.segments
 
     @staticmethod
     def _load_rom_layout(root: Path, rom_size: int, cfg: dict) -> tuple[dict[tuple[int, int, int], int], list[tuple[int, int]]]:
@@ -341,8 +370,8 @@ class Core(Network):
         """
         if n < 0 or addr % 4:
             return None
-        rom, segs = self._rom(proj)
-        bss_ranges = getattr(self, "_rom_bss_ranges", {}).get(proj["id"], ())
+        cached = self._rom_data(proj)
+        rom, segs, tails, bss_ranges = cached.rom, cached.segments, cached.tails, cached.bss_ranges
         if any(lo <= addr < hi for lo, hi in bss_ranges):
             return None
         if any(s.contains(addr, 1) for s in segs):
@@ -358,7 +387,6 @@ class Core(Network):
             [*(lo for lo, _ in bss_ranges if lo > addr), *(s.vram for s in segs if s.vram > addr)],
             default=1 << 32,
         )
-        tails = getattr(self, "_rom_tails", {}).get(proj["id"], {})
         best = []
         for vram_end, s in preceding:
             if vram_end != nearest:
@@ -380,10 +408,9 @@ class Core(Network):
     def reader(self, proj, fn=None):
         """Read helpers and constants from the caller's overlay (and its `.rodata` bin tail, #312), then
         unambiguous shared segments."""
-        rom, segs = self._rom(proj)
-        tails = getattr(self, "_rom_tails", {}).get(proj["id"], {})
+        cached = self._rom_data(proj)
         caller = (fn["vram"], fn["size"], fn["rom_offset"]) if fn is not None else None
-        return split.rom_reader(rom, segs, tails, caller, error=_OverlayReadError)
+        return split.rom_reader(cached.rom, cached.segments, cached.tails, caller, error=_OverlayReadError)
 
     def _function(self, name: str, project: str | None):
         """Functions can also be named by address (0x80001234), handy for agents reading assembly, and the way

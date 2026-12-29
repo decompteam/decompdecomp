@@ -21,6 +21,9 @@ import importlib.util
 import json
 import shutil
 import struct
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,7 +31,7 @@ import pytest
 import yaml
 
 from decompnet.app.engine import RomNetwork
-from decompnet.app.engine.core import Core
+from decompnet.app.engine.core import Core, _RomData
 from decompnet.app.engine.judging import JudgeMixin
 from decompnet.network import NetworkError
 from decompnet.rom import match, split
@@ -183,9 +186,8 @@ def _repro_tails() -> dict[tuple[int, int, int], int]:
 
 def _core(rom: bytes, segs: list[Segment], tails: dict[tuple[int, int, int], int] | None = None) -> Core:
     net = object.__new__(Core)
-    net._roms = {1: (bytes(rom), segs)}
-    net._rom_tails = {1: _repro_tails() if tails is None else tails}
-    net._rom_bss_ranges = {1: []}
+    net._rom_lock = threading.Lock()
+    net._roms = {1: _RomData(bytes(rom), segs, _repro_tails() if tails is None else tails, [])}
     return net
 
 
@@ -631,7 +633,7 @@ def test_existing_rom_project_with_splat_yaml_maps_overlay_tails_and_protects_ma
 
 @pytest.mark.parametrize("yaml_state", ["missing", "malformed"])
 def test_missing_or_unreadable_splat_yaml_returns_empty_tails_and_protects_main_bss(tmp_path, yaml_state):
-    """When a splat project has no yaml config on disk (or its yaml is unreadable), `_load_rom_tails` returns `{}`
+    """When a splat project has no yaml config on disk (or its yaml is unreadable), `_load_rom_layout` returns `{}`
     rather than falling back to unmapped gaps, so `main`'s `.bss` protection is never lost."""
     proj_dir = tmp_path / f"no-yaml-{yaml_state}"
     proj_dir.mkdir()
@@ -660,7 +662,7 @@ def test_missing_or_unreadable_splat_yaml_returns_empty_tails_and_protects_main_
     ovl_fn = {"name": FN1_NAME, "vram": FN1_VRAM, "size": 0x40, "rom_offset": FN1_ROM}
     assert net.reader(proj, main_fn)(main_bss_vram, 4, rodata=True) is None
     assert net.reader(proj, ovl_fn)(FN1_JTBL_VRAM, 16, rodata=True) is None
-    assert net._rom_tails[proj["id"]] == {}
+    assert net._roms[proj["id"]].tails == {}
     assert "not in a loaded part" in net.read_data("game", f"0x{main_bss_vram:08X}", 16)
 
 
@@ -1235,13 +1237,155 @@ def test_match_link_requires_rodata_aware_reader():
         match.link(obj, FN1_NAME, target, syms, lambda addr, n: None)
 
 
-def test_core_reader_and_read_tail_tolerate_uninitialized_tail_caches():
-    """Tests that construct `object.__new__(Core)` with pre-seeded `_roms` (without `__init__`) still work."""
-    from decompnet.app.engine.core import Core
+def test_concurrent_cold_cache_first_reads_never_accept_wrong_tail_constant(tmp_path, monkeypatch):
+    """Concurrent first compiles on a cold ROM cache must wait for `splat.yaml` parsing to finish before reading
+    tail data, so no thread ever sees empty tails and skips `verify_data` on a wrong constant in an overlay tail."""
+    proj_dir = tmp_path / "concurrent-cold"
+    proj_dir.mkdir()
+    rom, ovl_segs = _repro_rom()
+    main_rom, main_end, main_vram = 0x1000, 0x2000, 0x80000400
+    main_bss_vram = main_vram + (main_end - main_rom)
+    rom[main_end:main_end + 0x40] = b"\xDE\xAD\xBE\xEF" * 0x10
 
-    seg_bytes = b"\x00" * 0x20 + b"\x11\x22\x33\x44"
-    net = object.__new__(Core)
-    net._roms = {1: (seg_bytes, [split.Segment("main", 0, len(seg_bytes), 0x80020000)])}
-    fn = {"vram": 0x80020000, "size": 0x20, "rom_offset": 0}
-    assert net.reader({"id": 1}, fn)(0x80020020, 4) == b"\x11\x22\x33\x44"
-    assert net._read_tail({"id": 1}, 0x80020024, 4) is None
+    float_relocs = ((FLOAT_HI_AT, match.R_MIPS_HI16), (FLOAT_LO_AT, match.R_MIPS_LO16))
+    flt_target = _patched_target(FN1_NAME, FN1_VRAM, FLOAT_CODE, FN1_FLOAT_VRAM, float_relocs, annotated=False)
+    rom[FN1_ROM:FN1_ROM + len(flt_target.code)] = flt_target.code
+    jtbl_relocs = ((HI16_AT, match.R_MIPS_HI16), (LO16_AT, match.R_MIPS_LO16))
+    jtbl_target = _patched_target(FN2_NAME, FN2_VRAM, SWITCH_CODE, FN2_JTBL_VRAM, jtbl_relocs, annotated=False)
+    rom[FN2_ROM:FN2_ROM + len(jtbl_target.code)] = jtbl_target.code
+    (proj_dir / "rom.z64").write_bytes(bytes(rom))
+
+    # Realistic >2 KB splat.yaml with many segments so YAML parsing takes measurable time on cold loads.
+    yaml_segments: list[object] = [
+        {"name": "header", "type": "header", "start": 0x0},
+        {
+            "name": "main",
+            "type": "code",
+            "start": main_rom,
+            "vram": main_vram,
+            "bss_size": 0x1000,
+            "subsegments": [
+                [main_rom, "c", "main"],
+                {"type": "bss", "vram": main_bss_vram},
+            ],
+        },
+        {"type": "bin", "start": main_end},
+    ]
+    for i in range(40):
+        yaml_segments.append({"name": f"asset_{i:02d}", "type": "bin", "start": main_end + 0x100 * (i + 1)})
+    yaml_segments.extend([
+        {"name": "code_801377C0", "type": "code", "start": OVL1_ROM, "vram": OVL1_VRAM,
+         "subsegments": [[OVL1_ROM, "c", "code_801377C0"]]},
+        {"type": "bin", "start": OVL1_END},
+        {"name": "code_8014E040", "type": "code", "start": OVL2_ROM, "vram": OVL2_VRAM,
+         "subsegments": [[OVL2_ROM, "c", "code_8014E040"]]},
+        {"type": "bin", "start": OVL2_END},
+        [ROM_SIZE],
+    ])
+    yaml_text = yaml.safe_dump({"options": {"platform": "n64", "target_path": "rom.z64"}, "segments": yaml_segments},
+                               sort_keys=False)
+    assert len(yaml_text) > 2048
+    (proj_dir / "game.yaml").write_text(yaml_text, encoding="utf-8")
+
+    cfg = {
+        "kind": "rom",
+        "platform": "n64",
+        "big_endian": True,
+        "gp": 0,
+        "rom": {"file": "rom.z64", "sha1": "0" * 40},
+        "segments": [vars(Segment("main", main_rom, main_end, main_vram)), *(vars(s) for s in ovl_segs)],
+        "compiler": {"toolchain": "gcc-2.7.2-kmc", "flags": [], "timeout": 20},
+    }
+    net = RomNetwork(tmp_path / "cold.db", tmp_path)
+    with net.store.tx() as db:
+        pid = db.execute("INSERT INTO projects(slug,name,arch,big_endian,root,config) VALUES(?,?,?,?,?,?)",
+                         ("game", "Game", "mips", 1, str(proj_dir), json.dumps(cfg))).lastrowid
+        db.execute("INSERT INTO context_versions(project_id,version,header,created_at,unit) VALUES(?,1,'',0,'')",
+                   (pid,))
+        for name, vram, rom_off, unit, target in (
+            (FN1_NAME, FN1_VRAM, FN1_ROM, "code_801377C0", flt_target),
+            (FN2_NAME, FN2_VRAM, FN2_ROM, "code_8014E040", jtbl_target),
+        ):
+            db.execute(
+                "INSERT INTO functions(project_id,name,size,n_insns,target,relocs,asm,unit,vram,rom_offset,status) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (pid, name, len(target.code), len(target.code) // 4, target.code, json.dumps(target.to_json()),
+                 "", unit, vram, rom_off, "open"))
+            db.execute("INSERT INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)",
+                       (pid, name, vram, len(target.code), "func"))
+
+    proj = net.project_row("game", sync=False)
+    fn = net._function(FN1_NAME, "game")
+    wrong_obj = _candidate_obj(FN1_NAME, FLOAT_CODE, [FLOAT_2_5], float_relocs)
+    good_obj = _candidate_obj(FN1_NAME, FLOAT_CODE, [FLOAT_1_5], float_relocs)
+
+    # 1. Deterministic race window: stall the first thread inside `_load_rom_layout` so all 5 peer threads hit
+    #    `_rom_data` mid-parse. Every thread must wait for the single parse and reject `2.5` vs `1.5`.
+    orig_load = Core._load_rom_layout
+    load_calls = 0
+
+    def slow_load(root, rom_size, project_cfg):
+        nonlocal load_calls
+        load_calls += 1
+        time.sleep(0.03)
+        return orig_load(root, rom_size, project_cfg)
+
+    monkeypatch.setattr(net, "_load_rom_layout", slow_load)
+    barrier = threading.Barrier(6)
+
+    def eval_wrong(_):
+        barrier.wait()
+        return net._evaluate(fn, proj, wrong_obj)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(eval_wrong, range(6)))
+
+    assert load_calls == 1
+    assert all(not exact and any("differs from the ROM" in p for p in problems) for _, exact, problems in results)
+    monkeypatch.setattr(net, "_load_rom_layout", orig_load)
+
+    # 2. Repeated unpatched cold-cache rounds (6 threads starting together via a barrier): 0 false accepts across
+    #    all rounds, and matching `1.5` plus `read_data` on the cold cache always see the complete tail/bss layout.
+    false_accepts = 0
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for _ in range(20):
+            net._clear_rom_cache(pid)
+            round_barrier = threading.Barrier(6)
+
+            def run_round(_, b=round_barrier):
+                b.wait()
+                return net._evaluate(fn, proj, wrong_obj)
+
+            for _, exact, problems in pool.map(run_round, range(6)):
+                if exact or not any("differs from the ROM" in p for p in problems):
+                    false_accepts += 1
+    assert false_accepts == 0
+
+    # Concurrent cold-cache `_evaluate` (good 1.5f) and `read_data` (tail jump table + main .bss protection).
+    net._clear_rom_cache(pid)
+    mixed_barrier = threading.Barrier(6)
+
+    def run_mixed(i):
+        mixed_barrier.wait()
+        if i < 2:
+            _, exact, problems = net._evaluate(fn, proj, good_obj)
+            return ("good", exact, problems)
+        if i < 4:
+            _, exact, problems = net._evaluate(fn, proj, wrong_obj)
+            return ("wrong", exact, problems)
+        if i == 4:
+            return ("jtbl", net.read_data("game", f"0x{FN2_JTBL_VRAM:08X}", 16))
+        return ("bss", net.read_data("game", f"0x{main_bss_vram + 0x10:08X}", 16))
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        mixed = list(pool.map(run_mixed, range(6)))
+
+    for item in mixed:
+        if item[0] == "good":
+            assert item[1] is True, item[2]
+        elif item[0] == "wrong":
+            assert item[1] is False and any("differs from the ROM" in p for p in item[2]), item[2]
+        elif item[0] == "jtbl":
+            assert "tail of code_8014E040" in item[1]
+        else:
+            assert "not in a loaded part" in item[1] and "tail of" not in item[1]

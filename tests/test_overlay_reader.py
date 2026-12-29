@@ -1,23 +1,24 @@
 """Overlays share load addresses, but helper verification must use the caller's ROM mapping."""
 
+import threading
 from types import SimpleNamespace
 
 import pytest
 
-from decompnet.app.engine.core import Core
+from decompnet.app.engine.core import Core, _RomData
 from decompnet.app.engine.judging import JudgeMixin
 from decompnet.network import NetworkError
 from decompnet.rom.split import Segment
 
 
-def engine(segments=None):
+def engine(segments=None, rom=b"AAAABBBBCCCCDDDDshared!!"):
     net = object.__new__(Core)
-    net._roms = {1: (b"AAAABBBBCCCCDDDDshared!!", segments or [
+    net._rom_lock = threading.Lock()
+    net._roms = {1: _RomData(rom, segments or [
         Segment("first", 0, 8, 0x1000),
         Segment("second", 8, 16, 0x1000),
         Segment("resident", 16, 24, 0x2000),
-    ])}
-    net._rom_tails = {}
+    ], {}, [])}
     return net
 
 
@@ -99,11 +100,10 @@ def test_jtbl_asm_reads_callers_overlay_past_truncated_size():
     fn_bytes = bytes(0x40)
     first_seg = fn_bytes + struct.pack("<6I", 0x80020000, 0x80020004, 0x80020008, 0x8002000C, 0x80020010, 0xDEADBEEF)
     second_seg = fn_bytes + struct.pack("<4I", 0x80020010, 0x80020014, 0x80020018, 0x8002001C)
-    net = object.__new__(Core)
-    net._roms = {1: (first_seg + second_seg, [
+    net = engine([
         Segment("ovl_first", 0, len(first_seg), 0x80020000),
         Segment("ovl_second", len(first_seg), len(first_seg) + len(second_seg), 0x80020000),
-    ])}
+    ], rom=first_seg + second_seg)
     net.cfg = lambda proj: {"big_endian": False}
     # Stored size is truncated to 4 bytes (1 entry), as if taken from a partial or rival overlay symbol.
     net.symbols = lambda pid: SymbolTable([Symbol("jtbl_80020040", 0x80020040, 4, "jtbl")])
@@ -145,8 +145,7 @@ def test_jtbl_asm_stops_at_next_table_in_same_function():
     first_words = [0x80020010 + 4 * i for i in range(5)]
     second_words = [0x80020040 + 4 * i for i in range(6)]
     seg_bytes = fn_bytes + struct.pack("<11I", *first_words, *second_words) + struct.pack("<I", 0)
-    net = object.__new__(Core)
-    net._roms = {1: (seg_bytes, [Segment("main", 0, len(seg_bytes), 0x80020000)])}
+    net = engine([Segment("main", 0, len(seg_bytes), 0x80020000)], rom=seg_bytes)
     net.cfg = lambda proj: {"big_endian": False}
     net.symbols = lambda pid: SymbolTable([
         Symbol("jtbl_80020080", 0x80020080, 20, "jtbl"),
@@ -186,12 +185,11 @@ def test_jtbl_asm_skips_unimported_table_covered_by_other_overlays():
     other_a = struct.pack("<4I", 0x80020004, 0x80020008, 0x8002000C, 0x80020010)
     other_b = struct.pack("<4I", 0x80020010, 0x80020014, 0x80020018, 0x8002001C)
     rom = caller_seg + other_a + other_b
-    net = object.__new__(Core)
-    net._roms = {1: (rom, [
+    net = engine([
         Segment("ovl_caller", 0, len(caller_seg), 0x80020000),
         Segment("ovl_other_a", len(caller_seg), len(caller_seg) + len(other_a), 0x8001FFF0),
         Segment("ovl_other_b", len(caller_seg) + len(other_a), len(rom), 0x8001FFF0),
-    ])}
+    ], rom=rom)
     net.cfg = lambda proj: {"big_endian": False}
     net.symbols = lambda pid: SymbolTable([
         Symbol("jtbl_8001FFF0", 0x8001FFF0, 16, "jtbl"),
@@ -235,8 +233,7 @@ def test_jtbl_asm_reads_jump_tables_over_1024_entries():
     tbl_vram = 0x80020000 + fn_size
     entries = [0x80020000 + 4 * i for i in range(count)]
     seg_bytes = bytes(fn_size) + struct.pack(f"<{count}I", *entries) + struct.pack("<I", 0)
-    net = object.__new__(Core)
-    net._roms = {1: (seg_bytes, [Segment("main", 0, len(seg_bytes), 0x80020000)])}
+    net = engine([Segment("main", 0, len(seg_bytes), 0x80020000)], rom=seg_bytes)
     net.cfg = lambda proj: {"big_endian": False}
     net.symbols = lambda pid: SymbolTable([Symbol(f"jtbl_{tbl_vram:08X}", tbl_vram, 4, "jtbl")])
 

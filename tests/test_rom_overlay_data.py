@@ -6,6 +6,7 @@ the bytes of the function's own overlay (where its `rom_offset` says they are), 
 to cover the address.
 """
 
+import threading
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ import pytest
 from elftools.elf.elffile import ELFFile
 
 from decompnet import toolchains, wsl
-from decompnet.app.engine.core import Core
+from decompnet.app.engine.core import Core, _RomData
 from decompnet.app.engine.judging import JudgeMixin
 from decompnet.compiler import compile_source
 from decompnet.elfobj import section_target
@@ -90,8 +91,8 @@ def _overlay(tmp_path):
 
 def _judge(obj, target, fn, rom, segments):
     net = object.__new__(Core)
-    net._roms = {1: (bytes(rom), segments)}
-    net._rom_tails = {}
+    net._rom_lock = threading.Lock()
+    net._roms = {1: _RomData(bytes(rom), segments, {}, [])}
     net.is_rom = lambda proj: True
     net.console = lambda proj: SimpleNamespace(link_function=match.link)
     net._rom_target = lambda fn: target
