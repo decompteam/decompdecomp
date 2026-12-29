@@ -297,6 +297,24 @@ def test_the_project_can_choose_which_functions_helpers_take_first(gui):
     assert any("read-only" in note for note in order["notes"])
 
 
+def test_the_project_can_cap_attempts_per_function(gui):
+    """#432: the per-function attempt limit sits beside claim order, saves to /api/max-attempts, rejects invalid
+    numbers, and reverts to the server's value if the save fails."""
+    static = Path(__file__).resolve().parent.parent / "src" / "decompnet" / "app" / "static"
+    html = (static / "index.html").read_text(encoding="utf-8")
+    assert 'id="maxAttempts"' in html and 'id="maxAttemptsHint"' in html
+    cap = gui["checks"]["maxAttempts"]
+    assert cap["initial"]["value"] == "0" and "0 = no limit" in cap["initial"]["text"]
+    assert "autopilot, permuter, and your own tries don't count" in cap["initial"]["text"]
+    assert cap["saved"]["url"] == "/api/max-attempts"
+    assert cap["saved"]["body"] == {"slug": "a", "max_attempts": 25}
+    assert cap["saved"]["value"] == "25" and "25 helper attempts" in cap["saved"]["text"]
+    assert cap["invalidReverted"] == {"value": "25", "callCount": 1}
+    assert cap["reverted"] == "25" and any("read-only" in note for note in cap["notes"])
+    assert cap["guestHostOnly"]["value"] == "0" and "Room host limit: 12 helper attempts" in cap["guestHostOnly"]["text"]
+    assert cap["guestBoth"]["value"] == "8" and "room host limit: 12" in cap["guestBoth"]["text"]
+
+
 def test_the_theme_button_goes_round_system_light_and_dark(gui):
     """The sidebar's button only flipped light and dark: once pressed, the system's choice was gone for good."""
     assert gui["checks"]["themes"] == ["light", "dark", ""]

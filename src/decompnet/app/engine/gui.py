@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 
 from ... import compilermap, consoles, scoring, toolchains
-from ...network import CLAIM_ORDERS, IN_BUILD, PROGRESS_COLUMNS, set_aside
+from ...network import CLAIM_ORDERS, IN_BUILD, PROGRESS_COLUMNS, max_attempts_of, set_aside
 from ...project import compiler_for
 from .. import saves
 
@@ -69,6 +69,7 @@ class GuiMixin:
                        "readable": self.readability.counts(proj)["readable"],
                        "spend": cfg.get("spend"), "instructions": cfg.get("instructions") or "",
                        "claim_order": cfg.get("claim_order") if cfg.get("claim_order") in CLAIM_ORDERS else "",
+                       "max_attempts": max_attempts_of(cfg),
                        "priority": cfg.get("priority", []), "save_folder": str(saves.save_folder(self, slug)),
                        "missing": missing,
                        # (a suggestion its own check disproved isn't one: older ones were filed)
@@ -165,7 +166,8 @@ class GuiMixin:
             link = self.links[slug]
             status = link.status()
             return {"role": "guest", "host": link.url, "member": link.member, "error": link.error,
-                    "members": link.members, "connected": status["state"] in ("syncing", "connected"), **status}
+                    "members": link.members, "connected": status["state"] in ("syncing", "connected"),
+                    "max_attempts": link.max_attempts, **status}
         if slug in self.rooms:
             return {"role": "host", "members": self.rooms[slug].members()}
         return None

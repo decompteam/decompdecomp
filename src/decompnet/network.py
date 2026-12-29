@@ -89,11 +89,19 @@ MACHINE_AGENTS = ("autopilot", "permuter", "deep-permuter")  # decompdecomp's ow
 # (the deep permuter, the user's long search of one function, is a worker of its own, not "permuter": sharing that
 # identity let it renew or let go of the automatic permuter's claim on the same function, and a claim by one looked
 # like its own to the other, #244)
-# Who the claim's compile limit (COMPILE_LIMIT) doesn't hold: decompdecomp's own workers, and "you", the person trying
-# a function by hand in the GUI (its Try button claims the function too). The limit stops an agent spending a plan's
-# tokens (#286); a person isn't, and the GUI showed its refusal as a bare "It didn't compile:" telling them to call a
-# tool they don't have.
-LIMIT_EXEMPT = ("you", *MACHINE_AGENTS)
+# Who the claim's compile limit (COMPILE_LIMIT) and per-function attempt cap (max_attempts) don't hold: decompdecomp's
+# own workers (plus progress-judge when restoring/syncing saves), and "you", the person trying a function by hand in
+# the GUI (its Try button claims the function too). The limit stops an agent spending a plan's tokens (#286); a person
+# isn't, and the GUI showed its refusal as a bare "It didn't compile:" telling them to call a tool they don't have.
+# Their recorded attempts also don't spend a function's helper attempt cap (#432).
+LIMIT_EXEMPT = ("you", "progress-judge", "saved-progress", *MACHINE_AGENTS)
+_EXEMPT_MARKS = ", ".join("?" * len(LIMIT_EXEMPT))
+# Matches both exact local names (e.g. "you") and room guests' `<member>.<label>` counterparts (e.g. "alex.you",
+# collab.Room.agent_for) so a guest's manual GUI tries or own workers never spend the host's helper limit.
+_EXEMPT_AGENT_SQL = (
+    f"SELECT id FROM agents WHERE name IN ({_EXEMPT_MARKS}) "
+    f"OR (instr(name, '.') > 1 AND substr(name, instr(name, '.') + 1) IN ({_EXEMPT_MARKS}))"
+)
 MACHINE_AGENT_IDS = f"SELECT id FROM agents WHERE name IN ({', '.join('?' * len(MACHINE_AGENTS))})"
 # "No C makes this" (release_function's not_c): on a DS game five to seven agents in turn took each piece of another
 # function, found it couldn't be C and gave it back, saying so in a note that changed nothing. Once this many agents,
@@ -197,6 +205,37 @@ CLAIM_ORDERS = {
     "closest": "functions closest to matching first",
     "untried": "functions nobody has tried yet first, then the smallest",
 }
+# Project-level per-function attempt cap (projects.config's "max_attempts", #432): 0 (absent) means no limit.
+MAX_ATTEMPTS_CEILING = 10_000
+
+
+def max_attempts_of(cfg: dict | None) -> int:
+    """The project's per-function compile attempt limit (0 = no limit)."""
+    raw = (cfg or {}).get("max_attempts")
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
+
+
+def _min_cap(*caps: int) -> int:
+    """Smallest positive attempt cap among `caps`, or 0 when none is set."""
+    positive = [c for c in caps if c > 0]
+    return min(positive) if positive else 0
+
+
+def is_limit_exempt(agent: Agent | str | None) -> bool:
+    """Whether `agent` (an Agent or agent name) is exempt from compile limits and per-function attempt caps:
+    local workers and GUI 'you' (LIMIT_EXEMPT), plus room guests' `<member>.<exempt>` identities
+    (collab.Room.agent_for)."""
+    name = agent if isinstance(agent, str) else (getattr(agent, "name", None) or "")
+    if name in LIMIT_EXEMPT:
+        return True
+    member, dot, label = name.partition(".")
+    return bool(dot and member and label in LIMIT_EXEMPT)
 
 
 class NetworkError(Exception):
@@ -395,12 +434,18 @@ def stall_budget_text() -> str:
             "stops and release_function goes through")
 
 
-def move_on_brief(fn) -> str:
+def move_on_brief(fn, max_attempts: int = 0, used: int | None = None) -> str:
     """The brief's line naming the function's own move-on number (the one compile_and_diff counts against)."""
     after = stall_budget(fn["n_insns"] or 0)
-    return (f"move on after {after} compiles in a row without a better score (this function's number, by its size; "
+    line = (f"move on after {after} compiles in a row without a better score (this function's number, by its size; "
             f"each compile_and_diff result shows the count); one claim gets at most {compile_limit(after)} compiles "
             f"without a better score")
+    if max_attempts > 0:
+        used = (fn["attempts"] or 0) if used is None else used
+        left = max(0, max_attempts - used)
+        line += (f"; project limit: {max_attempts} helper attempt{'s' * (max_attempts != 1)} per function "
+                 f"({used} used, {left} left)")
+    return line
 
 
 def tried_brief(fn) -> list[str]:
@@ -727,7 +772,7 @@ class Network:
                          (agent_id,)).fetchone()
         return max(now - SELF_RELEASE_WINDOW, (row["t"] if row else None) or 0)
 
-    def nothing_to_claim(self, agent: Agent, proj, scope: str = "") -> str:
+    def nothing_to_claim(self, agent: Agent, proj, scope: str = "", *, max_attempts: int = 0) -> str:
         """What a claim that found nothing tells the agent: whether the open functions are held (by whom, for how
         long), ones it set aside itself (which it can still take by name), or really all done. A bare "nothing left"
         sent four helpers away from a project with ten open functions."""
@@ -749,7 +794,21 @@ class Network:
             "ORDER BY f.name", proj["id"], agent.id, cutoff)
         waiting = self.awaiting_verdict(proj)
         yours = [name for name, said in waiting.items() if agent.name in said]
-        mine = [r for r in mine if r["name"] not in yours]  # (said below: a release of its own it may take back)
+        yours_set = set(yours)
+        cap = self.effective_max_attempts(proj, max_attempts) if not is_limit_exempt(agent) else 0
+        capped: list[str] = []
+        if cap:
+            open_rows = self.store.all(
+                "SELECT f.id, f.name, f.attempts FROM functions f WHERE f.project_id=? AND f.status='open' "
+                "AND (f.size IS NULL OR f.size > 0) AND f.id NOT IN (SELECT function_id FROM claims) ORDER BY f.name",
+                proj["id"],
+            )
+            counts = self.helper_attempts_map(open_rows, cap, proj=proj)
+            for r in open_rows:
+                if r["name"] not in yours_set and counts[r["id"]] >= cap:
+                    capped.append(r["name"])
+        capped_set = set(capped)
+        mine = [r for r in mine if r["name"] not in yours_set and r["name"] not in capped_set]
         lines = [f"Nothing to claim in {proj['slug']} right now: {n_open} function{'s' * (n_open != 1)} "
                  f"{'are' if n_open != 1 else 'is'} open, but none is free for you."]
         if yours:
@@ -762,6 +821,18 @@ class Network:
             lines.append("Every open function is waiting on that verdict, and the user has been told: there's nothing "
                          "left for you here. Stop working on this project.")
             return "\n".join(lines)
+        if capped:
+            lines.append(
+                f"{len(capped)} reached the project's limit of {cap} helper attempt{'s' * (cap != 1)} per function: "
+                f"{', '.join(capped[:10])}{', ...' if len(capped) > 10 else ''}. The project owner can raise or "
+                "clear the attempt limit in Agents to reopen them."
+            )
+            if not held and not mine and len(yours) + len(capped) == n_open:
+                if yours:
+                    self._tell_user_verdicts_wait(proj, {k: v for k, v in waiting.items() if k in yours_set})
+                lines.append("There's nothing left for you to claim on this project right now. Stop working on this "
+                             "project.")
+                return "\n".join(lines)
         if held:
             shown = ", ".join(f"{r['name']} ({r['agent'] or '?'}, {minutes_left(r['expires_at'], now)} min left)"
                               for r in held[:10])
@@ -800,8 +871,75 @@ class Network:
                             f"({', '.join(models)}) found no C makes it and nothing else is left: set it aside in its "
                             f"panel, or let an agent of another model look")
 
+    def _exempt_agent_ids(self, db=None) -> list[int]:
+        """Agent ids whose compiles don't count toward max_attempts (local LIMIT_EXEMPT workers/GUI 'you' and
+        room guests' `<member>.<exempt>` counterparts)."""
+        params = (*LIMIT_EXEMPT, *LIMIT_EXEMPT)
+        rows = db.execute(_EXEMPT_AGENT_SQL, params).fetchall() if db is not None else self.store.all(_EXEMPT_AGENT_SQL, *params)
+        return [r["id"] for r in rows]
+
+    def effective_max_attempts(self, proj, extra_cap: int = 0) -> int:
+        """Per-function helper attempt cap (0 = no limit). RoomMixin folds in a room host's cap; `extra_cap`
+        lets a caller (e.g. a room guest's own lower limit on /collab/claim) tighten it further."""
+        local = max_attempts_of(json.loads(proj["config"] or "{}")) if proj is not None else 0
+        return _min_cap(local, extra_cap)
+
+    def _local_helper_attempts(self, fn) -> int:
+        """Recorded attempts on `fn` (saved and in-memory) excluding LIMIT_EXEMPT workers and manual GUI tries.
+        Uses max(functions.attempts + unsaved, attempt rows) - exempt rows so rows that carry a count without
+        per-try rows (room guest counts on the host, legacy/synthetic rows) stay exact too."""
+        if "attempts" not in fn.keys():
+            fn = self.store.one("SELECT id, attempts FROM functions WHERE id=?", fn["id"])
+            if fn is None:
+                return 0
+        total = self.store.counted(fn)["attempts"]
+        if total <= 0:
+            return 0
+        exempt = self._exempt_agent_ids()
+        if not exempt:
+            return total
+        marks = ", ".join("?" * len(exempt))
+        row = self.store.one(
+            f"SELECT COUNT(*) AS all_rows, SUM(CASE WHEN agent_id IN ({marks}) THEN 1 ELSE 0 END) AS exempt_rows "
+            "FROM attempts WHERE function_id=?",
+            *exempt, fn["id"], tries=True,
+        )
+        all_rows = (row["all_rows"] or 0) if row is not None else 0
+        exempt_rows = (row["exempt_rows"] or 0) if row is not None else 0
+        return max(0, max(total, all_rows) - exempt_rows)
+
+    def helper_attempts(self, fn, *, proj=None, include_room: bool = True) -> int:
+        """Helper attempts on `fn` that count toward max_attempts. RoomMixin adds the room host's prior count."""
+        return self._local_helper_attempts(fn)
+
+    def _local_helper_attempts_map(self, rows, cap: int = 0) -> dict[int, int]:
+        """Function id -> local helper attempts for `rows`. When `cap > 0`, skips the attempts table for rows
+        whose total attempts are already below `cap`."""
+        unsaved = self.store.unsaved_counts()
+        totals = {r["id"]: (r["attempts"] or 0) + unsaved.get(r["id"], (0,))[0] for r in rows}
+        check = [fid for fid, n in totals.items() if n > 0 and (not cap or n >= cap)]
+        if not check:
+            return totals
+        exempt = self._exempt_agent_ids()
+        if not exempt:
+            return totals
+        marks = ", ".join("?" * len(exempt))
+        for r in self.store.all(
+            f"SELECT function_id, COUNT(*) AS all_rows, "
+            f"SUM(CASE WHEN agent_id IN ({marks}) THEN 1 ELSE 0 END) AS exempt_rows "
+            "FROM attempts WHERE function_id IN (SELECT value FROM json_each(?)) GROUP BY function_id",
+            *exempt, json.dumps(check), tries=True,
+        ):
+            fid = r["function_id"]
+            totals[fid] = max(0, max(totals[fid], r["all_rows"] or 0) - (r["exempt_rows"] or 0))
+        return totals
+
+    def helper_attempts_map(self, rows, cap: int = 0, *, proj=None, include_room: bool = True) -> dict[int, int]:
+        """Function id -> helper attempts for `rows`. RoomMixin folds in the room host's counts on guests."""
+        return self._local_helper_attempts_map(rows, cap)
+
     def claim_row(self, agent: Agent, project: str | None = None, function: str | None = None,
-                  strategy: str = "easiest"):
+                  strategy: str = "easiest", *, check_limit: bool = True, max_attempts: int = 0):
         """Claim (or renew) a function and return its row, or None when nothing is left."""
         proj = self._project(project) if (project or not function) else None
         owner_order = ""
@@ -844,6 +982,27 @@ class Network:
                     raise NetworkError(f"{fn['name']} has no bytes to decompile (its size is 0): the split gave it "
                                        "no code. Claim another function; the project owner can set it aside or "
                                        "reimport the game.")
+                if check_limit and not is_limit_exempt(agent):
+                    fn_proj = proj if proj is not None else db.execute(
+                        "SELECT slug, config FROM projects WHERE id=?", (fn["project_id"],)).fetchone()
+                    cap = self.effective_max_attempts(fn_proj, max_attempts)
+                    if cap:
+                        exempt = self._exempt_agent_ids(db)
+                        if exempt:
+                            marks = ", ".join("?" * len(exempt))
+                            ex_n = db.execute(
+                                f"SELECT COUNT(*) AS n FROM attempts WHERE function_id=? AND agent_id IN ({marks})",
+                                (fn["id"], *exempt),
+                            ).fetchone()["n"]
+                        else:
+                            ex_n = 0
+                        used = max(0, (fn["attempts"] or 0) - ex_n)
+                        if used >= cap:
+                            raise NetworkError(
+                                f"{fn['name']} has reached the project's limit of {cap} helper attempt"
+                                f"{'s' * (cap != 1)} per function ({used}/{cap}): claim another function "
+                                "(the project owner can raise or clear the attempt limit)"
+                            )
                 other = db.execute("SELECT agent_id, expires_at FROM claims WHERE function_id=?", (fn["id"],)).fetchone()
                 if other is not None:
                     raise NetworkError(f"{fn['name']} is claimed by {self._agent_name(other['agent_id'])} "
@@ -853,6 +1012,8 @@ class Network:
             else:
                 # An explicit owner claim_order disables model routing (both weak filtering and strong escalation).
                 route = None if owner_order else self._route(db, proj["id"], agent, now)
+                cap = self.effective_max_attempts(proj, max_attempts) if not is_limit_exempt(agent) else 0
+                exempt = self._exempt_agent_ids(db) if cap else []
                 family = model_family(agent.name)
                 kin = [r["id"] for r in db.execute("SELECT id, name FROM agents") if model_family(r["name"]) == family]
                 tried = db.execute("SELECT SUM(status = 'matched') AS won, SUM(status = 'matched' OR attempts > 0) "
@@ -866,6 +1027,10 @@ class Network:
                 query = (
                     f"""SELECT f.* FROM functions f LEFT JOIN {_REGION} r ON r.region = f.vram / {REGION_BYTES}
                         WHERE f.project_id=:pid AND f.status='open' AND (f.size IS NULL OR f.size > 0)
+                        AND (:max_attempts = 0 OR f.attempts < :max_attempts
+                             OR (f.attempts - (SELECT COUNT(*) FROM attempts t
+                                               WHERE t.function_id=f.id
+                                               AND t.agent_id IN (SELECT value FROM json_each(:exempt)))) < :max_attempts)
                         AND (:weak = 0 OR f.abandons < :escalate)
                         AND f.id NOT IN (SELECT function_id FROM claims)
                         AND f.name NOT IN (SELECT detail FROM events WHERE project_id=:pid AND agent_id=:agent
@@ -886,7 +1051,7 @@ class Network:
                 args = {"pid": proj["id"], "agent": agent.id, "name": agent.name, "kin": json.dumps(kin),
                         "cooled": now - RELEASE_COOLDOWN,
                         "overall": overall, "escalate": escalate, "weak": route == "weak",
-                        "strong": route == "strong",
+                        "strong": route == "strong", "max_attempts": cap, "exempt": json.dumps(exempt),
                         "mine": self._own_release_cutoff(db, agent.id, now)}
                 fn = db.execute(query, args).fetchone()
                 if fn is None and route == "weak":  # only what stronger models are for is left: better tried than idle
@@ -1151,8 +1316,11 @@ class Network:
             lines.append(f"claimed by {who}, lease expires in {minutes_left(claim['expires_at'])} min "
                          f"(each compile_and_diff renews it)")
         if fn["status"] != "matched":
-            lines.append(move_on_brief(fn))
-            lines += tried_brief(self.store.counted(fn))
+            counted = self.store.counted(fn)
+            cap = self.effective_max_attempts(proj)
+            used = self.helper_attempts(fn, proj=proj) if cap else None
+            lines.append(move_on_brief(counted, cap, used))
+            lines += tried_brief(counted)
         if fn["status"] == "matched":
             lines += [f"MATCHED by {self._agent_name(fn['matched_agent_id'])} {_ago(fn['matched_at'])}:",
                       "```c", fn["matched_source"].strip(), "```"]
@@ -1347,7 +1515,20 @@ class Network:
         if not st["compiles"]:
             return ""
         since, after = st["no_better"], st["after"]
-        limited = st["claimed_at"] is not None and self._agent_name(agent_id) not in LIMIT_EXEMPT
+        exempt = is_limit_exempt(self._agent_name(agent_id))
+        fn = self.store.one("SELECT id, name, project_id, status, attempts FROM functions WHERE id=?", function_id)
+        cap, total = 0, 0
+        if not exempt and fn is not None and fn["status"] == "open":
+            proj = self.store.one("SELECT slug, config FROM projects WHERE id=?", fn["project_id"])
+            cap = self.effective_max_attempts(proj) if proj is not None else 0
+            if cap:
+                total = self.helper_attempts(fn, proj=proj)
+                if total >= cap:
+                    action = ("release_function with notes (what you tried, what's left) now; then claim the next one."
+                              if st["claimed_at"] is not None else "Claim another function instead.")
+                    return (f"\n\n⏭ Move on: {fn['name']} has reached the project's limit of {cap} "
+                            f"helper attempt{'s' * (cap != 1)} per function ({total}/{cap}). {action}")
+        limited = st["claimed_at"] is not None and not exempt
         left = compile_limit(after) - st["no_gain"] if limited else None
         if left is not None and left <= 0:
             return (f"\n\n⏭ Move on: that was the last compile without a better score this claim gets "
@@ -1356,11 +1537,13 @@ class Network:
         limit = (f"\nCompiles without a better score left on this claim: {left} (then compile_and_diff stops and "
                  "release_function goes through; a better score doesn't use one up)."
                  if left is not None and left <= after else "")
+        cap_line = (f"\nProject attempt limit on this function: {total}/{cap} used ({cap - total} left)."
+                    if cap else "")
         if since < after:
-            return f"\n\nMove-on count: {stall_line(since, after)}.{limit}"
+            return f"\n\nMove-on count: {stall_line(since, after)}.{limit}{cap_line}"
         return (f"\n\n⏭ Move on: {stall_line(since, after)}. release_function with notes (what you tried, what's "
                 "left) goes through now; then claim the next one: functions that match mostly do in the first few "
-                f"tries, and this one keeps your best attempt for whoever comes next.{limit}")
+                f"tries, and this one keeps your best attempt for whoever comes next.{limit}{cap_line}")
 
     def claim_progress(self, agent: Agent, fn) -> dict | None:
         """This agent's claim on `fn` as release_function judges it: stall_status, the same count compile_and_diff
@@ -1610,8 +1793,9 @@ class Network:
         with self.store.tx() as db:
             self.store.save_tries()  # (function ids are reused: a later project must not get this one's)
             ids = [r["id"] for r in db.execute("SELECT id FROM functions WHERE project_id=?", (proj["id"],))]
-            # compiler_tests too: function ids are reused, so a later project would show this one's comparison
-            for table in ("claims", "attempts", "compiler_tests"):
+            # compiler_tests, room_tries and room_claim_sessions too: function ids are reused, so a later project
+            # would inherit this one's
+            for table in ("claims", "attempts", "compiler_tests", "room_tries", "room_claim_sessions"):
                 db.executemany(f"DELETE FROM {table} WHERE function_id=?", [(i,) for i in ids])
             for table in ("notes", "events", "context_versions", "functions", "symbols", "twin_misses"):
                 db.execute(f"DELETE FROM {table} WHERE project_id=?", (proj["id"],))

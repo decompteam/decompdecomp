@@ -83,6 +83,7 @@ def worked(built, tmp_path):  # noqa: F811
     net.add_note(agent, slug, "clamps to [lo, hi]", "clamp_s32")
     net.set_instructions(slug, "Name functions in snake_case.")
     net.set_claim_order(slug, "untried")
+    net.set_max_attempts(slug, 18)
     return net, slug, other
 
 
@@ -109,6 +110,7 @@ def test_a_saved_project_comes_back_on_another_computer(worked, tmp_path):
     assert fn["status"] == "matched" and fn["vram"] == 0x800007D0  # the split and the name came back
     assert fresh.instructions(out["slug"]) == "Name functions in snake_case."
     assert fresh.claim_order(out["slug"]) == "untried"
+    assert fresh.max_attempts(out["slug"]) == 18
     assert fresh._function(other, out["slug"])["best_source"]
     assert any("clamps" in r["text"] for r in fresh.store.all("SELECT text FROM notes"))
     assert fresh.store.one("SELECT COUNT(*) AS n FROM claims")["n"] == 0  # nothing left claimed
@@ -169,6 +171,58 @@ def test_a_new_restore_adopts_saved_settings_over_fresh_import_defaults(tmp_path
     result = saves.restore(net, str(save), tmp_path / "own-game.bin", log=lambda *_: None)
     assert result == {"matched": 0, "best": 0, "lost": [], "slug": "game"}
     assert net.instructions("game") == "instructions from saved project"
+
+
+def test_a_save_round_trips_max_attempts_through_restore(tmp_path, monkeypatch):
+    """#432: saves.save -> saves.restore into a fresh engine preserves max_attempts (and clears it when 0)."""
+    src_root = tmp_path / "one" / "game"
+    src_root.mkdir(parents=True)
+    net = RomNetwork(tmp_path / "one" / "app.db", tmp_path / "one")
+    cfg = {"kind": "rom", "platform": "n64", "compiler": {"toolchain": "gcc-2.7.2-kmc", "flags": []},
+           "rom": {"title": "Game", "game_code": "TEST", "region": "E", "sha1": "demo"}}
+    with net.store.tx() as db:
+        pid = db.execute("INSERT INTO projects(slug,name,arch,big_endian,root,config) VALUES('game','Game','mips',1,?,?)",
+                         (str(src_root), json.dumps(cfg))).lastrowid
+        db.execute("INSERT INTO context_versions(project_id,version,header,created_at,unit) VALUES(?,1,'',0,'')", (pid,))
+        db.execute("INSERT INTO functions(project_id,name,vram,size,n_insns,status,unit) VALUES(?,'f',4096,4,1,'open','')",
+                   (pid,))
+
+    net.set_max_attempts("game", 18)
+    saves.save(net, "game", tmp_path / "save-18")
+
+    monkeypatch.setattr(saves.consoles, "identify",
+                        lambda _: type("Console", (), {"read_game": lambda *args: type(
+                            "Picked", (), {"info": {"sha1": "demo"}})()})())
+
+    def restore_into(label: str, save_dir: Path, initial_cap: int = 0) -> tuple[RomNetwork, dict]:
+        ws = tmp_path / label
+        root = ws / "game"
+        root.mkdir(parents=True)
+        fresh = RomNetwork(ws / "app.db", ws)
+        monkeypatch.setattr(fresh, "apply_remote_layout", lambda *args: None)
+
+        def import_game(*_args, **_kwargs):
+            fresh_cfg = {**cfg, **({"max_attempts": initial_cap} if initial_cap else {})}
+            with fresh.store.tx() as db:
+                fpid = db.execute("INSERT INTO projects(slug,name,arch,big_endian,root,config) VALUES('game','Game','mips',1,?,?)",
+                                  (str(root), json.dumps(fresh_cfg))).lastrowid
+                db.execute("INSERT INTO context_versions(project_id,version,header,created_at,unit) VALUES(?,1,'',0,'')",
+                           (fpid,))
+                db.execute("INSERT INTO functions(project_id,name,vram,size,n_insns,status,unit) "
+                           "VALUES(?,'f',4096,4,1,'open','')", (fpid,))
+            return "game"
+
+        monkeypatch.setattr(fresh, "import_rom", import_game)
+        return fresh, saves.restore(fresh, str(save_dir), tmp_path / "own-game.bin", log=lambda *_: None)
+
+    fresh, out = restore_into("two", tmp_path / "save-18")
+    assert fresh.max_attempts(out["slug"]) == 18
+
+    net.set_max_attempts("game", 0)
+    saves.save(net, "game", tmp_path / "save-0")
+    cleared, out0 = restore_into("three", tmp_path / "save-0", initial_cap=9)
+    assert cleared.max_attempts(out0["slug"]) == 0
+    assert "max_attempts" not in cleared.cfg(cleared.project_row(out0["slug"]))
 
 
 def test_a_restore_that_cannot_judge_leaves_no_half_imported_project(tmp_path, monkeypatch):

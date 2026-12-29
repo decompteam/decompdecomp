@@ -263,6 +263,10 @@ def project_info(net: RomNetwork, slug: str) -> str:
     if (order := net.claim_order(slug)):
         text += (f"\nThe project's owner chose the order helpers take functions in: {CLAIM_ORDERS[order]}. "
                  "claim_function without a function follows it; name a function to get that one.\n")
+    if (cap := net.max_attempts(slug)):
+        text += (f"\nThe project's owner set a limit of {cap} helper attempt{'s' * (cap != 1)} per function: "
+                 "automatic claims skip functions that reached it, and compile_and_diff stops once a function "
+                 "reaches it.\n")
     return text + (f"\nThe user's instructions for this project (they come first):\n{wish}" if wish else "")
 
 
@@ -293,7 +297,7 @@ def _claim(net: RomNetwork, agent: Agent, slug: str, function: str, strategy: st
     try:
         return net.claim(agent, slug, function or None, strategy)
     except NetworkError as e:
-        if not function or not re.search(r"already matched|is set aside|is claimed by", str(e)):
+        if not function or not re.search(r"already matched|is set aside|is claimed by|reached the project's limit", str(e)):
             raise
         return f"({e}. Here's the next free function instead.)\n\n" + net.claim(agent, slug, None, strategy)
 

@@ -3279,8 +3279,11 @@ class ForkEngine:
         unit = fp.unit(fn["unit"])
         lines = [f"## {header}: {fn['name']}  ({proj['name']})", f"unit {unit.name}, {fn['size']} bytes"]
         if fn["status"] != "matched":
-            lines.append(move_on_brief(fn))
-            lines += tried_brief(self.net.store.counted(fn))
+            counted = self.net.store.counted(fn)
+            cap = self.net.effective_max_attempts(proj)
+            used = self.net.helper_attempts(fn, proj=proj) if cap else None
+            lines.append(move_on_brief(counted, cap, used))
+            lines += tried_brief(counted)
         if meta.get("demangled"):
             lines.append(f"C++ name: {meta['demangled']}")
         if unit.scratch:
@@ -3666,10 +3669,11 @@ class ForkEngine:
         if name is None:  # (the host's word: what's left and why, as its own agents hear it)
             return why or "Nothing left to claim in this room: every function with a source file matches or someone is on it. 🎉"
         try:
-            fn = self.net.claim_row(agent, slug, name, strategy)
+            fn = self.net.claim_row(agent, slug, name, strategy, check_limit=False)
         except NetworkError:  # the host has a newer tree (new files, a split): follow it, then claim here
             link.sync()
-            fn = self.net.claim_row(agent, slug, name, strategy)
+            fn = self.net.claim_row(agent, slug, name, strategy, check_limit=False)
+        self.net._anchor_room_claim(link, fn, agent)
         return self.brief(fn, agent, "CLAIMED")
 
     def get_function(self, agent: Agent | None, slug: str, function: str) -> str:
@@ -3688,25 +3692,39 @@ class ForkEngine:
         return "\n".join(out) or "none"
 
     def attempt(self, agent: Agent, slug: str, function: str, source: str, keep: bool = True, prelude: str = "",
-                quiet: int | None = None, comment: bool = False) -> dict:
+                quiet: int | None = None, comment: bool = False, *, record: bool = True) -> dict:
         """`keep`: whether a version that doesn't match stays in the source file (an agent's work in progress) or
         is undone and kept only as the function's best attempt (autopilot's drafts). `prelude`: (decompdecomp's own
         tries) type definitions the code needs, placed after the file's includes. `quiet`: (the permuter's
         variants) recorded only when better than this score. A try that isn't kept holds the function only while
         it builds (twins' tries come unclaimed: a 30-minute claim each kept agents off them, then counted as given up).
-        `comment`: (polishing) the comment right above the definition goes into the file, in place of the file's."""
+        `comment`: (polishing) the comment right above the definition goes into the file, in place of the file's.
+        `record`: False when restoring the best version on release so it doesn't spend another helper attempt."""
+        link_before = self.net.links.get(slug) if record else None
+        fn_before = self._fn(slug, function) if link_before is not None else None
+        created_session = (
+            self.net._begin_room_claim_session(link_before, fn_before, agent)
+            if (link_before is not None and fn_before is not None and keep and quiet is None)
+            else False
+        )
         held = None if keep else self._hold_for_try(slug, function, agent)
         try:
-            res = self._attempt(agent, slug, function, source, keep, prelude, quiet, comment)
+            res = self._attempt(agent, slug, function, source, keep, prelude, quiet, comment, record=record)
+        except BaseException:
+            if created_session and fn_before is not None:
+                self.net._discard_empty_room_session(link_before, fn_before, agent)
+            raise
         finally:
             if held is not None:
                 with self.net.store.tx() as db:
                     db.execute("DELETE FROM claims WHERE function_id=? AND agent_id=?", (held, agent.id))
-        link = self.net.links.get(slug)
-        if link is None or res["score"] is None:
+        link = self.net.links.get(slug) if (record or res["matched"]) else None
+        if link is None:
             return res
-        name = self._fn(slug, function)["name"]
+        fn = self._fn(slug, function)
+        name = fn["name"]
         if res["matched"]:  # the host builds it in its own tree, against its own copy, and commits it for everyone
+            self.net._clear_room_claim_session(fn["id"], agent.id)
             try:
                 verdict = link.attempt(agent, name, source)
             except NetworkError as e:
@@ -3719,9 +3737,13 @@ class ForkEngine:
                 res["text"] += ("\n⚠️ The room's host could not confirm this match in its tree (score "
                                 f"{verdict.get('score')}): it may have changed since; this copy follows the host's.")
         else:
-            fn = self._fn(slug, function)
-            if fn["best_score"] is None or res["score"] <= fn["best_score"]:
-                threading.Thread(target=self._report_best, args=(link, agent, name, source, res["score"]), daemon=True).start()
+            compiles, claim_id = self.net._room_claim_report(link, fn, agent)
+            if created_session and compiles == 0:
+                self.net._discard_empty_room_session(link, fn, agent)
+            if res["score"] is not None and (fn["best_score"] is None or res["score"] <= fn["best_score"]):
+                link.report_best(agent, fn["id"], name, source, res["score"], compiles=compiles, claim_id=claim_id)
+            elif compiles > 0:
+                link.report_tries(agent, fn["id"], name, compiles, claim_id=claim_id)
         return res
 
     def _hold_for_try(self, slug: str, function: str, agent: Agent) -> int | None:
@@ -3739,13 +3761,6 @@ class ForkEngine:
     def _follow(link) -> None:
         try:
             link.sync()
-        except NetworkError:
-            pass
-
-    @staticmethod
-    def _report_best(link, agent: Agent, name: str, source: str, score: int) -> None:
-        try:
-            link.call("/collab/best", agent, function=name, source=source, score=score)
         except NetworkError:
             pass
 
@@ -3846,7 +3861,8 @@ class ForkEngine:
         return left_out if ours else None
 
     def _attempt(self, agent: Agent, slug: str, function: str, source: str, keep: bool = True, prelude: str = "",
-                 quiet: int | None = None, comment: bool = False, config: tuple[str, ...] = ()) -> dict:
+                 quiet: int | None = None, comment: bool = False, config: tuple[str, ...] = (),
+                 *, record: bool = True) -> dict:
         """`config`: files the caller changed for this try (its compiler's), kept or not with it."""
         proj, fp, cfg = self.work(slug)
         fn = self._fn(slug, function)
@@ -3909,7 +3925,7 @@ class ForkEngine:
                 was_matched = fn["status"] == "matched"
             # the same file as an earlier compile of this function made, nothing it depends on changed since: that
             # compile's result, not another build
-            agents_try = keep and quiet is None and not was_matched
+            agents_try = keep and quiet is None and record and not was_matched
             # (an LTCG project's driver and stand-ins are part of what the unit builds with: harness/<unit>.*.cpp)
             harness = "".join(p.read_text(errors="replace", encoding="utf-8")
                               for p in sorted((fp.root / "harness").glob(f"{unit.name}.*.cpp")))
@@ -3981,7 +3997,7 @@ class ForkEngine:
                         "matched": False}
             if not ok:
                 undo()
-                if quiet is None:
+                if quiet is None and record:
                     self.net._record(fn, agent, None, code, 0)
                 why = "" if builds else ("\n(The file didn't build before your change either, so the error may be in "
                                          "other code of the file: fix that with edit_file.)")
@@ -3993,7 +4009,7 @@ class ForkEngine:
             except (ObjdiffError, ForkError) as e:
                 undo()
                 return {"text": f"❌ objdiff couldn't compare (your change was undone): {e}", "score": None, "matched": False}
-            if quiet is None:
+            if quiet is None and record:
                 d.rows = with_constant_values(d.rows, consoles.get(cfg.get("platform")), fp)
                 self.net.keep_diff(agent.id, fn["id"], d.rows, objdiff.LEGEND)
             broken = sorted(n for n in protected if n and (d.unit_scores.get(n) or 0) < 100)
@@ -4005,7 +4021,7 @@ class ForkEngine:
                 own = None
                 if d.match_percent is not None:
                     own = max(1, len(d.literals)) if d.literals else scaled(d.match_percent, fn["n_insns"])
-                if quiet is None:  # an attempt, never the best: release puts the best back in the file
+                if quiet is None and record:  # an attempt, never the best: release puts the best back in the file
                     self.net._record(fn, agent, own, code, 0, compiled=True, best=False)
                 listed = ", ".join(broken[:8])
                 if own is None:
@@ -4032,7 +4048,7 @@ class ForkEngine:
                 raise overwritten()
             if left_out:
                 undo()
-                if quiet is None:
+                if quiet is None and record:
                     self.net._record(fn, agent, None, code, 0, compiled=True)
                 stall = self.net.stall_note(fn["id"], agent.id) if quiet is None else ""
                 return {"text": f"❌ NOT COMPILED (your change was undone): your code went into an `#if` branch of "
@@ -4043,7 +4059,7 @@ class ForkEngine:
                 raise overwritten()
             if not ok[0]:
                 undo()
-                if quiet is None:
+                if quiet is None and record:
                     self.net._record(fn, agent, None, code, 0, compiled=True)
                 stall = self.net.stall_note(fn["id"], agent.id) if quiet is None else ""
                 return {"text": f"❌ REJECTED and undone: {unit.source} is linked into the game, and with your change "
@@ -4054,7 +4070,7 @@ class ForkEngine:
             matched = d.matched
             if not matched and not keep and not was_matched:  # tried, not kept: the file stays as it was
                 undo()
-                if quiet is None or score < quiet:
+                if record and (quiet is None or score < quiet):
                     self.net._record(fn, agent, score, code, 0, compiled=True)
                 return {"text": f"{percent_text(pct)} match (score {score}); not kept in {unit.source}", "score": score,
                         "matched": False, "percent": pct}
@@ -4067,7 +4083,7 @@ class ForkEngine:
                 # the one the notes and the brief call the best (an agent found its 91.8% try there, not its 92.3%).
                 # A tie that's no better than what the file has gains nothing, so it isn't written either
                 undo()
-                if quiet is None:
+                if quiet is None and record:
                     self.net._record(fn, agent, score, code, 0, compiled=True)
                 stall = self.net.stall_note(fn["id"], agent.id)
                 text = remembered(f"{percent_text(pct)} match (score {score}), "
@@ -4084,7 +4100,7 @@ class ForkEngine:
                     db.execute("UPDATE functions SET meta=json_set(COALESCE(meta, '{}'), '$.real', ?) WHERE id=?",
                                (structor, fn["id"]))
             if was_matched:  # a rewrite of a matched function must keep matching
-                if quiet is None:  # a polishing helper's compiles count too (not as a match)
+                if quiet is None and record:  # a polishing helper's compiles count too (not as a match)
                     self.net._record(fn, agent, score, code, 0)
                 if not matched:
                     undo()
@@ -4096,7 +4112,8 @@ class ForkEngine:
                                                         f"Edited by {agent.name} with decompdecomp.")
                 return {"text": f"✅ {fn['name']} still matches; your tidier version is committed.{_renamed_note(d)}",
                         "score": 0, "matched": True}
-            self.net._record(fn, agent, score, code, 0, matched=matched)
+            if record or matched:
+                self.net._record(fn, agent, score, code, 0, matched=matched)
             self._apply_scores(proj, fn["unit"], d.unit_scores, skip=fn["id"], agent=agent, text=after,
                                via=f"unit diff after a compile of {fn['name']}")
             self._remember(proj, fp, unit, d)
@@ -4711,13 +4728,13 @@ class ForkEngine:
     def release(self, agent: Agent, slug: str, function: str, notes: str, not_c: bool = False) -> str:
         fn = self._fn(slug, function)
         if (link := self.net.links.get(slug)) is not None:
-            link.call("/collab/release", agent, function=fn["name"], notes=notes, not_c=not_c)
+            self.net.room_release(link, agent, fn, notes=notes, not_c=not_c)
         latest = self.net.store.one("SELECT score FROM attempts WHERE function_id=? AND agent_id=? ORDER BY id DESC LIMIT 1",
                                     fn["id"], agent.id, tries=True)
         if (fn["best_source"] and fn["status"] != "matched" and latest and latest["score"] is not None
                 and fn["best_score"] is not None and latest["score"] > fn["best_score"]):
-            try:  # leave the file at its best state for the next agent
-                self.attempt(agent, slug, function, fn["best_source"])
+            try:  # leave the file at its best state for the next agent, without spending another helper attempt
+                self.attempt(agent, slug, function, fn["best_source"], record=False)
             except NetworkError:
                 pass
         return Network.release(self.net, agent, function, notes, slug, not_c)

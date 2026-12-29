@@ -430,6 +430,41 @@ const settle = async () => { for (let i = 0; i < SETTLE_TICKS; i++) await tick()
       document.getElementById = original;
     }
   })()`, ctx);
+  // #432: per-function attempt limit saves to /api/max-attempts, rejects bad values, and reverts on server refusal
+  checks.maxAttempts = await vm.runInContext(`(async () => {
+    const was = { slug: S.slug, ov: S.ov, api, toast };
+    const elements = {};
+    const original = document.getElementById;
+    const notes = [];
+    document.getElementById = (id) => {
+      if (id !== "maxAttempts" && id !== "maxAttemptsHint") return original(id);
+      return elements[id] || (elements[id] = { value: "", textContent: "" });
+    };
+    const calls = [];
+    try {
+      toast = (html) => notes.push(String(html));
+      S.slug = "a"; S.ov = { slug: "a", kind: "rom", max_attempts: 0 };
+      renderMaxAttempts(S.ov);
+      const initial = { value: elements.maxAttempts.value, text: elements.maxAttemptsHint.textContent };
+      api = async (url, opts) => { calls.push([url, opts]); return { ...S.ov, max_attempts: opts.body.max_attempts }; };
+      await setMaxAttempts("25");
+      const saved = { url: calls[0][0], body: calls[0][1].body, value: elements.maxAttempts.value, text: elements.maxAttemptsHint.textContent };
+      await setMaxAttempts("-4");  // refused client-side: no API call, reverts to 25
+      const invalidReverted = { value: elements.maxAttempts.value, callCount: calls.length };
+      api = async () => { throw new Error("The project is read-only."); };
+      await setMaxAttempts("50");
+      const reverted = elements.maxAttempts.value;
+      const revertedText = elements.maxAttemptsHint.textContent;
+      renderMaxAttempts({ slug: "a", kind: "rom", max_attempts: 0, room: { role: "guest", max_attempts: 12 } });
+      const guestHostOnly = { value: elements.maxAttempts.value, text: elements.maxAttemptsHint.textContent };
+      renderMaxAttempts({ slug: "a", kind: "rom", max_attempts: 8, room: { role: "guest", max_attempts: 12 } });
+      const guestBoth = { value: elements.maxAttempts.value, text: elements.maxAttemptsHint.textContent };
+      return { initial, saved, invalidReverted, reverted, text: revertedText, guestHostOnly, guestBoth, notes };
+    } finally {
+      api = was.api; toast = was.toast; S.slug = was.slug; S.ov = was.ov;
+      document.getElementById = original;
+    }
+  })()`, ctx);
   // a project whose folder was deleted: its home card says so and Remove sends its database records away
   checks.missingProject = await vm.runInContext(`(async () => {
     const was = { projects: S.projects, dialog, api, showHome, loadNav, toast };

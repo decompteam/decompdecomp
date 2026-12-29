@@ -30,6 +30,7 @@ async function openProject(slug, tab = "overview") {
   L.q = ""; L.filter = "all"; L.limit = FUNCTION_ROWS; $("fnSearch").value = "";
   $("instrEdit").value = S.ov.instructions || "";
   renderClaimOrder(S.ov);
+  renderMaxAttempts(S.ov);
   renderHeader(S.ov);
   markNav();
   const setup = fork && !S.ov.ready;
@@ -157,7 +158,7 @@ async function poll() {
       if (s.feed.length) S.seq[s.id] = Math.max(S.seq[s.id] || 0, s.feed[s.feed.length - 1].seq);
     }
     addThoughts(live.sessions, first);
-    if (S.tab === "agents") renderSessions(live.sessions);
+    if (S.tab === "agents") { renderSessions(live.sessions); renderMaxAttemptsHint(live.overview); }
     renderNow(live.claims);
     renderStats(live.overview);
     const claimSig = live.claims.map((c) => c.name + "\u0000" + c.agent).join("\n");

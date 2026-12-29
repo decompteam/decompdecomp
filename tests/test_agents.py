@@ -1115,13 +1115,22 @@ def test_removing_a_room_helper_releases_its_function_at_the_host(tmp_path, quie
     host.claim_row(host_agent, "game", "f0")
 
     class RoomLink:
+        room = "game"
+        member = "alex"
+        max_attempts = 0
+
         def __init__(self):
             self.releases = []
 
-        def call(self, route, agent, /, **data):
-            assert route == "/collab/release"
-            self.releases.append((route, agent.name, data["function"]))
-            host.release(host_agent, data["function"], data["notes"], "game")
+        def flush_reports(self):
+            pass
+
+        def host_attempts_snapshot(self):
+            return {}, False
+
+        def release(self, agent, function, *, notes="", not_c=False, compiles=0, claim_id=""):
+            self.releases.append(("/collab/release", agent.name, function))
+            host.release(host_agent, function, notes, "game")
 
     room = net.links["game"] = RoomLink()
     m.remove(sid)
