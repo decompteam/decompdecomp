@@ -6,6 +6,7 @@ the version record a library carries)."""
 import json
 import os
 import re
+import secrets
 import shutil
 import struct
 import subprocess
@@ -14,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from decompnet import consoles, kits, toolchains
+from decompnet import consoles, kits, toolchains, wsl
 from decompnet.consoles.pc import scratch as pc
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "decompnet"
@@ -514,22 +515,30 @@ def test_your_copy_of_a_packs_compiler_builds_the_same_object_from_your_folder(t
     the pack's whole command (the PS1's maspsx and assembler, wibo for CodeWarrior), read where it is."""
     import shutil
 
-    from decompnet.compiler import compile_source
+    from decompnet.compiler import _link_dir, compile_source
     from decompnet.project import compiler_config
 
     if toolchains.installed(pack) is None:
         pytest.skip(f"needs the {pack} pack")
     if toolchains.get(pack).via_vm:  # (a Mac's copy of a Linux pack is its archives, unpacked in the VM: no program)
         pytest.skip(f"{pack} runs in the local Linux VM here: its folder holds no compiler to copy")
-    real = toolchains.require(pack).parent
+    if toolchains.get(pack).via_wsl and not wsl.status()[0]:
+        pytest.skip("needs a working WSL 2 distribution")
+    console = next(c for c in consoles.CONSOLES if any(x.id == pack for x in getattr(c, "fixed_compilers", ())))
+    real = toolchains.root()
     scratch = tmp_path / "toolchains"
     scratch.mkdir()
     for entry in real.iterdir():  # (the packs it needs besides, as installed; nothing of them is changed)
-        (scratch / entry.name).symlink_to(entry)
+        if entry.name == console.kits[0] or not entry.is_dir():
+            continue
+        _link_dir(entry, scratch / entry.name)
     monkeypatch.setenv("DECOMPNET_TOOLCHAINS", str(scratch))
+    # (WSL's copy of `mine` in its /tmp: in the user's WSL home, every run would leave another one for good)
+    stage = f"/tmp/decompnet-{secrets.token_hex(8)}"
+    monkeypatch.setattr(wsl, "_cache_directory", lambda: stage)
     mine = tmp_path / "my compiler"
-    shutil.copytree(toolchains.require(pack), mine, symlinks=True)
-    console = next(c for c in consoles.CONSOLES if any(x.id == pack for x in getattr(c, "fixed_compilers", ())))
+    # (without the pack's install manifest, which a copy of the user's own doesn't have)
+    shutil.copytree(toolchains.require(pack), mine, symlinks=True, ignore=shutil.ignore_patterns(toolchains.MANIFEST))
     _add(console.kits[0], mine)
     own = next(c for c in kits.compilers(console.kits) if c.like == pack)
     assert own.version in [c.id for c in console.compilers]
@@ -539,7 +548,9 @@ def test_your_copy_of_a_packs_compiler_builds_the_same_object_from_your_folder(t
              for t in (pack, own.version)]
     assert all(r.ok for r in built), [r.log for r in built]
     cfg = compiler_config(tmp_path, {"compiler": {"toolchain": own.version, "flags": flags}})
-    assert any(str(mine.resolve()) in a for a in cfg.cmd) and str(mine.resolve()) in cfg.ro_paths
+    # in WSL the copy is staged into WSL's own filesystem cache (prepare_tools), still named for `mine`
+    where = f"/{mine.name}" if cfg.wsl else str(mine.resolve())
+    assert any(where in a for a in cfg.cmd) and str(mine.resolve()) in cfg.ro_paths
     assert _code(built[0].obj) == _code(built[1].obj)
 
 
@@ -560,8 +571,8 @@ def _code(obj: bytes) -> dict:
 def test_each_installed_pack_is_known_as_itself():
     """A pack's own folder, read as your own copy, runs like that pack alone: its version is read as a whole number
     ("2.96" isn't "3.2"), and from a program's version record (CodeWarrior PS2 3.0.1.145). The PS1's two GCC 2.7.2s
-    are one version run two ways: a copy of either is offered as both. CodeWarrior PSP's builds are one version run one
-    way: a copy of any is offered as the first."""
+    are one version run two ways: a copy of either is offered as both. CodeWarrior PSP's builds and SN's EE-GCC 2.95.3
+    builds (114 and 136) are one version run one way: a copy of any is offered as the first."""
     from decompnet.kits import owncompiler
 
     both = {"gcc-2.7.2-psx", "gcc-2.7.2-cdk-psx"}
@@ -571,7 +582,8 @@ def test_each_installed_pack_is_known_as_itself():
             if toolchains.installed(pack) is None or toolchains.get(pack).via_vm:
                 continue  # (a pack run in the local Linux VM keeps only its archives here: no program to read)
             got = [c.like for c in kit.compilers(toolchains.require(pack))]
-            known = "mwccpsp-3.0.1-b121" if pack.startswith("mwccpsp-3.0.1-") else pack
+            known = ("mwccpsp-3.0.1-b121" if pack.startswith("mwccpsp-3.0.1-")
+                     else "ee-gcc-2.95.3" if pack == "ee-gcc-2.95.3-114" else pack)
             assert got == [known] or (pack in both and set(got) == both), (pack, got)
             checked += 1
     if not checked:

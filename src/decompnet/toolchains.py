@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import http.client
 import json
 import os
 import platform as _platform
@@ -258,12 +259,19 @@ def spaceless(folder: Path) -> Path:
 
 def path(tid: str, linux: bool | None = None, *, vm: bool | None = None) -> Path:
     """Where a toolchain is installed; VM and WSL copies are separate from native installations."""
+    tc = None
     if vm is None:
-        vm = linux is None and tid in _registry_data() and get(tid).via_vm
+        if linux is None and tid in _registry_data():
+            tc = get(tid)
+            vm = tc.via_vm
+        else:
+            vm = False
     if vm:
         return root() / 'linux-vm' / tid
     if linux is None:
-        linux = tid in _registry_data() and get(tid).via_wsl
+        if tc is None and tid in _registry_data():
+            tc = get(tid)
+        linux = tc is not None and tc.via_wsl
     return root() / "wsl" / tid if linux else root() / tid
 
 
@@ -328,7 +336,7 @@ def changed(tid: str, manifest: dict, where: Path | None = None) -> bool:
     made before installs recorded their entry's fingerprint is judged by the archives it records; one that still
     matches is given the fingerprint (in `where`, its folder, when it can be written), so a later change to the entry
     is seen too."""
-    tc = registry().get(tid)
+    tc = _entry(tid)
     if tc is None:  # (a project names a toolchain decompdecomp doesn't have: known())
         return False
     linux = bool(manifest.get("wsl") or manifest.get("linux_vm"))
@@ -451,10 +459,27 @@ def _download(url: str, dest: Path, log) -> None:
         part.unlink(missing_ok=True)
 
 
+def _mirror_base() -> str:
+    """Effective primary mirror base URL. DECOMPNET_MIRROR_URL takes precedence (empty string disables all mirrors);
+    otherwise live site_config may advertise an updated https:// mirror base before falling back to MIRROR_URL."""
+    env_base = os.environ.get("DECOMPNET_MIRROR_URL")
+    if env_base is not None:
+        return env_base.strip().rstrip("/")
+    try:
+        from .app import site_config
+
+        live = site_config.mirror_base_url()
+        if live:
+            return live.rstrip("/")
+    except Exception:  # noqa: BLE001
+        pass
+    return MIRROR_URL.rstrip("/")
+
+
 def _mirror_url(url: str, sha256: str, filename: str | None = None) -> str | None:
     """Content-addressed mirror URL on files.decompdecomp.xyz for pinned open-source archives.
     Disabled when DECOMPNET_MIRROR_URL is empty, for non-HTTP URLs (tests' file://), or without a sha256."""
-    base = os.environ.get("DECOMPNET_MIRROR_URL", MIRROR_URL).strip().rstrip("/")
+    base = _mirror_base()
     if not base or not sha256:
         return None
     parsed = urllib.parse.urlparse(url)
@@ -466,6 +491,22 @@ def _mirror_url(url: str, sha256: str, filename: str | None = None) -> str | Non
     return f"{base}/toolchains/sha256/{sha256}/{urllib.parse.quote(name, safe='._-+')}"
 
 
+def _extra_mirror_urls(url: str, sha256: str) -> list[str]:
+    """Additional https:// mirror URLs advertised by live site_config for an exact pinned sha256."""
+    env_base = os.environ.get("DECOMPNET_MIRROR_URL")
+    if not sha256 or (env_base is not None and not env_base.strip()):
+        return []
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return []
+    try:
+        from .app import site_config
+
+        return [m for m in site_config.extra_mirrors(sha256) if m != url]
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def _download_with_mirror(
     url: str,
     dest: Path,
@@ -475,20 +516,36 @@ def _download_with_mirror(
     filename: str | None = None,
     proprietary: bool = False,
 ) -> None:
-    """Download `url` into `dest`, trying the open-source mirror first and falling back to upstream.
+    """Download `url` into `dest`, trying open-source mirrors first and falling back to upstream.
     Proprietary toolchains, unpinned archives, and non-HTTP URLs go straight to `url`."""
-    mirror = None if proprietary else _mirror_url(url, sha256, filename)
-    if not mirror:
+    candidates: list[str] = []
+    if not proprietary:
+        primary = _mirror_url(url, sha256, filename)
+        if primary:
+            candidates.append(primary)
+        for extra in _extra_mirror_urls(url, sha256):
+            if extra not in candidates:
+                candidates.append(extra)
+    if not candidates:
         _download(url, dest, log)
         return
-    try:
-        _download(mirror, dest, log)
-        if _sha256(dest) == sha256:
-            return
-        log(f"  mirror checksum mismatch for {mirror}; falling back to upstream {url}")
-        dest.unlink(missing_ok=True)
-    except (urllib.error.URLError, TimeoutError, OSError) as mirror_error:
-        log(f"  mirror unavailable ({mirror_error}); falling back to upstream {url}")
+    for mirror in candidates:
+        try:
+            _download(mirror, dest, log)
+            if _sha256(dest) == sha256:
+                return
+            log(f"  mirror checksum mismatch for {mirror}; falling back to upstream {url}")
+            dest.unlink(missing_ok=True)
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+            UnicodeEncodeError,
+        ) as mirror_error:
+            log(f"  mirror unavailable ({mirror_error}); falling back to upstream {url}")
+            dest.unlink(missing_ok=True)
     _download(url, dest, log)
 
 
