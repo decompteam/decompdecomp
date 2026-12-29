@@ -135,8 +135,8 @@ Where to start on a gap:
 
 - **Matches that read like the original.** A match whose C reaches the bytes through a trick that steers the
   compiler (a `volatile` local, an empty block, `do { } while (0)` in a body without `break`, `x = x;`, `+ 0`
-  outside subscripts) is still saved, and its helper is told which line hides what (`fakematch.py`, the new
-  `rules` guide every helper reads up front). The polishing brief lists the tricks to take out, rewriting or
+  outside subscripts) is still saved, and its helper is told which line hides what (`fakematch.py`, with the new
+  `rules` guide available via `guide("rules")`). The polishing brief lists the tricks to take out, rewriting or
   editing an already-matched function (`make_readable`, `compile_and_diff`, `edit_file`) refuses newly added tricks
   (including `register`), and the permuter no longer judges rewrites that add one. The shared and console guides
   no longer teach meaningless temporaries, empty blocks or padding members.

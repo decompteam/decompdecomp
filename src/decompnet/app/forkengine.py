@@ -4983,9 +4983,11 @@ class ForkEngine:
 
     def _check_edit_tricks(self, proj, fp: ForkProject, units: list, bases: dict, text: str, updated: str) -> None:
         """Refuse an `edit_file` of a unit source that adds a fakematch trick to an already-matched function whose
-        visible definition changed, before anything is written or built."""
+        visible definition changed, before anything is written or built. Scans `text` and `updated` in one pass each
+        (`csource.index`) so large files with hundreds of matched functions stay O(file size)."""
         if text == updated:
             return
+        matched: list[tuple[dict, list[str]]] = []
         for u in units:
             before_scores = bases[u.name][0] if bases[u.name][0] is not None else self._last_scores(proj, u)
             held = self._held(proj, u.name, text)
@@ -4996,22 +4998,62 @@ class ForkEngine:
                 sym = meta.get("symbol") or r["name"]
                 was_matched = ((before_scores.get(sym) or 0) >= 100 and sym not in held
                                if before_scores is not None else r["status"] == "matched")
-                if not was_matched:
-                    continue
-                names = self._names(meta, r)
-                old_span, old_parked = self._visible_span(fp, text, names)
-                new_span, new_parked = self._visible_span(fp, updated, names)
-                if new_span is None or new_parked:
-                    continue
-                old_fn = text[old_span[0]:old_span[1]] if old_span and not old_parked else ""
-                new_fn = updated[new_span[0]:new_span[1]]
-                if old_fn == new_fn:
-                    continue
-                if (added := fakematch.added_findings(old_fn, new_fn)):
-                    raise NetworkError(f"{r['name']} already matches, and your edit adds a trick that steers the "
-                                       "compiler, which the matching one doesn't have:\n"
-                                       + fakematch.listing(added) + "\nThe file was not changed. "
-                                       "Send an edit without the trick (guide(\"rules\")).")
+                if was_matched:
+                    matched.append((r, self._names(meta, r)))
+        if not matched:
+            return
+        wanted = {n.split("::")[-1] for _, names in matched for n in names}
+        old_idx = csource.index(text, wanted)
+        new_idx = csource.index(updated, wanted)
+        macro_undef: dict[str, bool] = {}
+
+        def never_defined(macros: set[str]) -> set[str]:
+            missing = macros - macro_undef.keys()
+            if missing:
+                undef = fp.never_defined(missing)
+                for m in missing:
+                    macro_undef[m] = m in undef
+            return {m for m in macros if macro_undef[m]}
+
+        def visible_span(idx: csource.FileIndex,
+                         names: list[str]) -> tuple[tuple[int, int] | None, tuple[int, str] | None]:
+            if not idx.can_lookup(names):
+                return self._visible_span(fp, idx.text, names)
+            hit, span = None, None
+            for n in names:
+                if (s := idx.find(n)) is not None:
+                    hit, span = n, s
+                    break
+            if span is None:
+                return None, None
+            cnames = {m for m in idx.condition_names(span[0]) if project_macro(m)}
+            parked = idx.hidden_by(span[0], cnames)
+            if parked is not None:
+                parked = idx.hidden_by(span[0], never_defined(cnames) if cnames else set())
+            if parked:
+                for look in dict.fromkeys([hit, *names]):
+                    for start, end, is_scope, opens in idx.candidates(look):
+                        if start < span[1] or not is_scope or not opens:
+                            continue
+                        sc_names = {m for m in idx.condition_names(start) if project_macro(m)}
+                        if idx.surely_compiled(start, never_defined(sc_names) if sc_names else set()):
+                            return (start, end), None
+            return span, parked
+
+        for r, names in matched:
+            old_span, old_parked = visible_span(old_idx, names)
+            new_span, new_parked = visible_span(new_idx, names)
+            if new_span is None or new_parked:
+                continue
+            old_fn = text[old_span[0]:old_span[1]] if old_span and not old_parked else ""
+            new_fn = updated[new_span[0]:new_span[1]]
+            if old_fn == new_fn:
+                continue
+            if (added := fakematch.added_findings(old_fn, new_fn)):
+                raise NetworkError(f"{r['name']} already matches, and your edit adds a trick that steers the "
+                                   "compiler, which the matching one doesn't have:\n"
+                                   + fakematch.listing(added) + "\nThe file was not changed. "
+                                   "Send an edit without the trick (guide(\"rules\")).")
 
     def _edit_source(self, agent: Agent, proj, fp: ForkProject, p: Path, rel: str, units: list, old: str, new: str,
                      message: str) -> str:

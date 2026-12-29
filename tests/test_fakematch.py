@@ -30,6 +30,14 @@ def body(*lines: str) -> str:
     ("do { a++; } while (0);", fakematch.DO_WHILE_0),
     ("do { switch (a) { case 1: break; } } while (0);", fakematch.DO_WHILE_0),
     ("do { while (a) { if (b) break; } } while (0);", fakematch.DO_WHILE_0),
+    ("do { while (a) if (b) break; } while (0);", fakematch.DO_WHILE_0),
+    ("do { while (a) break; } while (0);", fakematch.DO_WHILE_0),
+    ("do { for (a = 0; a < b; a++) if (b) break; } while (0);", fakematch.DO_WHILE_0),
+    ("do { while (a) if (b) { break; } } while (0);", fakematch.DO_WHILE_0),
+    ("do { while (a) if (b) a++; else break; } while (0);", fakematch.DO_WHILE_0),
+    ("do { do break; while (a); } while (0);", fakematch.DO_WHILE_0),
+    ("do { switch (a) case 1: break; } while (0);", fakematch.DO_WHILE_0),
+    ("do { while (a) done: break; } while (0);", fakematch.DO_WHILE_0),
     ("if (0) { a = 2; }", fakematch.CONSTANT_IF),
     ("if (1) { a = 2; }", fakematch.CONSTANT_IF),
     ("if (a) { }", fakematch.EMPTY_IF),
@@ -71,6 +79,16 @@ def test_first_statement_empty_block_and_bare_semicolon_are_caught():
 @pytest.mark.parametrize("line", [
     "*(volatile u8 *)0xA4600010 = a;",  # a hardware register, through a pointer
     "volatile u32 *reg = (volatile u32 *)0xA4600010;",
+    "volatile u32 *p, *q;",
+    "extern volatile u32 REG;",  # external hardware register, not a local
+    "volatile extern u32 REG;",
+    "extern volatile u32 REG1, REG2;",
+    "extern volatile u32 get_reg(void);",
+    "extern s32 * volatile g_reg;",
+    "typedef volatile u32 vu32;",
+    "volatile s32 (*fn)(s32);",
+    "volatile s32 (*arr)[4];",
+    "volatile s32 (&ref_arr)[4] = g_arr;",
     "volatile int &ref = r;",  # C++ volatile reference
     "const volatile int &cref = r;",
     "b = (volatile s32)a;",  # a cast, not a local
@@ -80,6 +98,10 @@ def test_first_statement_empty_block_and_bare_semicolon_are_caught():
     "switch (a) { case 1: ; default: break; }",
     "do { if (!a) break; g(); } while (0);",  # structured single-exit cleanup
     "do { if (!a) { break; } g(); } while (0);",
+    "do { while (a) if (b) a++; break; } while (0);",  # direct break after unbraced inner loop
+    "do { while (a) ; break; } while (0);",
+    "do { if (a) do { break; } while (b); else break; } while (0);",
+    "do { if (a) { while (b) break; } if (b) break; } while (0);",
     "struct S arr[2] = { {}, {} };",  # nested empty aggregate initialisers
     "struct S grid[2][2] = { { {} } };",
     "struct Local { volatile s32 busy; };",  # local struct member, not a volatile local
@@ -213,6 +235,45 @@ def test_a_variant_adds_a_trick_only_when_it_has_more_than_its_base():
     assert not fakematch.added(body("register s32 c = b;"), body("register s32 c = b + 1;"))
 
 
+def test_counts_per_occurrence_and_per_declarator():
+    """Tricks are counted per occurrence/declarator, not once per line: splitting a multi-declarator line into two
+    lines is not an added trick, and packing extra tricks onto an existing line is caught."""
+    # Splitting `volatile s32 x, y;` or `register s32 x, y;` onto two lines preserves the declarator count (2 == 2)
+    vol_one = body("volatile s32 x, y;")
+    vol_two = body("volatile s32 x;", "volatile s32 y;")
+    assert len(fakematch.findings(vol_one)) == 2 and len(fakematch.findings(vol_two)) == 2
+    assert not fakematch.added(vol_one, vol_two) and fakematch.added_findings(vol_one, vol_two) == []
+    assert not fakematch.added(vol_two, vol_one)
+    assert fakematch.added(body("volatile s32 x;"), vol_one)
+
+    reg_one = body("register s32 x, y;")
+    reg_two = body("register s32 x;", "register s32 y;")
+    assert not fakematch.added(reg_one, reg_two) and fakematch.added_findings(reg_one, reg_two) == []
+    assert not fakematch.added(reg_two, reg_one)
+    assert fakematch.added(body("register s32 x;"), reg_one)
+
+    # Extra occurrences on the SAME line are caught
+    assert fakematch.added(body("a = a;"), body("a = a; a = a; a = a;"))
+    tripled = fakematch.added_findings(body("a = a;"), body("a = a; a = a; a = a;"))
+    assert len(tripled) == 3 and "(x3)" in fakematch.listing(tripled)
+    assert fakematch.added(body("b = a + 0;"), body("b = a + 0 + 0;"))
+    assert fakematch.added(body("a++; { }"), body("a++; { } { }"))
+    assert fakematch.added(body("a++; ;"), body("a++; ; ;"))
+
+    # Mixed pointer/value declarators, initialisers with commas, and `for (` init clauses
+    assert len(fakematch.findings(body("volatile s32 *p, x;"))) == 1
+    assert len(fakematch.findings(body("volatile s32 x, *p;"))) == 1
+    assert len(fakematch.findings(body("s32 * volatile p, * volatile q;"))) == 2
+    assert len(fakematch.findings(body("s32 * volatile p, *q;"))) == 1
+    assert len(fakematch.findings(body("volatile s32 * volatile p;"))) == 1
+    assert len(fakematch.findings(body("volatile s32 a = f(1, 2), b[2] = { 3, 4 };"))) == 2
+    assert len(fakematch.findings(body("volatile Vec2 v(a * b);"))) == 1
+    assert len(fakematch.findings(body("extern volatile u32 REG; volatile s32 x;"))) == 1
+    assert len(fakematch.findings(body("for (volatile s32 i = 0, j = 0; i < a; i++) { }"))) == 2
+    assert not fakematch.added(body("for (register s32 i = 0, j = 0; i < a; i++) { }"),
+                               body("register s32 i;", "register s32 j;", "for (i = 0; i < a; i++) { }"))
+
+
 def test_a_match_note_names_the_tricks_and_says_how_to_replace_them():
     assert fakematch.note(body("b++;"), "AGAIN") == ""
     text = fakematch.note(body("volatile s32 v = a;", "a = a;"), "AGAIN")
@@ -222,13 +283,16 @@ def test_a_match_note_names_the_tricks_and_says_how_to_replace_them():
     assert "and 2 more" in many
 
 
-def test_every_helper_reads_the_rules_guide_up_front(tmp_path, monkeypatch):
+def test_every_helper_is_pointed_to_the_rules_guide_without_inflating_up_front_prompt(tmp_path, monkeypatch):
+    """`rules` is an on-demand guide pointed to from every prompt and guide, not stuffed into `up_front` (which
+    pushed 16K local-context API helpers past their request budget)."""
     rules = tools.guide_text("rules")
     assert "rules" in tools.GUIDES and "## Fakematches" in rules
     assert "Nothing checks these" not in rules
     for platform, kind in (("n64", "rom"), ("ps2", "rom"), ("gc", "fork"), ("pc", "fork")):
-        assert "## Fakematches" in tools.up_front(platform, kind, ""), (platform, kind)
-    # Fork prompt's Guides list also names guide("rules"), even when up-front guides are omitted
+        front = tools.up_front(platform, kind, "")
+        assert "## Fakematches" not in front, (platform, kind)
+        assert "rules" in front, (platform, kind)
     net = RomNetwork(tmp_path / "app.db", tmp_path / "ws")
     manager = agents.Manager(net, tmp_path, "http://127.0.0.1:1/mcp")
     session = agents.Session("1", "claude", "claude-1", "p", "claude-1", {})
@@ -236,6 +300,45 @@ def test_every_helper_reads_the_rules_guide_up_front(tmp_path, monkeypatch):
         "kind": "fork", "origin": "scratch", "title": "Game", "platform": "pc", "platform_name": "Windows PC",
         "compiler": {"toolchain": ""}})
     assert 'guide("rules")' in manager._prompt(session)
+    monkeypatch.setattr(net, "overview", lambda slug: {
+        "kind": "rom", "title": "Game", "platform": "n64", "compiler": {"toolchain": "gcc-2.7.2-kmc"}})
+    assert 'guide("rules")' in manager._prompt(session)
+
+
+def test_api_agent_on_16k_rom_context_stays_within_budget(tmp_path, monkeypatch):
+    """Compiler-free regression test for local 16K-context API helpers on an N64 KMC ROM project: keeping `rules`
+    on demand leaves comfortable headroom below 16384 * 3 bytes across multi-turn tool output and a 400 trim retry."""
+    import httpx
+
+    from decompnet.agents import api
+
+    net, agent = _rom_net(tmp_path, monkeypatch)
+    big_asm = "\n".join(f"  8000{k:04x}: addiu $sp, $sp, -0x20  # instr {k}" for k in range(180))
+    monkeypatch.setattr(net, "get_function", lambda name, slug, ag, start=0: f"FUNCTION {name}\n{big_asm}\n")
+    manager = agents.Manager(net, tmp_path, "http://127.0.0.1:1/mcp")
+    script = iter([
+        {"tool_calls": [{"id": str(k), "type": "function", "function": {
+            "name": "get_function", "arguments": json.dumps({"function": "fn_a" if k % 2 == 0 else "fn_b"})}}]}
+        for k in range(6)
+    ] + [{"content": "done"}])
+    sizes, refused = [], []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/props":
+            return httpx.Response(200, json={"default_generation_settings": {"n_ctx": 16384}})
+        size = len(request.content)
+        if size > 30000 and not refused:
+            refused.append(size)
+            return httpx.Response(400, json={"error": {"message": "the request exceeds the available context size"}})
+        sizes.append(size)
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": None} | next(script)}]})
+
+    real = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    s = agents.Session("api-16k", "api", "Test", "rom", agent.name,
+                       {"base_url": "http://127.0.0.1:8080/v1", "model": "local"})
+    assert api.API.run(manager, s, agent) is True
+    assert len(sizes) == 7 and max(sizes) < 16384 * 3 and refused
 
 
 def _rom_net(tmp_path, monkeypatch):
@@ -439,6 +542,76 @@ def test_fork_edit_source_refuses_adding_tricks_to_matched_functions_and_allows_
                                    "int other(int y) {\n    return y + 2;\n}",
                                    "int other(int y) {\n    y = y;\n    return y + 2;\n}")
     assert out_open.startswith("✅") and "y = y;" in src_path.read_text(encoding="utf-8")
+
+    # Adding `extern volatile u32 REG;` inside matched `work` is allowed (external hardware register, not a local)
+    out_ext = net.forks.edit_file(agent, "proj", "src/unit.c",
+                                  "int work(int val) {\n    return val + 1;\n}",
+                                  "int work(int val) {\n    extern volatile u32 REG;\n    return val + (int)REG;\n}")
+    assert out_ext.startswith("✅") and "extern volatile u32 REG;" in src_path.read_text(encoding="utf-8")
+
+    # Flipping `#if 0` -> `#if 1` to expose a parked volatile draft as the visible definition is refused
+    before_flip = src_path.read_text(encoding="utf-8")
+    with pytest.raises(NetworkError, match="`volatile` on a local"):
+        net.forks.edit_file(agent, "proj", "src/unit.c", "#if 0", "#if 1")
+    assert src_path.read_text(encoding="utf-8") == before_flip
+
+
+def test_fork_edit_source_allows_splitting_existing_volatile_and_refuses_same_line_additions(tmp_path, monkeypatch):
+    """Per-declarator / per-occurrence counting in `edit_file`: splitting `volatile int x, y;` across two lines
+    passes, while turning `x = x;` into `x = x; x = x; x = x;` on the same line is refused."""
+    text = "int work(int a) {\n    volatile int x, y;\n    x = a;\n    y = x;\n    a = a;\n    return y;\n}\n"
+    net, _, src_path, agent = _fork_rig(tmp_path, monkeypatch, text, work_matched=True)
+    out = net.forks.edit_file(agent, "proj", "src/unit.c",
+                              "    volatile int x, y;",
+                              "    volatile int x;\n    volatile int y;")
+    assert out.startswith("✅")
+    after_split = src_path.read_text(encoding="utf-8")
+    with pytest.raises(NetworkError, match="self-assignment"):
+        net.forks.edit_file(agent, "proj", "src/unit.c", "    a = a;", "    a = a; a = a; a = a;")
+    assert src_path.read_text(encoding="utf-8") == after_split
+
+
+def test_fork_edit_source_guard_is_fast_on_large_files(tmp_path, monkeypatch):
+    """Single-pass indexing in `_check_edit_tricks` stays fast even on a 300-function (~230 KB) matched unit
+    while still catching tricks added to any matched function."""
+    import time
+
+    fns = []
+    for i in range(300):
+        lines = [f"int fn_{i:04d}(int a, int b) {{", "    int sum = a + b;"]
+        for j in range(18):
+            lines.append(f"    sum += (a ^ {j}) + (b & {j + 1}); // step {j}")
+        lines.append("    return sum;\n}\n")
+        fns.append("\n".join(lines))
+    big = "\n".join(fns)
+    net, fp, src_path, agent = _fork_rig(tmp_path, monkeypatch, big, work_matched=True)
+    scores = {f"fn_{i:04d}": 100.0 for i in range(300)}
+    with net.store.tx() as db:
+        pid = db.execute("SELECT id FROM projects WHERE slug='proj'").fetchone()["id"]
+        db.execute("DELETE FROM functions WHERE project_id=?", (pid,))
+        db.executemany(
+            "INSERT INTO functions(project_id,name,size,n_insns,status,unit,meta) VALUES(?,?,?,?,?,?,?)",
+            [(pid, f"fn_{i:04d}", 64, 16, "matched", "unit", json.dumps({"symbol": f"fn_{i:04d}"}))
+             for i in range(300)],
+        )
+    monkeypatch.setattr(net.forks, "_baseline", lambda proj, f, u, txt: (dict(scores), True))
+    monkeypatch.setattr(ForkProject, "diff", lambda self, unit, sym: SimpleNamespace(
+        match_percent=100.0, matched=True, unit_scores=dict(scores),
+        literals=[], rows=[], order=[], ops={}, renamed=[], render=lambda: ""))
+
+    t0 = time.perf_counter()
+    out = net.forks.edit_file(agent, "proj", "src/unit.c",
+                              "int fn_0150(int a, int b) {\n    int sum = a + b;",
+                              "int fn_0150(int a, int b) {\n    int sum = b + a;")
+    elapsed = time.perf_counter() - t0
+    assert out.startswith("✅") and elapsed < 2.0
+
+    t1 = time.perf_counter()
+    with pytest.raises(NetworkError, match="`volatile` on a local"):
+        net.forks.edit_file(agent, "proj", "src/unit.c",
+                            "int fn_0299(int a, int b) {\n    int sum = a + b;",
+                            "int fn_0299(int a, int b) {\n    volatile int sum = a + b;")
+    assert time.perf_counter() - t1 < 2.0
 
 
 def test_simple_permuter_only_removes_register_and_never_adds_tricks():

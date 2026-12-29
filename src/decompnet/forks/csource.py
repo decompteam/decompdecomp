@@ -331,11 +331,11 @@ def surely_compiled(text: str, pos: int, undefined: set[str]) -> bool:
     return all(value is True for _, value, _ in _branches(text, pos, undefined))
 
 
-def _branches(text: str, pos: int, undefined: set[str]) -> list[list]:
-    """The conditional branches open at `pos`: [line, whether it's taken (None: can't be told), whether a branch of
-    its #if was taken before]."""
+def _branches_from(conds, undefined: set[str]) -> list[list]:
+    """The conditional branches open after `conds` (each `(line, kind, cond)`): [line, whether it's taken (None:
+    can't be told), whether a branch of its #if was taken before]."""
     stack: list[list] = []
-    for n, kind, cond in _conditionals(text, pos):
+    for n, kind, cond in conds:
         if kind in ("if", "ifdef", "ifndef"):
             v = (_condition(cond, undefined) if kind == "if" else
                  (False if cond in undefined else None) if kind == "ifdef" else (True if cond in undefined else None))
@@ -349,3 +349,169 @@ def _branches(text: str, pos: int, undefined: set[str]) -> list[list]:
         elif kind == "endif" and stack:
             stack.pop()
     return stack
+
+
+def _branches(text: str, pos: int, undefined: set[str]) -> list[list]:
+    return _branches_from(_conditionals(text, pos), undefined)
+
+
+_DEF_HEAD = re.compile(r"(?<![\w:~])((?:[\w~<>]+::)*~?[A-Za-z_]\w*)\s*\(")
+_INDEXABLE_NAME = re.compile(r"(?:[\w~<>]+::)*~?[A-Za-z_]\w*")
+_PARENS = re.compile(r"[()]")
+_PREV_DECL = re.compile(r"[\w\s\*&:<>,]+")
+_ANY_STUB = re.compile(
+    r"^[ \t]*(?:#\s*pragma\s+)?(?:INCLUDE_ASM|GLOBAL_ASM|INCLUDE_RODATA_FN)\s*"
+    r"\([^;\n]*[\"/,\s]([A-Za-z_]\w*)(?:\.s)?[\"\s]*\)\s*;?[ \t]*\n?",
+    re.M,
+)
+
+
+class FileIndex:
+    """Single-pass index of function definitions, stubs and `#if` conditionals in one source file.
+    Avoids rescanning and re-blanking the whole file per function when inspecting many functions of a large unit."""
+
+    def __init__(self, text: str, wanted_simples: set[str] | None = None):
+        self.text = text
+        clean = _blank(text)
+        ends: list[int] = []
+        states: list[bool] = []
+        opened: list[bool] = []
+        brace_stack: list[int] = []
+        brace_close: dict[int, int] = {}
+        last = 0
+        for m in re.finditer(r"[{};]", clean):
+            ch = m.group()
+            if ch == "{":
+                opened.append(bool(_SCOPE_BLOCK.search(clean[last:m.start()])))
+                brace_stack.append(m.start())
+            elif ch == "}":
+                if opened:
+                    opened.pop()
+                if brace_stack:
+                    brace_close[brace_stack.pop()] = m.start()
+            last = m.end()
+            ends.append(last)
+            states.append(all(opened))
+
+        def at_scope(pos: int) -> bool:
+            idx = bisect.bisect_right(ends, pos) - 1
+            return True if idx < 0 else states[idx]
+
+        self._by_full: dict[str, list[tuple[int, int, bool, bool]]] = {}
+        self._by_simple: dict[str, list[tuple[int, int, bool, bool]]] = {}
+        n = len(clean)
+        for m in _DEF_HEAD.finditer(clean):
+            full = m.group(1)
+            simple = full.rsplit("::", 1)[-1]
+            if wanted_simples is not None and simple not in wanted_simples:
+                continue
+            depth, i = 0, n
+            for pm in _PARENS.finditer(clean, m.end() - 1):
+                depth += 1 if pm.group() == "(" else -1
+                if depth == 0:
+                    i = pm.end()
+                    break
+            j = i
+            while j < n and clean[j].isspace():
+                j += 1
+            if j < n and clean[j] == ";":
+                continue
+            while j < n and clean[j] != "{":
+                nxt = clean.find(";", j)
+                brace = clean.find("{", j)
+                if brace == -1:
+                    j = n
+                    break
+                if nxt == -1 or brace < nxt:
+                    j = brace
+                    break
+                if any(c in clean[j:nxt] for c in "(){}="):
+                    j = n
+                    break
+                j = nxt + 1
+            if j >= n or clean[j] != "{":
+                continue
+            line_start = clean.rfind("\n", 0, m.start()) + 1
+            if clean[line_start:m.start()].strip().startswith(("#", "return", "if", "else")):
+                continue
+            start = line_start
+            prev_end = start - 1
+            while prev_end > 0:
+                prev_start = clean.rfind("\n", 0, prev_end) + 1
+                prev = clean[prev_start:prev_end].strip()
+                if prev and not prev.endswith((";", "}", "{", ")")) and not prev.startswith("#") and _PREV_DECL.fullmatch(prev):
+                    start = prev_start
+                    prev_end = prev_start - 1
+                else:
+                    break
+            close = brace_close.get(j)
+            k = close + 1 if close is not None else n
+            if k < len(text) and text[k] == "\n":
+                k += 1
+            item = (start, k, at_scope(start), ";" not in clean[i:j])
+            self._by_full.setdefault(full, []).append(item)
+            self._by_simple.setdefault(simple, []).append(item)
+
+        self._stubs: dict[str, tuple[int, int]] = {}
+        for m in _ANY_STUB.finditer(text):
+            name = m.group(1)
+            if (wanted_simples is None or name in wanted_simples) and name not in self._stubs:
+                self._stubs[name] = (m.start(), m.end())
+
+        self._cond_pos: list[int] = []
+        self._conds: list[tuple[int, str, str]] = []
+        line_no, prev_at = 1, 0
+        for m in _CONDITIONAL.finditer(clean):
+            line_no += clean.count("\n", prev_at, m.start())
+            prev_at = m.start()
+            self._cond_pos.append(m.start())
+            self._conds.append((line_no, m.group(1), m.group(2).strip()))
+        self._lines: list[str] | None = None
+
+    def can_lookup(self, names: list[str]) -> bool:
+        """True when every name in `names` that occurs in `self.text` is covered by the single-pass index
+        (exotic C++ operator names like `operator+` present in the file fall back to `find`)."""
+        return all(_INDEXABLE_NAME.fullmatch(n) or n not in self.text for n in names)
+
+    def candidates(self, name: str) -> list[tuple[int, int, bool, bool]]:
+        return self._by_full.get(name, []) if "::" in name else self._by_simple.get(name, [])
+
+    def find(self, name: str) -> tuple[int, int] | None:
+        cands = self.candidates(name)
+        if cands:
+            for start, end, is_scope, _ in cands:
+                if is_scope:
+                    return start, end
+            return cands[0][0], cands[0][1]
+        return self._stubs.get(name.split("::")[-1])
+
+    def _conds_before(self, pos: int) -> list[tuple[int, str, str]]:
+        if not self._cond_pos:
+            return []
+        return self._conds[:bisect.bisect_left(self._cond_pos, pos)]
+
+    def condition_names(self, pos: int) -> set[str]:
+        return {n for _, kind, cond in self._conds_before(pos) if kind not in ("else", "endif")
+                for n in _IDENTIFIER.findall(cond) if n != "defined"}
+
+    def hidden_by(self, pos: int, undefined: set[str]) -> tuple[int, str] | None:
+        conds = self._conds_before(pos)
+        if not conds:
+            return None
+        for n, value, _ in _branches_from(conds, undefined):
+            if value is False:
+                if self._lines is None:
+                    self._lines = self.text.splitlines()
+                return n, self._lines[n - 1].strip()
+        return None
+
+    def surely_compiled(self, pos: int, undefined: set[str]) -> bool:
+        conds = self._conds_before(pos)
+        if not conds:
+            return True
+        return all(value is True for _, value, _ in _branches_from(conds, undefined))
+
+
+def index(text: str, wanted_simples: set[str] | None = None) -> FileIndex:
+    """Build a single-pass `FileIndex` for `text`, optionally restricted to `wanted_simples`."""
+    return FileIndex(text, wanted_simples)
