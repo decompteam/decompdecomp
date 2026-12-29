@@ -987,6 +987,7 @@ def _join_saved_layout(net, proj, layout: list[dict], report=None) -> None:
             report(f"joined {', '.join(tail['name'] for tail in tails)} into {head['name']}: "
                    f"{moved} attempt(s) kept on it")
     net._syms.pop(pid, None)
+    net._invalidate_facts(pid)
 
 
 class Autosave:

@@ -32,8 +32,9 @@ from __future__ import annotations
 import bisect
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 # What a reader's facts call the things pointers come from (`term`s are tuples starting with one of these):
 ARGUMENT = "arg"  # (ARGUMENT, n): the function's nth argument
@@ -271,20 +272,39 @@ def _member_order(member: tuple) -> tuple:
     return ({GLOBAL: 0, ARGUMENT: 1, RETURN: 2}.get(kind, 3), rest[0], rest[1] if len(rest) > 1 else 0)
 
 
-def recover(functions: Iterable[tuple[int, bytes, list]], read_facts: Callable[..., Facts],
-            datum: Callable[[int], int]) -> Structs:
-    """Types from (address, code, relocations) of every function, read by the processor's reader:
+def extract(functions: Mapping[Any, tuple[int, bytes, list]] | Iterable[tuple[int, bytes, list]],
+            read_facts: Callable[..., Facts], datum: Callable[[int], int], *,
+            only: set | None = None) -> dict[Any, Facts]:
+    """Each function's Facts: what it does with pointers, read by the processor's reader
     `read_facts(address, code, relocations, datum=...)`. `datum(address)`: where the global containing a data address
-    starts (the symbol table's)."""
-    funcs = sorted(functions, key=lambda function: function[0])
-    starts = [addr for addr, _, _ in funcs]
-    ends = [addr + len(code) for addr, code, _ in funcs]
+    starts (the symbol table's). The whole function list sets `data_start` (a data address inside another function's
+    code is code, not a global), so pass them all even when `only` restricts which functions are read — a caller can
+    then re-read just the functions whose bytes changed and keep the rest from a cache. Pass a `{key: (address, code,
+    relocations)}` mapping when several overlays can share an address so each function keeps its own key."""
+    if isinstance(functions, Mapping):
+        items = list(functions.items())
+    else:
+        funcs = sorted(functions, key=lambda function: function[0])
+        items = [(addr, (addr, code, relocs)) for addr, code, relocs in funcs]
+    spans = sorted((addr, addr + len(code)) for _, (addr, code, _) in items)
+    starts = [start for start, _ in spans]
+    ends: list[int] = []
+    hi = 0
+    for _, end in spans:
+        hi = max(hi, end)
+        ends.append(hi)
 
     def data_start(addr: int) -> int | None:
         below = bisect.bisect_right(starts, addr) - 1
         return None if below >= 0 and addr < ends[below] else datum(addr)
 
-    facts = {addr: read_facts(addr, code, relocs, datum=data_start) for addr, code, relocs in funcs}
+    return {key: read_facts(addr, code, relocs, datum=data_start)
+            for key, (addr, code, relocs) in items if only is None or key in only}
+
+
+def recover_from(facts: dict[int, Facts]) -> Structs:
+    """The types `facts` (from extract()) imply: one pass recording each function's accesses, stores, returns and
+    calls, then joining a callee's type into its callers' once the callee itself uses it."""
     types = _Types()
     named: dict[tuple, int] = {}
 
@@ -342,6 +362,12 @@ def recover(functions: Iterable[tuple[int, bytes, list]], read_facts: Callable[.
             break
         pending = waiting
     return Structs(types, named)
+
+
+def recover(functions: Iterable[tuple[int, bytes, list]], read_facts: Callable[..., Facts],
+            datum: Callable[[int], int]) -> Structs:
+    """Types from (address, code, relocations) of every function; extract() then recover_from()."""
+    return recover_from(extract(functions, read_facts, datum))
 
 
 # --------------------------------------------------------------------------------------------- what agents read

@@ -87,8 +87,8 @@ class EditMixin:
                        (proj["id"], name, new.vram, new.size, "func"))
             if event is not None:
                 self._event(db, proj["id"], *event)
-        self._xrefs.pop(proj["id"], None)
         self._ops.pop(proj["id"], None)
+        self._invalidate_facts(proj["id"])  # new code over bytes that were data moves the code/data line
         return fid
 
     def _cut(self, proj, fn, addr: int, new_name: str, syms: SymbolTable, agent_id: int | None, kind: str, detail: str,
@@ -149,6 +149,8 @@ class EditMixin:
                        (proj["id"], new_name, addr, tail.size, "func"))
             self._event(db, proj["id"], agent_id, kind, detail)
         self._xrefs.pop(proj["id"], None)
+        with self._layout_lock:  # keep per-function caches (splits preserve byte coverage), but guard in-flight writes
+            self._layout_gen[proj["id"]] = self._layout_gen.get(proj["id"], 0) + 1
         return head, tail, head_padding, tail_padding
 
     def request_boundary(self, agent: Agent, slug: str, function: str, end: str, reason: str) -> str:
@@ -308,6 +310,9 @@ class EditMixin:
                 db.execute("UPDATE functions SET best_source=? WHERE id=?", (swap(r["best_source"]), r["id"]))
             self._event(db, proj["id"], agent.id, "rename", msg if len(pairs) > 1 else f"{pairs[0][0]} → {pairs[0][1]}")
         self._syms.pop(proj["id"], None)
+        # A rename can move name_at() boundaries, so structs (and per-function facts, whose datum is
+        # offset-within-symbol) go stale even though no function's bytes changed: drop both.
+        self._invalidate_facts(proj["id"])
         if len(pairs) == 1:
             (old, new), = pairs
             return (f"✅ 0x{addresses[old]:08X} is now `{new}` (was `{old}`); {len(rewritten)} matched sources updated, "

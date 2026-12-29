@@ -1,0 +1,823 @@
+"""Offline regression tests for ROM config caching, single-entry toolchain lookups,
+and incremental per-function classes/structs recovery caching (with overlay safety,
+complete layout invalidation, and stale write-back guards).
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import struct
+from types import SimpleNamespace
+
+import decompnet.network as network
+from decompnet import classes, consoles, kits, structs, toolchains
+from decompnet.app.engine import RomNetwork
+from decompnet.arch import mips_fields
+from decompnet.consoles import Console
+from decompnet.network import Network
+from decompnet.rom import Picked, split
+from tests.test_classes import (
+    BASE_VT,
+    BGET,
+    DNEW,
+)
+from tests.test_classes import (
+    DATA as CLASS_DATA,
+)
+from tests.test_classes import (
+    FUNCTIONS as CLASS_FUNCTIONS,
+)
+from tests.test_structs import (
+    A0,
+    CALLER,
+    JR_RA,
+    LH,
+    LW,
+    LWC1,
+    NOP,
+    READ,
+    V0,
+)
+from tests.test_structs import (
+    FUNCTIONS as STRUCT_FUNCTIONS,
+)
+from tests.test_structs import (
+    code as mips_code,
+)
+from tests.test_structs import (
+    fields as struct_fields,
+)
+from tests.test_structs import (
+    i as mips_i,
+)
+
+RF = functools.partial(mips_fields.read_facts, big_endian=False)
+DATUM = lambda a: a
+
+
+def _asm_text_for(name: str, vram: int, rom_offset: int, code_bytes: bytes, *, big_endian: bool = False) -> str:
+    """Minimal stored spimdisasm-shaped assembly matching `code_bytes`, so split_function can cut it offline."""
+    fmt = ">" if big_endian else "<"
+    words = struct.unpack(f"{fmt}{len(code_bytes) // 4}I", code_bytes)
+    lines = [f"glabel {name}"]
+    for idx, word in enumerate(words):
+        off = rom_offset + idx * 4
+        addr = vram + idx * 4
+        lines.append(f"/* {off:X} {addr:08X} {word:08X} */  nop")
+    return "\n".join(lines) + "\n"
+
+
+def _rom_net(tmp_path, funcs: list[tuple[str, int, int, bytes, list]], *,
+             extra_symbols: list[tuple[str, int, int, str]] = (),
+             rom_bytes: bytes | None = None,
+             segments: list[dict] | None = None,
+             big_endian: bool = False) -> tuple[RomNetwork, int, str]:
+    """Create a real SQLite-backed RomNetwork project (PS2 little-endian MIPS by default) with no compiler needed."""
+    root = tmp_path / "game"
+    root.mkdir(exist_ok=True)
+    if rom_bytes is None:
+        rom_bytes = b"\x00" * 0x40000
+    (root / "game.elf").write_bytes(rom_bytes)
+    if segments is None:
+        segments = [{"name": "code", "rom_start": 0, "rom_end": len(rom_bytes), "vram": 0x100000}]
+    cfg = {
+        "kind": "rom",
+        "platform": "ps2",
+        "big_endian": big_endian,
+        "gp": 0,
+        "rom": {"file": "game.elf", "program": "game.elf", "sha1": "test-sha1"},
+        "segments": segments,
+        "compiler": {"toolchain": "ee-gcc-3.2", "flags": ["-O2"], "timeout": 20},
+    }
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    with net.store.tx() as db:
+        pid = db.execute(
+            "INSERT INTO projects(slug, name, root, arch, big_endian, config) VALUES(?, ?, ?, ?, ?, ?)",
+            ("game", "Test Game", str(root), "mips", int(big_endian), json.dumps(cfg)),
+        ).lastrowid
+        db.execute(
+            "INSERT INTO context_versions(project_id, version, header, created_at, unit) VALUES(?, 1, '', 0, '')",
+            (pid,),
+        )
+        for name, vram, rom_offset, target, relocs in funcs:
+            asm = _asm_text_for(name, vram, rom_offset, target, big_endian=big_endian)
+            db.execute(
+                "INSERT INTO functions(project_id, name, size, n_insns, target, relocs, asm, unit, vram, rom_offset, status) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, 'code', ?, ?, 'open')",
+                (pid, name, len(target), len(target) // 4, target, json.dumps(relocs), asm, vram, rom_offset),
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO symbols(project_id, name, address, size, kind) VALUES(?, ?, ?, ?, 'func')",
+                (pid, name, vram, len(target)),
+            )
+        for name, addr, size, kind in extra_symbols:
+            db.execute(
+                "INSERT OR REPLACE INTO symbols(project_id, name, address, size, kind) VALUES(?, ?, ?, ?, ?)",
+                (pid, name, addr, size, kind),
+            )
+    return net, pid, "game"
+
+
+# ---------------------------------------------------------------------------
+# 1. Network.cfg() caching across _compile, _brief, and claim_row
+# ---------------------------------------------------------------------------
+
+def test_network_cfg_caches_by_text_reparses_on_change_and_is_inherited(monkeypatch):
+    network._settings.clear()
+    calls = 0
+    real_loads = json.loads
+
+    def counting_loads(text, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(network.json, "loads", counting_loads)
+    assert RomNetwork.cfg is Network.cfg
+
+    proj_a = {"config": '{"compiler": {"toolchain": "ee-gcc-3.2"}, "claim_order": "easiest"}'}
+    first = Network.cfg(proj_a)
+    second = Network.cfg(proj_a)
+    assert first is second
+    assert calls == 1
+
+    # Different config text triggers a fresh parse and returns the updated settings.
+    proj_b = {"config": '{"compiler": {"toolchain": "ee-gcc-3.2"}, "claim_order": "hardest"}'}
+    third = Network.cfg(proj_b)
+    assert third is not first and third["claim_order"] == "hardest"
+    assert calls == 2
+
+    # Eviction caps cached entries at SETTINGS_KEPT.
+    for idx in range(network.SETTINGS_KEPT + 3):
+        Network.cfg({"config": json.dumps({"version": idx})})
+    assert len(network._settings) <= network.SETTINGS_KEPT
+
+
+def test_network_hot_paths_reuse_cached_cfg_and_never_mutate_it(tmp_path, monkeypatch):
+    network._settings.clear()
+    net = Network(tmp_path / "app.db")
+    cfg_dict = {
+        "kind": "rom",
+        "platform": "n64",
+        "compiler": {"toolchain": "gcc-2.7.2-kmc", "flags": ["-O2"]},
+        "compiler_ranges": [{"start": 0x80001000, "end": 0x80002000, "toolchain": "ido-7.1", "flags": ["-O2"]}],
+        "claim_order": "easiest",
+    }
+    cfg_text = json.dumps(cfg_dict)
+    with net.store.tx() as db:
+        pid = db.execute(
+            "INSERT INTO projects(slug, name, root, arch, big_endian, config) VALUES('p', 'P', ?, 'mips', 1, ?)",
+            (str(tmp_path), cfg_text),
+        ).lastrowid
+        db.execute(
+            "INSERT INTO context_versions(project_id, version, header, created_at, unit) VALUES(?, 1, '', 0, '')",
+            (pid,),
+        )
+        db.execute(
+            "INSERT INTO functions(project_id, name, size, n_insns, target, relocs, asm, unit, vram, status) "
+            "VALUES(?, 'small_fn', 8, 2, ?, '[]', 'nop', '', ?, 'open')",
+            (pid, b"\x00" * 8, 0x80001000),
+        )
+        db.execute(
+            "INSERT INTO functions(project_id, name, size, n_insns, target, relocs, asm, unit, vram, status) "
+            "VALUES(?, 'big_fn', 40, 10, ?, '[]', 'nop', '', ?, 'open')",
+            (pid, b"\x00" * 40, 0x80003000),
+        )
+    token = net.register_agent("agent-1")
+    agent = net.authenticate(token)
+    proj = net._project("p")
+    small_fn = net._function("small_fn", "p")
+
+    # Warm the cache once, then count any further json.loads calls on config blobs.
+    cached_cfg = Network.cfg(proj)
+    config_parses = 0
+    real_loads = json.loads
+
+    def spy_loads(text, *args, **kwargs):
+        nonlocal config_parses
+        if isinstance(text, str) and '"compiler"' in text:
+            config_parses += 1
+        return real_loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(network.json, "loads", spy_loads)
+    seen_compile_cfgs = []
+    monkeypatch.setattr(network, "compiler_config", lambda root, c: (seen_compile_cfgs.append(c), c)[1])
+    monkeypatch.setattr(network, "compile_source", lambda config, header, source: SimpleNamespace(ok=True, obj=b"", log=""))
+
+    # 1. _compile uses self.cfg(proj) and does not mutate the cached dict when applying compiler_ranges.
+    net._compile(proj, "", "void small_fn(void) {}", small_fn)
+    assert config_parses == 0
+    assert seen_compile_cfgs[0]["compiler"]["toolchain"] == "ido-7.1"
+    assert cached_cfg["compiler"]["toolchain"] == "gcc-2.7.2-kmc"
+
+    # 2. claim_row uses self.cfg(proj) and honors claim_order="easiest" (claims small_fn first).
+    claimed = net.claim_row(agent, "p")
+    assert claimed is not None and claimed["name"] == "small_fn"
+    assert config_parses == 0
+
+    # 3. _brief uses self.cfg(proj) without re-parsing config.
+    brief = net._brief(small_fn, agent, header="VIEW")
+    assert "small_fn" in brief and "ido-7.1" in brief
+    assert config_parses == 0
+
+    # 4. Updating config text in DB reparses once and takes effect immediately in claim_row.
+    net.release(agent, "small_fn", "done", "p")
+    updated = {**cfg_dict, "claim_order": "hardest"}
+    with net.store.tx() as db:
+        db.execute("UPDATE projects SET config=? WHERE id=?", (json.dumps(updated), pid))
+    token2 = net.register_agent("agent-2")
+    agent2 = net.authenticate(token2)
+    claimed2 = net.claim_row(agent2, "p")
+    assert claimed2 is not None and claimed2["name"] == "big_fn"
+    assert config_parses == 1
+    # A subsequent read of the same updated config text hits cache again.
+    net._brief(claimed2, agent2, header="VIEW")
+    assert config_parses == 1
+
+
+# ---------------------------------------------------------------------------
+# 2. Single-entry toolchain lookups (no full toolchains.registry() rebuilds)
+# ---------------------------------------------------------------------------
+
+def test_builds_cplusplus_uses_single_entry_without_rebuilding_registry(tmp_path, monkeypatch):
+    assert toolchains.registry is toolchains._REGISTRY
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    created = []
+    real_cls = toolchains.Toolchain
+
+    def spy_cls(*args, **kwargs):
+        created.append(kwargs.get("id") or (args[0] if args else None))
+        return real_cls(*args, **kwargs)
+
+    monkeypatch.setattr(toolchains, "Toolchain", spy_cls)
+
+    def proj_for(tid: str) -> dict:
+        return {"config": json.dumps({"kind": "rom", "compiler": {"toolchain": tid, "flags": []}})}
+
+    assert net._builds_cplusplus(proj_for("ee-gcc-3.2"), 0x100000) is True
+    assert created == ["ee-gcc-3.2"]  # one Toolchain built, not all 66+ from registry()
+
+    created.clear()
+    assert net._builds_cplusplus(proj_for("gcc-2.7.2-kmc"), 0x100000) is False
+    assert created == ["gcc-2.7.2-kmc"]
+
+    # Unknown toolchain falls back to kits.own_compiler, never rebuilding the full 66+ entry registry.
+    full_reg_size = len(toolchains._registry_data())
+    created.clear()
+    assert net._builds_cplusplus(proj_for("not-a-real-compiler"), 0x100000) is False
+    assert set(created) <= {k.id for k in kits.KITS} and len(set(created)) < full_reg_size
+
+    created.clear()
+    monkeypatch.setattr(kits, "own_compiler", lambda tid: None)
+    assert net._builds_cplusplus(proj_for("not-a-real-compiler"), 0x100000) is False
+    assert created == []
+
+    # User's own compiler falls back to its `like` pack without rebuilding the full registry.
+    created.clear()
+    monkeypatch.setattr(kits, "own_compiler", lambda tid: SimpleNamespace(like="ee-gcc-3.2") if tid == "own-ee" else None)
+    assert net._builds_cplusplus(proj_for("own-ee"), 0x100000) is True
+    assert created == ["ee-gcc-3.2"]
+
+    # Monkeypatched toolchains.registry() is still honored through _entry().
+    fake_tc = real_cls(id="custom-cpp", name="Custom", license="MIT", source="test", cplusplus=True)
+    monkeypatch.setattr(toolchains, "registry", lambda: {"custom-cpp": fake_tc})
+    assert net._builds_cplusplus(proj_for("custom-cpp"), 0x100000) is True
+
+
+def test_installable_compilers_uses_single_entry_without_rebuilding_registry(monkeypatch):
+    assert toolchains.registry is toolchains._REGISTRY
+    full_reg = toolchains.registry()
+    created = []
+    real_cls = toolchains.Toolchain
+
+    def spy_cls(*args, **kwargs):
+        created.append(kwargs.get("id") or (args[0] if args else None))
+        return real_cls(*args, **kwargs)
+
+    monkeypatch.setattr(toolchains, "Toolchain", spy_cls)
+
+    # PROJECT console compilers live in packs, not individual registry entries: 0 Toolchain builds.
+    gc = consoles.get("gc")
+    assert gc.installable_compilers() == []
+    assert created == []
+
+    # ROM console only instantiates its own compilers (plus its kit check), never the full 66+ entry registry.
+    n64 = consoles.get("n64")
+    expected = [c.id for c in n64.compilers if c.id in full_reg and full_reg[c.id].supported]
+    created.clear()
+    assert n64.installable_compilers() == expected
+    allowed = {c.id for c in n64.fixed_compilers} | set(n64.kits)
+    assert set(created) <= allowed and len(set(created)) < len(full_reg)
+
+    # Monkeypatched toolchains.registry() continues to work.
+    fake_tc = real_cls(id=n64.compilers[0].id, name="Fake", license="MIT", source="test",
+                       parts=[{"url": "https://example/x.tar.gz"}])
+    monkeypatch.setattr(toolchains, "registry", lambda: {fake_tc.id: fake_tc})
+    assert n64.installable_compilers() == [fake_tc.id]
+
+
+# ---------------------------------------------------------------------------
+# 3. structs.extract + structs.recover_from split & incremental correctness
+# ---------------------------------------------------------------------------
+
+def test_structs_extract_and_recover_from_equal_full_recover():
+    read_addr = STRUCT_FUNCTIONS[0][0]
+    caller_addr, caller_code, caller_relocs = STRUCT_FUNCTIONS[1]
+    caller_arg0 = (structs.ARGUMENT, caller_addr, 0)
+
+    facts = structs.extract(STRUCT_FUNCTIONS, RF, DATUM)
+    assert set(facts) == {f[0] for f in STRUCT_FUNCTIONS}
+    assert struct_fields(structs.recover_from(facts), caller_arg0) == struct_fields(
+        structs.recover(STRUCT_FUNCTIONS, RF, DATUM), caller_arg0
+    )
+
+    partial = structs.extract(STRUCT_FUNCTIONS, RF, DATUM, only={read_addr})
+    assert set(partial) == {read_addr} and partial[read_addr] == facts[read_addr]
+
+    # Split caller at a 16-byte boundary: unchanged READ keeps identical Facts, and incremental merge == full rebuild.
+    head = (caller_addr, caller_code[:16], [r for r in caller_relocs if r[0] < 16])
+    tail = (caller_addr + 16, caller_code[16:], [[r[0] - 16, r[1], r[2]] for r in caller_relocs if r[0] >= 16])
+    new_corpus = [STRUCT_FUNCTIONS[0], head, tail]
+    fresh = structs.extract(new_corpus, RF, DATUM, only={caller_addr, caller_addr + 16})
+    merged = {addr: (fresh[addr] if addr in fresh else facts[addr]) for addr, _, _ in new_corpus}
+    assert merged == structs.extract(new_corpus, RF, DATUM)
+    assert struct_fields(structs.recover_from(merged), caller_arg0) == struct_fields(
+        structs.recover(new_corpus, RF, DATUM), caller_arg0
+    )
+
+
+def test_structs_extract_data_start_handles_overlapping_overlays():
+    """When two overlays share a start address with different sizes, an address inside the longer overlay is code
+    regardless of input ordering."""
+    seen_data_start = []
+
+    def probe(addr, code, relocs, *, datum):
+        seen_data_start.append((addr, datum(0x100020)))
+        return structs.Facts()
+
+    # Longer overlay [0x100000, 0x100040) before shorter overlay [0x100000, 0x100010).
+    mapping = {
+        (0x100000, 0x1000): (0x100000, b"\x00" * 0x40, []),
+        (0x100000, 0x2000): (0x100000, b"\x00" * 0x10, []),
+    }
+    structs.extract(mapping, probe, lambda a: a)
+    assert seen_data_start == [(0x100000, None), (0x100000, None)]
+
+
+# ---------------------------------------------------------------------------
+# 4. Incremental classes() & structs() on RomNetwork across cut & insert
+# ---------------------------------------------------------------------------
+
+def test_incremental_classes_and_structs_across_cut_reuse_unchanged_and_match_full(tmp_path, monkeypatch):
+    # Build a ROM containing the vtable data for CLASS_FUNCTIONS and functions combining class + struct patterns.
+    vtable_blob = CLASS_DATA[BASE_VT]
+    rom = bytearray(0x210000)
+    rom[BASE_VT - 0x100000:BASE_VT - 0x100000 + len(vtable_blob)] = vtable_blob
+
+    # Add a splittable 32-byte function at 0x100500 (reads arg0+4, then arg0+8).
+    split_addr = 0x100500
+    split_code = mips_code(
+        mips_i(LW, A0, V0, 4), NOP, JR_RA, NOP,
+        mips_i(LH, A0, V0, 8), NOP, JR_RA, NOP,
+    )
+    funcs = [
+        (f"func_{addr:08X}", addr, addr - 0x100000, code_bytes, relocs)
+        for addr, code_bytes, relocs in CLASS_FUNCTIONS
+    ] + [
+        ("func_00100500", split_addr, split_addr - 0x100000, split_code, []),
+    ]
+    net, pid, slug = _rom_net(tmp_path, funcs, rom_bytes=bytes(rom))
+    proj = net.project_row(slug)
+
+    scanned = []
+    real_scan = classes.scan
+    monkeypatch.setattr(classes, "scan", lambda c, r, be: (scanned.append(len(c)), real_scan(c, r, be))[1])
+
+    extracted = []
+    real_read_facts = mips_fields.read_facts
+
+    def spy_read_facts(addr, code_bytes, relocs, **kwargs):
+        extracted.append(addr)
+        return real_read_facts(addr, code_bytes, relocs, **kwargs)
+
+    monkeypatch.setattr("decompnet.arch.get", lambda name: SimpleNamespace(
+        features=frozenset({"classes", "structs", "boundaries"}),
+        field_accesses=spy_read_facts,
+        is_padding=lambda code, be: False,
+        ends_in_delay_branch=lambda code, be: False,
+    ))
+
+    cls_before = net.classes(proj)
+    st_before = net.structs(proj)
+    assert cls_before is not None and st_before is not None
+    assert len(scanned) == len(funcs)
+    assert len(extracted) == len(funcs)
+
+    # Cut func_00100500 in half at 0x100510: unchanged functions must NOT be re-scanned or re-extracted.
+    scanned.clear()
+    extracted.clear()
+    fn = net._function("func_00100500", slug)
+    gen_before = net._layout_gen.get(pid, 0)
+    net._cut(proj, fn, split_addr + 16, "func_00100510", net.symbols(pid), None, "split", "cut")
+    assert pid not in net._xrefs
+    assert net._layout_gen[pid] == gen_before + 1
+    assert pid in net._scan_cache and pid in net._facts_cache
+
+    cls_after = net.classes(proj)
+    st_after = net.structs(proj)
+    assert len(scanned) == 2  # only shrunk head + new tail
+    assert set(extracted) == {split_addr, split_addr + 16}
+
+    # Verify incremental outputs match full from-scratch recovery identically.
+    rows = net.store.all("SELECT vram, target, relocs FROM functions WHERE project_id=? ORDER BY id", pid)
+    raw = [(r["vram"], r["target"], json.loads(r["relocs"])) for r in rows]
+    full_cls = classes.recover(raw, net.reader(proj), False)
+    assert set(cls_after.by_vtable) == set(full_cls.by_vtable)
+    for vt in full_cls.by_vtable:
+        assert cls_after.by_vtable[vt].slots == full_cls.by_vtable[vt].slots
+        assert cls_after.by_vtable[vt].ctors == full_cls.by_vtable[vt].ctors
+        assert cls_after.by_vtable[vt].parent == full_cls.by_vtable[vt].parent
+        assert {o: f.ctype() for o, f in cls_after.by_vtable[vt].fields.items()} == {
+            o: f.ctype() for o, f in full_cls.by_vtable[vt].fields.items()
+        }
+
+    syms = net.symbols(pid)
+    full_st = structs.recover(raw, RF, lambda a: a - syms.name_at(a)[1])
+    for addr in (split_addr, split_addr + 16, BGET, DNEW):
+        key = (structs.ARGUMENT, addr, 0)
+        assert (st_after.type_of(key) is None) == (full_st.type_of(key) is None)
+        if full_st.type_of(key) is not None:
+            assert struct_fields(st_after, key) == struct_fields(full_st, key)
+
+
+def test_insert_function_reuses_scans_and_invalidates_facts(tmp_path, monkeypatch):
+    funcs = [
+        ("func_00100000", READ, 0, STRUCT_FUNCTIONS[0][1], STRUCT_FUNCTIONS[0][2]),
+        ("func_00100100", CALLER, 0x100, STRUCT_FUNCTIONS[1][1], STRUCT_FUNCTIONS[1][2]),
+    ]
+    net, pid, slug = _rom_net(tmp_path, funcs)
+    proj = net.project_row(slug)
+
+    scanned = []
+    real_scan = classes.scan
+    monkeypatch.setattr(classes, "scan", lambda c, r, be: (scanned.append(c), real_scan(c, r, be))[1])
+
+    assert net.classes(proj) is not None
+    assert net.structs(proj) is not None
+    assert len(scanned) == 2
+    assert pid in net._scan_cache and pid in net._facts_cache
+    gen_before = net._layout_gen.get(pid, 0)
+
+    # Insert a new function over previously non-code bytes (covers _add_function and rooms._add_saved).
+    new_addr = 0x100200
+    new_code = mips_code(mips_i(LW, A0, V0, 0x20), JR_RA, NOP)
+    new_lines = [
+        split.AsmLine(0x200 + 4 * idx, new_addr + 4 * idx, word, "nop", "")
+        for idx, word in enumerate(struct.unpack("<3I", new_code))
+    ]
+    new_fn = split.RomFunction("func_00100200", new_addr, len(new_code), "code", new_lines, tmp_path / "new.s")
+    new_fn.rom = 0x200
+
+    scanned.clear()
+    net._insert_function(proj, "code", new_fn, "func_00100200", net.symbols(pid))
+    assert pid not in net._facts_cache
+    assert pid not in net._xrefs
+    assert net._layout_gen[pid] == gen_before + 1
+    assert pid in net._scan_cache  # unchanged functions' scans survive
+
+    # Next classes() scans ONLY the new function; structs() rebuilds cleanly and matches full recover.
+    assert net.classes(proj) is not None
+    assert len(scanned) == 1
+    st = net.structs(proj)
+    assert st is not None
+    assert struct_fields(st, (structs.ARGUMENT, new_addr, 0)) == {0x20: ("s32", 1)}
+
+
+# ---------------------------------------------------------------------------
+# 5. Complete invalidation across rename, remote layout, extend, reimport, remove
+# ---------------------------------------------------------------------------
+
+def test_rename_symbols_invalidates_facts_and_keeps_scans(tmp_path, monkeypatch):
+    data_addr = 0x110000
+    funcs = [
+        ("func_00100000", READ, 0, STRUCT_FUNCTIONS[0][1], STRUCT_FUNCTIONS[0][2]),
+    ]
+    net, pid, slug = _rom_net(tmp_path, funcs, extra_symbols=[("D_00110000", data_addr, 16, "data")])
+    proj = net.project_row(slug)
+    agent, _ = net.local_agent("renamer")
+
+    scanned = []
+    real_scan = classes.scan
+    monkeypatch.setattr(classes, "scan", lambda c, r, be: (scanned.append(c), real_scan(c, r, be))[1])
+
+    assert net.classes(proj) is not None
+    assert net.structs(proj) is not None
+    assert len(scanned) == 1
+    gen_before = net._layout_gen.get(pid, 0)
+
+    # Rename an automatic data symbol inside D_00110000 (moves name_at boundaries without changing any code bytes).
+    res = net.rename_symbols(agent, slug, [("D_00110004", "g_inner")])
+    assert res.startswith("✅"), res
+    assert pid not in net._facts_cache
+    assert pid not in net._xrefs
+    assert net._layout_gen[pid] == gen_before + 1
+    assert pid in net._scan_cache
+
+    scanned.clear()
+    assert net.classes(proj) is not None
+    assert scanned == []  # unchanged functions' scans reused
+    assert net.structs(proj) is not None
+
+
+def test_apply_remote_layout_and_extend_to_saved_invalidate_facts_and_bump_gen(tmp_path):
+    code_short = mips_code(mips_i(LW, A0, V0, 4), JR_RA, NOP)
+    code_long = mips_code(mips_i(LW, A0, V0, 4), mips_i(LH, A0, V0, 8), JR_RA, NOP)
+    rom = bytearray(0x2000)
+    rom[0:len(code_long)] = code_long
+    funcs = [("func_00100000", 0x100000, 0, code_short, [])]
+    net, pid, slug = _rom_net(tmp_path, funcs, rom_bytes=bytes(rom))
+    proj = net.project_row(slug)
+
+    # Part A: apply_remote_layout drops _facts_cache & _xrefs and bumps _layout_gen.
+    assert net.structs(proj) is not None
+    assert pid in net._facts_cache and pid in net._xrefs
+    gen_before = net._layout_gen.get(pid, 0)
+    net.apply_remote_layout(slug, [], [{"name": "g_remote", "address": 0x101000, "size": 4, "kind": "data"}])
+    assert pid not in net._facts_cache
+    assert pid not in net._xrefs
+    assert net._layout_gen[pid] == gen_before + 1
+
+    # Part B: _extend_to_saved drops _facts_cache, _xrefs, _ops and bumps _layout_gen.
+    assert net.structs(proj) is not None
+    assert net.classes(proj) is not None
+    gen_before = net._layout_gen.get(pid, 0)
+
+    class ExtendConsole(Console):
+        id = "ps2"
+        name = "PlayStation 2"
+        arch = "mips"
+        mode = consoles.ROM
+
+        def function_at(self, rom_bytes, addr, limit, name, exact=False):
+            size = limit - addr
+            raw = rom_bytes[addr - 0x100000:addr - 0x100000 + size]
+            lines = [
+                split.AsmLine(addr - 0x100000 + 4 * k, addr + 4 * k, w, "nop", "")
+                for k, w in enumerate(struct.unpack(f"<{len(raw) // 4}I", raw))
+            ]
+            fn = split.RomFunction(name, addr, size, "code", lines, tmp_path / "ext.s")
+            fn.rom = addr - 0x100000
+            return fn
+
+    row = net._function("func_00100000", slug)
+    local = {row["id"]: row}
+    by_vram = {row["vram"]: [row]}
+    extended = net._extend_to_saved(
+        proj, ExtendConsole(), {"name": "func_00100000", "vram": 0x100000, "size": len(code_long)},
+        row, local, by_vram, lambda *_: None,
+    )
+    assert extended is True
+    assert pid not in net._facts_cache
+    assert pid not in net._xrefs
+    assert pid not in net._ops
+    assert net._layout_gen[pid] == gen_before + 1
+
+
+def test_reimport_clears_scan_and_facts_caches_and_bumps_gen(tmp_path, monkeypatch):
+    funcs = [("func_00100000", 0x100000, 0, mips_code(mips_i(LW, A0, V0, 4), JR_RA, NOP), [])]
+    net, pid, slug = _rom_net(tmp_path, funcs)
+    proj = net.project_row(slug)
+    assert net.classes(proj) is not None
+    assert net.structs(proj) is not None
+    assert pid in net._scan_cache and pid in net._facts_cache
+    gen_before = net._layout_gen.get(pid, 0)
+
+    game = tmp_path / "new.elf"
+    game.write_bytes(b"\x00" * 64)
+
+    class ReimportConsole(Console):
+        id = "ps2"
+        name = "PlayStation 2"
+        arch = "mips"
+        mode = consoles.ROM
+
+        def read_game(self, file, name):
+            return Picked("ps2", b"\x00" * 64, "new.elf", {
+                "title": "New Game", "size": 64, "game_code": "TEST", "region": "US",
+                "compiler_guess": "EEGCC", "sha1": "new-sha1",
+            }, False)
+
+        def default_compiler(self, info, guess):
+            return "ee-gcc-3.2"
+
+        def default_flags(self, toolchain, gp):
+            return ["-O2"]
+
+    console = ReimportConsole()
+    monkeypatch.setattr("decompnet.app.engine.importing.consoles.identify", lambda _: console)
+    net.console = lambda _: console
+    line = split.AsmLine(0, 0x100000, 0x03E00008, "jr", "ra")
+    reimported_fn = split.RomFunction("func_00100000", 0x100000, 4, "code", [line], tmp_path / "f.s")
+    monkeypatch.setattr(
+        "decompnet.app.engine.importing.split.split_rom",
+        lambda *a, **k: split.SplitResult([reimported_fn], [], [split.Segment("code", 0, 64, 0x100000)], {}, None, "", ""),
+    )
+
+    net.reimport_rom(slug, game, confirmed=True, log=lambda *_: None)
+    assert pid not in net._scan_cache
+    assert pid not in net._facts_cache
+    assert pid not in net._xrefs
+    assert net._layout_gen[pid] == gen_before + 1
+
+
+def test_remove_project_clears_recovery_caches_and_prevents_id_reuse_poisoning(tmp_path):
+    funcs = [("func_00100000", 0x100000, 0, mips_code(mips_i(LW, A0, V0, 4), JR_RA, NOP), [])]
+    net, pid, slug = _rom_net(tmp_path, funcs)
+    proj = net.project_row(slug)
+    assert net.classes(proj) is not None
+    assert net.structs(proj) is not None
+    net._invalidate_facts(pid)
+    assert net.structs(proj) is not None
+    assert pid in net._scan_cache and pid in net._facts_cache and pid in net._layout_gen
+
+    assert net.remove_project(slug) == 1
+    assert pid not in net._scan_cache
+    assert pid not in net._facts_cache
+    assert pid not in net._layout_gen
+    assert pid not in net._xrefs
+
+    # Re-inserting a fresh project that reuses the same SQLite project id sees clean caches.
+    cfg = {
+        "kind": "rom", "platform": "ps2", "big_endian": False, "gp": 0,
+        "rom": {"file": "game.elf", "program": "game.elf", "sha1": "fresh"},
+        "segments": [{"name": "code", "rom_start": 0, "rom_end": 0x1000, "vram": 0x100000}],
+        "compiler": {"toolchain": "ee-gcc-3.2", "flags": ["-O2"], "timeout": 20},
+    }
+    fresh_code = mips_code(mips_i(LH, A0, V0, 0x1C), JR_RA, NOP)
+    with net.store.tx() as db:
+        new_pid = db.execute(
+            "INSERT INTO projects(id, slug, name, root, arch, big_endian, config) VALUES(?, 'game2', 'G2', ?, 'mips', 0, ?)",
+            (pid, str(tmp_path / "game"), json.dumps(cfg)),
+        ).lastrowid
+        db.execute(
+            "INSERT INTO functions(project_id, name, size, n_insns, target, relocs, asm, unit, vram, rom_offset, status) "
+            "VALUES(?, 'func_00100000', ?, 3, ?, '[]', 'nop', 'code', ?, 0, 'open')",
+            (new_pid, len(fresh_code), fresh_code, 0x100000),
+        )
+    assert new_pid == pid
+    st = net.structs(net.project_row("game2"))
+    assert struct_fields(st, (structs.ARGUMENT, 0x100000, 0)) == {0x1C: ("s16", 1)}
+
+
+# ---------------------------------------------------------------------------
+# 6. Stale write-back guard (both _scans and _facts)
+# ---------------------------------------------------------------------------
+
+def test_stale_writeback_guard_blocks_scan_and_facts_writes_on_gen_bump_or_drop(tmp_path, monkeypatch):
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    pid = 42
+    corpus = [((0x100000, 0, 1), 0x100000, mips_code(mips_i(LW, A0, V0, 4), JR_RA, NOP), [], b"tok1")]
+
+    # A. Mid-scan _layout_gen bump prevents stale write-back into _scan_cache.
+    def bump_during_scan(code_bytes, relocs, be):
+        with net._layout_lock:
+            net._layout_gen[pid] = net._layout_gen.get(pid, 0) + 1
+        return ("scan", code_bytes)
+
+    monkeypatch.setattr(classes, "scan", bump_during_scan)
+    out = net._scans(pid, corpus, False)
+    assert out == {0x100000: ("scan", corpus[0][2])}
+    assert net._scan_cache.get(pid) == {}
+
+    # B. Mid-scan cache pop (remove_project / reimport) prevents resurrecting _scan_cache[pid].
+    def pop_during_scan(code_bytes, relocs, be):
+        with net._layout_lock:
+            net._scan_cache.pop(pid, None)
+        return ("scan2", code_bytes)
+
+    monkeypatch.setattr(classes, "scan", pop_during_scan)
+    net._scans(pid, corpus, False)
+    assert pid not in net._scan_cache
+
+    # C. Mid-extract _layout_gen bump prevents stale write-back into _facts_cache.
+    def bump_during_extract(addr, code_bytes, relocs, *, datum):
+        with net._layout_lock:
+            net._layout_gen[pid] = net._layout_gen.get(pid, 0) + 1
+        return RF(addr, code_bytes, relocs, datum=datum)
+
+    facts_out = net._facts(pid, corpus, bump_during_extract, DATUM)
+    assert 0x100000 in facts_out
+    assert net._facts_cache.get(pid) == {}
+
+    # D. Mid-extract cache pop prevents resurrecting _facts_cache[pid].
+    def pop_during_extract(addr, code_bytes, relocs, *, datum):
+        with net._layout_lock:
+            net._facts_cache.pop(pid, None)
+        return RF(addr, code_bytes, relocs, datum=datum)
+
+    net._facts(pid, corpus, pop_during_extract, DATUM)
+    assert pid not in net._facts_cache
+
+    # E. Stale gen passed into _scans / _facts never overwrites newer gen cache entries.
+    sentinel_scan = {(0x100000, 0, 1): (b"tok1", "fresh-gen-scan")}
+    sentinel_facts = {(0x100000, 0, 1): (b"tok1", structs.Facts())}
+    net._layout_gen[pid] = 10
+    net._scan_cache[pid] = sentinel_scan
+    net._facts_cache[pid] = sentinel_facts
+    monkeypatch.setattr(classes, "scan", lambda code_bytes, relocs, be: "stale-scan")
+    assert net._scans(pid, corpus, False, gen=9) == {0x100000: "stale-scan"}
+    assert net._scan_cache[pid] is sentinel_scan
+    stale_facts = net._facts(pid, corpus, RF, DATUM, gen=9)
+    assert 0x100000 in stale_facts and stale_facts[0x100000] is not sentinel_facts[(0x100000, 0, 1)][1]
+    assert net._facts_cache[pid] is sentinel_facts
+
+
+# ---------------------------------------------------------------------------
+# 7. Overlay duplicate-vram safety
+# ---------------------------------------------------------------------------
+
+def test_overlay_duplicate_vram_never_collides_or_poisons_caches(tmp_path, monkeypatch):
+    """Two overlays sharing the same vram at different rom_offsets get distinct cache keys:
+    neither evicts the other, editing one only re-extracts that overlay, and removing one
+    keeps the remaining overlay's own facts and scan intact."""
+    shared_vram = 0x100000
+    ovl_a_code = mips_code(mips_i(LW, A0, V0, 4), JR_RA, NOP)    # arg0+0x04 s32
+    ovl_b_code = mips_code(mips_i(LH, A0, V0, 0x18), JR_RA, NOP)  # arg0+0x18 s16
+    ovl_a_v2 = mips_code(mips_i(LWC1, A0, 0, 0x0C), JR_RA, NOP)   # arg0+0x0C f32
+
+    segments = [
+        {"name": "ovl_a", "rom_start": 0x1000, "rom_end": 0x2000, "vram": shared_vram},
+        {"name": "ovl_b", "rom_start": 0x2000, "rom_end": 0x3000, "vram": shared_vram},
+    ]
+    net, pid, slug = _rom_net(
+        tmp_path,
+        [
+            ("ovl_a_fn", shared_vram, 0x1000, ovl_a_code, []),
+            ("ovl_b_fn", shared_vram, 0x2000, ovl_b_code, []),
+        ],
+        segments=segments,
+    )
+    proj = net.project_row(slug)
+
+    scan_codes = []
+    real_scan = classes.scan
+    monkeypatch.setattr(classes, "scan", lambda c, r, be: (scan_codes.append(c), real_scan(c, r, be))[1])
+
+    fact_codes = []
+    real_read_facts = mips_fields.read_facts
+
+    def spy_read_facts(addr, code_bytes, relocs, **kwargs):
+        fact_codes.append(code_bytes)
+        return real_read_facts(addr, code_bytes, relocs, **kwargs)
+
+    monkeypatch.setattr("decompnet.arch.get", lambda name: SimpleNamespace(
+        features=frozenset({"classes", "structs", "boundaries"}),
+        field_accesses=spy_read_facts,
+    ))
+
+    # 1. Cold build extracts both overlays into distinct cache entries.
+    assert net.classes(proj) is not None
+    assert net.structs(proj) is not None
+    assert len(net._scan_cache[pid]) == 2
+    assert len(net._facts_cache[pid]) == 2
+    assert scan_codes == [ovl_a_code, ovl_b_code]
+    assert fact_codes == [ovl_a_code, ovl_b_code]
+
+    # Remember Overlay B's cached scan and Facts object identities.
+    ovl_b_row = net._function("ovl_b_fn", slug)
+    ovl_b_key = (shared_vram, 0x2000, ovl_b_row["id"])
+    ovl_b_scan = net._scan_cache[pid][ovl_b_key][1]
+    ovl_b_facts = net._facts_cache[pid][ovl_b_key][1]
+
+    # 2. Second build with nothing changed (after dropping _xrefs): 0 re-scans and 0 re-extractions!
+    scan_codes.clear()
+    fact_codes.clear()
+    net._xrefs.pop(pid, None)
+    assert net.classes(proj) is not None
+    assert net.structs(proj) is not None
+    assert scan_codes == [] and fact_codes == []
+
+    # 3. Updating ONLY Overlay A's bytes re-extracts ONLY Overlay A; Overlay B keeps its cached objects.
+    with net.store.tx() as db:
+        db.execute("UPDATE functions SET target=?, size=? WHERE project_id=? AND name='ovl_a_fn'",
+                   (ovl_a_v2, len(ovl_a_v2), pid))
+    net._xrefs.pop(pid, None)
+    assert net.classes(proj) is not None
+    assert net.structs(proj) is not None
+    assert scan_codes == [ovl_a_v2]
+    assert fact_codes == [ovl_a_v2]
+    assert net._scan_cache[pid][ovl_b_key][1] is ovl_b_scan
+    assert net._facts_cache[pid][ovl_b_key][1] is ovl_b_facts
+
+    # 4. Removing Overlay B leaves Overlay A's OWN cached facts (0x0C f32), never Overlay B's (0x18 s16)!
+    scan_codes.clear()
+    fact_codes.clear()
+    with net.store.tx() as db:
+        db.execute("DELETE FROM functions WHERE id=?", (ovl_b_row["id"],))
+    net._xrefs.pop(pid, None)
+    assert net.classes(proj) is not None
+    st_only_a = net.structs(proj)
+    assert scan_codes == [] and fact_codes == []
+    assert len(net._scan_cache[pid]) == 1 and len(net._facts_cache[pid]) == 1
+    assert struct_fields(st_only_a, (structs.ARGUMENT, shared_vram, 0)) == {0x0C: ("f32", 1)}
