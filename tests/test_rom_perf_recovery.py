@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import json
 import struct
+import threading
 from types import SimpleNamespace
 
 import decompnet.network as network
@@ -33,6 +34,8 @@ from tests.test_structs import (
     CALLER,
     JR_RA,
     LH,
+    LO16,
+    LUI,
     LW,
     LWC1,
     NOP,
@@ -530,6 +533,130 @@ def test_rename_symbols_invalidates_facts_and_keeps_scans(tmp_path, monkeypatch)
     assert net.structs(proj) is not None
 
 
+def test_rejected_rename_never_exposes_trial_symbols_or_poisons_facts_cache(tmp_path, monkeypatch):
+    """#493 review: a rejected rename must never leak its trial symbol table through symbols() or leave
+    trial-boundary facts in _facts_cache across later splits, while regression_test's own judge calls still
+    receive the trial table."""
+    data_addr = 0x110000
+    inner_addr = 0x110004
+    reader_code = mips_code(mips_i(LUI, 0, V0, 0x11), mips_i(LW, V0, V0, 4), JR_RA, NOP)
+    reader_relocs = [[4, LO16, inner_addr]]
+    matched_code = mips_code(JR_RA, NOP)
+    split_addr = 0x100500
+    split_code = mips_code(
+        mips_i(LW, A0, V0, 4), NOP, JR_RA, NOP,
+        mips_i(LH, A0, V0, 8), NOP, JR_RA, NOP,
+        mips_i(LW, A0, V0, 12), NOP, JR_RA, NOP,
+    )
+    funcs = [
+        ("func_00100000", 0x100000, 0, reader_code, reader_relocs),
+        ("matched_fn", 0x100200, 0x200, matched_code, []),
+        ("func_00100500", split_addr, 0x500, split_code, []),
+    ]
+    net, pid, slug = _rom_net(tmp_path, funcs, extra_symbols=[("D_00110000", data_addr, 16, "data")])
+    with net.store.tx() as db:
+        db.execute(
+            "UPDATE functions SET status='matched', matched_source='int matched_fn(void) { return 0; }' "
+            "WHERE project_id=? AND name='matched_fn'",
+            (pid,),
+        )
+    proj = net.project_row(slug)
+    agent, _ = net.local_agent("renamer")
+
+    # Baseline: 0x110004 is offset +4 of D_00110000.
+    baseline = net.structs(proj)
+    assert struct_fields(baseline, (structs.GLOBAL, data_addr)) == {4: ("s32", 1)}
+    assert baseline.type_of((structs.GLOBAL, inner_addr)) is None
+
+    # 1. Concurrent thread calls structs() while a rename is running regression_test and then rejected.
+    net._invalidate_facts(pid)
+    in_regression = threading.Event()
+    allow_finish = threading.Event()
+
+    def slow_failing_compile(*args, **kwargs):
+        in_regression.set()
+        assert allow_finish.wait(timeout=5)
+        return SimpleNamespace(ok=False, obj=b"", log="forced regression failure")
+
+    monkeypatch.setattr(net, "_compile", slow_failing_compile)
+    result_box: list[str] = []
+    worker = threading.Thread(
+        target=lambda: result_box.append(net.rename_symbols(agent, slug, [("D_00110004", "g_inner")]))
+    )
+    worker.start()
+    try:
+        assert in_regression.wait(timeout=5)
+        assert net.symbols(pid).name_at(inner_addr) == ("D_00110000", 4)
+        during = net.structs(proj)
+        assert struct_fields(during, (structs.GLOBAL, data_addr)) == {4: ("s32", 1)}
+        assert during.type_of((structs.GLOBAL, inner_addr)) is None
+    finally:
+        allow_finish.set()
+        worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert result_box and result_box[0].startswith("❌ REJECTED"), result_box
+
+    # Unrelated split drops _xrefs and reuses _facts_cache for unchanged functions: global stays 0x110000 +4.
+    net._cut(proj, net._function("func_00100500", slug), split_addr + 16, "func_00100510",
+             net.symbols(pid), None, "split", "unrelated cut")
+    after_split = net.structs(proj)
+    assert struct_fields(after_split, (structs.GLOBAL, data_addr)) == {4: ("s32", 1)}
+    assert after_split.type_of((structs.GLOBAL, inner_addr)) is None
+
+    # 2. Verify regression_test passes the trial table directly to _evaluate and _target_obj (without mutating
+    # symbols()), even if structs() is invoked during the judge callback before the rename is rejected.
+    net._invalidate_facts(pid)
+    monkeypatch.setattr(net, "_compile", lambda *a, **k: SimpleNamespace(ok=True, obj=b"fake-obj", log=""))
+    real_console = net.console(proj)
+    seen_link_syms = []
+    seen_target_syms = []
+
+    class ProbeConsole:
+        def __getattr__(self, name):
+            return getattr(real_console, name)
+
+        def link_function(self, obj, name, target, syms, read):
+            seen_link_syms.append((syms.resolve("g_inner"), syms.name_at(inner_addr)))
+            assert net.symbols(pid).name_at(inner_addr) == ("D_00110000", 4)
+            # Trigger structs() right inside the judge pass while the trial rename is in flight.
+            in_judge = net.structs(proj)
+            assert struct_fields(in_judge, (structs.GLOBAL, data_addr)) == {4: ("s32", 1)}
+            # Return candidate with exact=None so regression_test exercises _target_obj(..., symbols) too.
+            cand = SimpleNamespace(fingerprint=lambda: b"cand-mismatch")
+            return SimpleNamespace(candidate=cand, exact=None, problems=[])
+
+        def target_object(self, fn, cfg, syms):
+            seen_target_syms.append((syms.resolve("g_inner"), syms.name_at(inner_addr)))
+            return SimpleNamespace(cpu="", fingerprint=lambda: b"want-different")
+
+    monkeypatch.setattr(net, "console", lambda _proj: ProbeConsole())
+    rejected = net.rename_symbols(agent, slug, [("D_00110004", "g_inner")])
+    assert rejected.startswith("❌ REJECTED"), rejected
+    assert seen_link_syms == [(inner_addr, ("g_inner", 0))]
+    assert seen_target_syms == [(inner_addr, ("g_inner", 0))]
+
+    # After another unrelated split, _facts_cache still reflects the real symbol table (0x110000 +4).
+    net._cut(proj, net._function("func_00100510", slug), split_addr + 32, "func_00100520",
+             net.symbols(pid), None, "split", "second unrelated cut")
+    after_second_split = net.structs(proj)
+    assert struct_fields(after_second_split, (structs.GLOBAL, data_addr)) == {4: ("s32", 1)}
+    assert after_second_split.type_of((structs.GLOBAL, inner_addr)) is None
+
+    # 3. When the trial rename succeeds (judged against the trial symbols), _invalidate_facts switches structs()
+    # to the committed new boundary (0x110004 +0).
+    class MatchingConsole(ProbeConsole):
+        def link_function(self, obj, name, target, syms, read):
+            ok = syms.resolve("g_inner") == inner_addr
+            return SimpleNamespace(candidate=SimpleNamespace(), exact=ok, problems=[])
+
+    monkeypatch.setattr(net, "console", lambda _proj: MatchingConsole())
+    accepted = net.rename_symbols(agent, slug, [("D_00110004", "g_inner")])
+    assert accepted.startswith("✅"), accepted
+    after_accept = net.structs(proj)
+    assert struct_fields(after_accept, (structs.GLOBAL, inner_addr)) == {0: ("s32", 1)}
+    assert after_accept.type_of((structs.GLOBAL, data_addr)) is None
+
+
 def test_apply_remote_layout_and_extend_to_saved_invalidate_facts_and_bump_gen(tmp_path):
     code_short = mips_code(mips_i(LW, A0, V0, 4), JR_RA, NOP)
     code_long = mips_code(mips_i(LW, A0, V0, 4), mips_i(LH, A0, V0, 8), JR_RA, NOP)
@@ -675,61 +802,97 @@ def test_remove_project_clears_recovery_caches_and_prevents_id_reuse_poisoning(t
 # ---------------------------------------------------------------------------
 
 def test_stale_writeback_guard_blocks_scan_and_facts_writes_on_gen_bump_or_drop(tmp_path, monkeypatch):
-    net = RomNetwork(tmp_path / "app.db", tmp_path)
-    pid = 42
-    corpus = [((0x100000, 0, 1), 0x100000, mips_code(mips_i(LW, A0, V0, 4), JR_RA, NOP), [], b"tok1")]
+    funcs = [("func_00100000", 0x100000, 0, mips_code(mips_i(LW, A0, V0, 4), JR_RA, NOP), [])]
+    net, pid, slug = _rom_net(tmp_path, funcs)
+    proj = net.project_row(slug)
+    real_scan = classes.scan
 
-    # A. Mid-scan _layout_gen bump prevents stale write-back into _scan_cache.
+    # A. Mid-scan _layout_gen bump during classes() prevents stale write-back into _scan_cache.
     def bump_during_scan(code_bytes, relocs, be):
         with net._layout_lock:
             net._layout_gen[pid] = net._layout_gen.get(pid, 0) + 1
-        return ("scan", code_bytes)
+        return real_scan(code_bytes, relocs, be)
 
     monkeypatch.setattr(classes, "scan", bump_during_scan)
-    out = net._scans(pid, corpus, False)
-    assert out == {0x100000: ("scan", corpus[0][2])}
+    assert net.classes(proj) is not None
     assert net._scan_cache.get(pid) == {}
 
     # B. Mid-scan cache pop (remove_project / reimport) prevents resurrecting _scan_cache[pid].
+    net._xrefs.pop(pid, None)
+
     def pop_during_scan(code_bytes, relocs, be):
         with net._layout_lock:
             net._scan_cache.pop(pid, None)
-        return ("scan2", code_bytes)
+        return real_scan(code_bytes, relocs, be)
 
     monkeypatch.setattr(classes, "scan", pop_during_scan)
-    net._scans(pid, corpus, False)
+    assert net.classes(proj) is not None
     assert pid not in net._scan_cache
 
-    # C. Mid-extract _layout_gen bump prevents stale write-back into _facts_cache.
-    def bump_during_extract(addr, code_bytes, relocs, *, datum):
+    # C. Mid-extract _layout_gen bump during structs() prevents stale write-back into _facts_cache.
+    real_read_facts = mips_fields.read_facts
+
+    def install_field_hook(hook):
+        monkeypatch.setattr("decompnet.arch.get", lambda name: SimpleNamespace(
+            features=frozenset({"classes", "structs", "boundaries"}),
+            field_accesses=hook,
+        ))
+
+    def bump_during_extract(addr, code_bytes, relocs, *, big_endian=False, datum):
         with net._layout_lock:
             net._layout_gen[pid] = net._layout_gen.get(pid, 0) + 1
-        return RF(addr, code_bytes, relocs, datum=datum)
+        return real_read_facts(addr, code_bytes, relocs, big_endian=big_endian, datum=datum)
 
-    facts_out = net._facts(pid, corpus, bump_during_extract, DATUM)
-    assert 0x100000 in facts_out
+    net._xrefs.pop(pid, None)
+    install_field_hook(bump_during_extract)
+    assert net.structs(proj) is not None
     assert net._facts_cache.get(pid) == {}
 
     # D. Mid-extract cache pop prevents resurrecting _facts_cache[pid].
-    def pop_during_extract(addr, code_bytes, relocs, *, datum):
+    def pop_during_extract(addr, code_bytes, relocs, *, big_endian=False, datum):
         with net._layout_lock:
             net._facts_cache.pop(pid, None)
-        return RF(addr, code_bytes, relocs, datum=datum)
+        return real_read_facts(addr, code_bytes, relocs, big_endian=big_endian, datum=datum)
 
-    net._facts(pid, corpus, pop_during_extract, DATUM)
+    net._xrefs.pop(pid, None)
+    install_field_hook(pop_during_extract)
+    assert net.structs(proj) is not None
     assert pid not in net._facts_cache
 
-    # E. Stale gen passed into _scans / _facts never overwrites newer gen cache entries.
-    sentinel_scan = {(0x100000, 0, 1): (b"tok1", "fresh-gen-scan")}
-    sentinel_facts = {(0x100000, 0, 1): (b"tok1", structs.Facts())}
-    net._layout_gen[pid] = 10
-    net._scan_cache[pid] = sentinel_scan
-    net._facts_cache[pid] = sentinel_facts
-    monkeypatch.setattr(classes, "scan", lambda code_bytes, relocs, be: "stale-scan")
-    assert net._scans(pid, corpus, False, gen=9) == {0x100000: "stale-scan"}
+    # E. Pre-scan/pre-extract invalidation AFTER classes()/structs() captures (gen, cache) never overwrites
+    # the newer generation's cache entries.
+    sentinel_scan = {(0x100000, 0, 1): (b"tok-new", real_scan(funcs[0][3], [], False))}
+    sentinel_facts = {(0x100000, 0, 1): (b"tok-new", structs.Facts())}
+    real_corpus = net._corpus
+
+    def swap_scan_during_corpus(project_id):
+        with net._layout_lock:
+            net._layout_gen[project_id] = 10
+            net._scan_cache[project_id] = sentinel_scan
+        return real_corpus(project_id)
+
+    net._xrefs.pop(pid, None)
+    net._scan_cache.pop(pid, None)
+    net._layout_gen[pid] = 9
+    monkeypatch.setattr(classes, "scan", real_scan)
+    monkeypatch.setattr(net, "_corpus", swap_scan_during_corpus)
+    assert net.classes(proj) is not None
     assert net._scan_cache[pid] is sentinel_scan
-    stale_facts = net._facts(pid, corpus, RF, DATUM, gen=9)
-    assert 0x100000 in stale_facts and stale_facts[0x100000] is not sentinel_facts[(0x100000, 0, 1)][1]
+
+    def swap_facts_during_corpus(project_id):
+        with net._layout_lock:
+            net._layout_gen[project_id] = 10
+            net._facts_cache[project_id] = sentinel_facts
+        return real_corpus(project_id)
+
+    net._xrefs.pop(pid, None)
+    net._facts_cache.pop(pid, None)
+    net._layout_gen[pid] = 9
+    install_field_hook(lambda addr, code_bytes, relocs, *, big_endian=False, datum: real_read_facts(
+        addr, code_bytes, relocs, big_endian=big_endian, datum=datum
+    ))
+    monkeypatch.setattr(net, "_corpus", swap_facts_during_corpus)
+    assert net.structs(proj) is not None
     assert net._facts_cache[pid] is sentinel_facts
 
 

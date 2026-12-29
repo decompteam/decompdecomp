@@ -306,31 +306,20 @@ class BriefMixin:
             x["classes"] = found
         return x["classes"]
 
-    def _scans(self, pid: int, corpus: list, big_endian: bool, gen: int | None = None,
-               cache: dict | None = None) -> dict[int, classes._Scan]:
+    def _scans(self, pid: int, corpus: list, big_endian: bool, gen: int, cache: dict) -> dict[int, classes._Scan]:
         """Each function's classes.scan, keyed by vram for from_scans/add_fields; the per-function cache is keyed by
         each corpus entry's unique key so overlays sharing a vram never collide, and reused for every function whose
         content token is unchanged (scan reads only its own code and relocations, never other functions)."""
-        if cache is None:
-            with self._layout_lock:
-                if gen is None:
-                    gen = self._layout_gen.get(pid, 0)
-                cache = self._scan_cache.setdefault(pid, {}) if self._layout_gen.get(pid, 0) == gen else None
-        elif gen is None:
-            with self._layout_lock:
-                gen = self._layout_gen.get(pid, 0)
-        base = cache or {}
         out: dict[int, classes._Scan] = {}
         kept: dict = {}
         for key, vram, code, relocs, token in corpus:
-            hit = base.get(key)
+            hit = cache.get(key)
             scan = hit[1] if (hit is not None and hit[0] == token) else classes.scan(code, relocs, big_endian)
             out[vram] = scan
             kept[key] = (token, scan)
-        if cache is not None:
-            with self._layout_lock:  # store only if no invalidation dropped/replaced the cache or bumped gen
-                if self._scan_cache.get(pid) is cache and self._layout_gen.get(pid, 0) == gen:
-                    self._scan_cache[pid] = kept
+        with self._layout_lock:  # store only if no invalidation dropped/replaced the cache or bumped gen
+            if self._scan_cache.get(pid) is cache and self._layout_gen.get(pid, 0) == gen:
+                self._scan_cache[pid] = kept
         return out
 
     def get_class(self, project: str | None, what: str = "") -> str:

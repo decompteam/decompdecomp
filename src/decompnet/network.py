@@ -1577,9 +1577,10 @@ class Network:
                 if self._effective_unit(f, units) == unit]
 
     def regression_test(self, proj, header: str | None, sources: dict[int, str] | None = None,
-                        only: list | None = None, header_for=None) -> list[tuple[str, str]]:
+                        only: list | None = None, header_for=None, symbols=None) -> list[tuple[str, str]]:
         """Every matched function (or `only`) built again with a changed header or sources: (name, why) of each
-        that no longer matches, so a header edit that breaks matches is refused."""
+        that no longer matches, so a header edit that breaks matches is refused. `symbols`, when given (ROM renames),
+        passes the trial symbol table straight to this check's judge calls so other threads never observe it."""
         matched = only if only is not None else self.store.all(
             "SELECT * FROM functions WHERE project_id=? AND status='matched'", proj["id"])
 
@@ -1588,9 +1589,11 @@ class Network:
                                 (sources or {}).get(fn["id"], fn["matched_source"]), fn)
             if not res.ok:
                 return fn["name"], "no longer compiles: " + res.log.strip().splitlines()[0][:200] if res.log.strip() else "compile failed"
-            cand, verdict, _ = self._evaluate(fn, proj, res.obj)
+            cand, verdict, _ = (self._evaluate(fn, proj, res.obj, symbols) if symbols is not None
+                                else self._evaluate(fn, proj, res.obj))
             if verdict is None and cand is not None:
-                want = self._target_obj(fn, proj).fingerprint()
+                want = (self._target_obj(fn, proj, symbols) if symbols is not None
+                        else self._target_obj(fn, proj)).fingerprint()
                 verdict = cand.fingerprint() == want
             if cand is None or not verdict:
                 return fn["name"], "compiles but no longer matches"

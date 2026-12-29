@@ -30,19 +30,21 @@ class JudgeMixin:
         cfg = self.cfg(proj)
         return self.console(proj).target_from_split(rf, syms.resolve, cfg.get("big_endian", True), cfg.get("gp", 0))
 
-    def _target_obj(self, fn, proj):
+    def _target_obj(self, fn, proj, symbols: SymbolTable | None = None):
         if not self.is_rom(proj):
             obj = super()._target_obj(fn, proj)
         else:
-            obj = self.console(proj).target_object(fn, self.cfg(proj), self.symbols(proj["id"]))
+            syms = symbols if symbols is not None else self.symbols(proj["id"])
+            obj = self.console(proj).target_object(fn, self.cfg(proj), syms)
         obj.cpu = self.console(proj).cpu_variant  # the diff reads a PSP's VFPU with its own reader (arch/)
         return obj
 
-    def _evaluate(self, fn, proj, obj: bytes):
+    def _evaluate(self, fn, proj, obj: bytes, symbols: SymbolTable | None = None):
         if not self.is_rom(proj):
             return super()._evaluate(fn, proj, obj)
         console = self.console(proj)
-        res = console.link_function(obj, fn["name"], self._rom_target(fn), self.symbols(proj["id"]), self.reader(proj, fn))
+        syms = symbols if symbols is not None else self.symbols(proj["id"])
+        res = console.link_function(obj, fn["name"], self._rom_target(fn), syms, self.reader(proj, fn))
         return res.candidate, res.exact if res.candidate is not None else None, res.problems
 
     def rename_tokens(self, proj, text: str) -> str:

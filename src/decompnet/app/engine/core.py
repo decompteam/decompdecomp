@@ -23,7 +23,6 @@ class Core(Network):
         super().__init__(db_path, claim_ttl=claim_ttl)
         self.workspace = Path(workspace)
         self._syms: dict[int, SymbolTable] = {}
-        self._sym_override: dict[int, SymbolTable] = {}
         self._roms: dict[int, tuple[bytes, list[split.Segment]]] = {}
         self._xrefs: dict[int, dict] = {}
         self._scan_cache: dict[int, dict] = {}  # project id -> {key: (content token, classes _Scan)}; survives edits
@@ -94,7 +93,7 @@ class Core(Network):
         pid = super()._project(slug)["id"]
         removed = super().remove_project(slug)
         with self._layout_lock:
-            for cache in (self._roms, self._syms, self._sym_override, self._xrefs, self._asm_names,
+            for cache in (self._roms, self._syms, self._xrefs, self._asm_names,
                           self._ops, self._warmed, self._cmaps, self._scan_cache, self._facts_cache,
                           self._layout_gen):
                 cache.pop(pid, None)
@@ -209,8 +208,6 @@ class Core(Network):
                                "the shared context: use read_file, search_code and edit_file")
 
     def symbols(self, project_id: int) -> SymbolTable:
-        if project_id in self._sym_override:
-            return self._sym_override[project_id]
         if project_id not in self._syms:
             rows = self.store.all("SELECT name, address, size, kind FROM symbols WHERE project_id=? "
                                   "ORDER BY address, rowid", project_id)

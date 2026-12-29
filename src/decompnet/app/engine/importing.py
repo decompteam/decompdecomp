@@ -357,7 +357,7 @@ class ImportMixin:
             raise
         if reimport is not None:
             with self._layout_lock:  # _scan_cache/_facts_cache check identity & gen under this lock before write-back
-                for cache in (self._roms, self._syms, self._sym_override, self._xrefs, self._asm_names,
+                for cache in (self._roms, self._syms, self._xrefs, self._asm_names,
                               self._ops, self._warmed, self._cmaps, self._scan_cache, self._facts_cache):
                     cache.pop(pid, None)
                 self._layout_gen[pid] = self._layout_gen.get(pid, 0) + 1

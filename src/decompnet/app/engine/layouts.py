@@ -116,37 +116,26 @@ class LayoutMixin:
             x["structs"] = structs.recover_from(facts)
         return x["structs"]
 
-    def _facts(self, pid: int, corpus: list, read_facts, datum, gen: int | None = None,
-               cache: dict | None = None) -> dict[int, structs.Facts]:
+    def _facts(self, pid: int, corpus: list, read_facts, datum, gen: int, cache: dict) -> dict[int, structs.Facts]:
         """Each function's structs.Facts, keyed by vram for recover_from; the per-function cache is keyed by each
         corpus entry's unique key so overlays sharing a vram never collide, and reused for every function whose
         content token is unchanged. extract() still sees the whole corpus (data_start needs every function's extent);
         `only` just limits which functions are re-read. Pure splits/cuts preserve byte coverage, so unchanged
         functions' facts stay valid; adding/extending functions or renaming symbols drops this cache."""
-        if cache is None:
-            with self._layout_lock:
-                if gen is None:
-                    gen = self._layout_gen.get(pid, 0)
-                cache = self._facts_cache.setdefault(pid, {}) if self._layout_gen.get(pid, 0) == gen else None
-        elif gen is None:
-            with self._layout_lock:
-                gen = self._layout_gen.get(pid, 0)
-        base = cache or {}
         changed = {key for key, _vram, _code, _relocs, token in corpus
-                   if (hit := base.get(key)) is None or hit[0] != token}
+                   if (hit := cache.get(key)) is None or hit[0] != token}
         fresh = (structs.extract({key: (vram, code, relocs) for key, vram, code, relocs, _ in corpus},
                                  read_facts, datum, only=changed)
                  if changed else {})
         out: dict[int, structs.Facts] = {}
         kept: dict = {}
         for key, vram, _code, _relocs, token in corpus:
-            facts = fresh[key] if key in fresh else base[key][1]
+            facts = fresh[key] if key in fresh else cache[key][1]
             out[vram] = facts
             kept[key] = (token, facts)
-        if cache is not None:
-            with self._layout_lock:  # store only if no edit dropped/replaced the cache or bumped the generation
-                if self._facts_cache.get(pid) is cache and self._layout_gen.get(pid, 0) == gen:
-                    self._facts_cache[pid] = kept
+        with self._layout_lock:  # store only if no edit dropped/replaced the cache or bumped the generation
+            if self._facts_cache.get(pid) is cache and self._layout_gen.get(pid, 0) == gen:
+                self._facts_cache[pid] = kept
         return out
 
     def _struct_key(self, fn, argument: str, syms) -> tuple[tuple, list[int], str]:

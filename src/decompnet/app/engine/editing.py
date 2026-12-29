@@ -148,8 +148,8 @@ class EditMixin:
             db.execute("INSERT OR REPLACE INTO symbols(project_id,name,address,size,kind) VALUES(?,?,?,?,?)",
                        (proj["id"], new_name, addr, tail.size, "func"))
             self._event(db, proj["id"], agent_id, kind, detail)
-        self._xrefs.pop(proj["id"], None)
         with self._layout_lock:  # keep per-function caches (splits preserve byte coverage), but guard in-flight writes
+            self._xrefs.pop(proj["id"], None)
             self._layout_gen[proj["id"]] = self._layout_gen.get(proj["id"], 0) + 1
         return head, tail, head_padding, tail_padding
 
@@ -277,11 +277,10 @@ class EditMixin:
         renamed_rows = [dict(r) | {"name": new_of.get(r["name"], r["name"])} for r in matched]
         header_for = lambda fn: changed.get(self._effective_unit(fn, units),
                                             current_ctx[self._effective_unit(fn, units)]["header"])
-        self._sym_override[proj["id"]] = trial
-        try:
-            broken = self.regression_test(proj, None, sources=rewritten, only=renamed_rows, header_for=header_for)
-        finally:
-            self._sym_override.pop(proj["id"], None)
+        # Pass the trial symbol table straight to regression_test instead of overriding symbols(): concurrent
+        # briefs/structs() must never see trial names that a rejected rename will discard (#493 review).
+        broken = self.regression_test(proj, None, sources=rewritten, only=renamed_rows, header_for=header_for,
+                                      symbols=trial)
         if broken:
             listing = "\n".join(f"- {n}: {why}" for n, why in broken[:10])
             return f"❌ REJECTED: renaming breaks {len(broken)} matched function(s).\n{listing}"
