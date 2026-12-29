@@ -410,7 +410,9 @@
       "id": "gc",
       "name": "GameCube",
       "short": "GameCube",
-      "aliases": [],
+      "aliases": [
+        "gc_wii"
+      ],
       "status": "beta",
       "arch": "ppc",
       "mode": "project",
