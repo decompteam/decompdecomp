@@ -70,8 +70,9 @@ class Room:
 
     def __init__(self, net, slug: str):
         self.net, self.slug = net, slug
-        self.proj = net.project_row(slug)
-        self.fork = bool(net.fork_slug(slug))  # a git source tree (forkroom.py)
+        # (without a folder sync, here and in cfg: a room at a fixed address opens before the app's window answers)
+        self.proj = net.project_row(slug, sync=False)
+        self.fork = bool(net.fork_slug(slug, sync=False))  # a git source tree (forkroom.py)
         self._hits: dict[str, deque] = defaultdict(lambda: deque(maxlen=900))
         self._members: tuple[float, list] = (0.0, [])  # cached: every member polls, the list changes slowly
 
@@ -114,7 +115,7 @@ class Room:
 
     @property
     def cfg(self) -> dict:
-        return json.loads(self.net.project_row(self.slug)["config"])
+        return json.loads(self.net.project_row(self.slug, sync=False)["config"])
 
     def open_invite(self, keep: bool = False, **where) -> str:
         """Open the room and return its invite code: a new one, or with `keep` the current one (the room reopening
@@ -652,7 +653,7 @@ class Link:
                  *, sync: bool = True):
         self.net, self.slug, self.url, self.room, self.token, self.member = net, slug, url.rstrip("/"), room, token, member
         self.client = client or httpx.Client(timeout=httpx.Timeout(60, connect=15))
-        proj = net.project_row(slug) if sync else net.project_row(slug, sync=False)
+        proj = net.project_row(slug, sync=sync)
         try:
             self.project_id = proj["id"]
         except (KeyError, IndexError, TypeError):
@@ -674,7 +675,7 @@ class Link:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._saved_progress_lock = threading.RLock()
-        self.fork = bool(net.fork_slug(slug) if sync else net.fork_slug(slug, sync=False))  # a git source tree: follows the host's commits (forkroom.py)
+        self.fork = bool(net.fork_slug(slug, sync=sync))  # a git source tree: follows the host's commits (forkroom.py)
         self.head = info.get("head", "")
 
     # -- transport

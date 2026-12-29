@@ -3,6 +3,29 @@
 let picked = null;
 let consentPack = "";
 
+const SITE_NOTICE_KEY = "decomp-site-notice-dismissed";
+/* Optional live announcement from decompdecomp.xyz (/api/app-config), dismissible per announcement id. */
+function renderSiteNotice() {
+  const box = $("siteNotice");
+  if (!box) return;
+  const ann = S.st && S.st.site_announcement;
+  if (!ann || !ann.message) { box.hidden = true; return; }
+  const key = `${ann.id || 0}:${ann.message}`;
+  try { if (localStorage.getItem(SITE_NOTICE_KEY) === key) { box.hidden = true; return; } } catch { /* storage off */ }
+  const toneClass = ann.tone === "warning" ? "bad" : ann.tone === "info" ? "info" : "highlight";
+  box.className = `notice ${toneClass}`;
+  box.hidden = false;
+  const link = ann.link_url && /^https:\/\//i.test(ann.link_url)
+    ? ` <a href="${esc(ann.link_url)}" target="_blank" rel="noopener">${esc(ann.link_label || "Details")} →</a>`
+    : "";
+  setHtml(box, `<span>${esc(ann.message)}${link}</span>
+    <button class="ghost small-btn" type="button" id="siteNoticeOk">Dismiss</button>`);
+  $("siteNoticeOk").onclick = () => {
+    box.hidden = true;
+    try { localStorage.setItem(SITE_NOTICE_KEY, key); } catch { /* storage off */ }
+  };
+}
+
 /* Once, after this version's first start: the old `decomp mcp` entries it took out of the agents' settings
    (app/cleanup.py), each a sentence from the app, until the user dismisses them. Those entries started decompdecomp
    again whenever it was closed. */
@@ -215,7 +238,7 @@ const RICH_COMPILERS = {  // version -> its compilers' product ids (whole-progra
 };
 const RICH_LINKERS = [0x04, 0x13, 0x1e, 0x20, 0x25, 0x28, 0x3c, 0x3d, 0x47, 0x56, 0x5a, 0x78, 0x91, 0x9d, 0xba, 0xcc,
   0xde, 0xf0, 0x102];
-function pcVersion(head, pe) {
+function pcVersion(head, pe) {  // [version, build]; the build is null when only the linker's version says
   const pc = consoleOf("pc") || {};
   const word = (at) => new DataView(head.buffer).getUint32(at, true);
   const find = (bytes, from, to, back) => {
@@ -239,14 +262,19 @@ function pcVersion(head, pe) {
   const most = (counts) => [...counts].reduce((best, kv) => (kv[1] > best[1] ? kv : best))[0];
   if (!files.size) {  // the linker's version: 6.0, 7.10, 8.0, 14.16... (4.x's is 3.0 to 4.2)
     const major = head[pe + 24 + 2], minor = head[pe + 24 + 3];
-    return major === 3 ? "4.0" : major === 4 ? `4.${Math.min(Math.floor(minor / 10), 2)}` : major === 6 ? "6.0"
-      : major === 7 ? (minor >= 10 ? "7.1" : "7.0") : `${major}.${major === 14 ? Math.floor(minor / 10) : 0}`;
+    return [major === 3 ? "4.0" : major === 4 ? `4.${Math.min(Math.floor(minor / 10), 2)}` : major === 6 ? "6.0"
+      : major === 7 ? (minor >= 10 ? "7.1" : "7.0") : `${major}.${major === 14 ? Math.floor(minor / 10) : 0}`, null];
   }
-  if ([...files.keys()].some((k) => linkers.has(+k.split(" ")[1])))
-    return most([...files].filter(([k]) => linkers.has(+k.split(" ")[1]))).split(" ")[0];
+  const linked = [...files].filter(([k]) => linkers.has(+k.split(" ")[1]));
+  if (linked.length) {
+    const [version, build] = most(linked).split(" ");
+    return [version, +build];
+  }
   const byVersion = new Map();
   for (const [k, n] of files) byVersion.set(k.split(" ")[0], (byVersion.get(k.split(" ")[0]) || 0) + n);
-  return most(byVersion);
+  const version = most(byVersion);  // its newest build that compiled a tenth of its files (scratch.MAIN_BUILD_SHARE)
+  return [version, Math.max(...[...files].filter(([k, n]) => k.split(" ")[0] === version && n * 10 >= byVersion.get(version))
+    .map(([k]) => +k.split(" ")[1]))];
 }
 function pcPack(version) {
   const packs = consoleOf("pc")?.pack_by_version || {};
@@ -316,8 +344,10 @@ function identifyHead(head, file) {
     const imageBase = pe64 ? dv.getUint32(pe + 52, true) * 2 ** 32 + dv.getUint32(pe + 48, true)
       : dv.getUint32(pe + 52, true);
     const dll = (dv.getUint16(pe + 22, true) & 0x2000) !== 0;  // (its header says so, whatever the file's name)
-    const version = pcVersion(head, pe), target = pe64 ? "x64" : "x86";
-    const own = !!consoleOf("pc")?.own_versions?.[target]?.includes(version);  // (it builds with a copy of the user's own)
+    const [version, build] = pcVersion(head, pe), target = pe64 ? "x64" : "x86";
+    // it builds with a copy of the user's own, unless the packs have its exact build (scratch.own_copy)
+    const own = !!consoleOf("pc")?.own_versions?.[target]?.includes(version)
+      && !(consoleOf("pc").pack_builds?.[target] || []).some(([v, b]) => v === version && b === build);
     return { ...base, platform: "win32", order: `${pe64 ? "64-bit " : ""}Windows program (${dll ? ".dll" : ".exe"})`, dll,
       entry: dv.getUint32(pe + 40, true) ? imageBase + dv.getUint32(pe + 40, true) : null,  // (a DLL can have none)
       pack: own ? "" : pe64 ? consoleOf("pc")?.pack_x64 || "msvc2015" : pcPack(version), target, own };
@@ -448,11 +478,18 @@ async function pickFile(file, extras = []) {
        ["Project", consoleOf(p)?.layout || ""], ...(picked.extras.length ? [["Function maps / debug symbols", picked.extras.map((f) => f.name).join(", ")]] : [])];
   $("romFacts").innerHTML = facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join("");
   const level = platformStatus(p);
+  const label = platformStatusLabel(p);
+  const statusNote = platformStatusNote(p);
   $("romStatus").hidden = !level;
   $("romStatus").className = `plat-status ${level || ""}`;
+  const noteSuffix = statusNote ? ` ${esc(statusNote)}` : "";
   $("romStatus").innerHTML = level === "recommended"
-    ? `<b>★ Recommended platform.</b> The most tested path to a full decomp you can port and mod. ${TRY_AND_TELL}`
-    : `<b>Beta.</b> ${esc(platformName(p) || "This platform")} works, and needs more games tried on it. ${TRY_AND_TELL}`;
+    ? `<b>★ ${esc(label || "Recommended")} platform.</b> The most tested path to a full decomp you can port and mod.${noteSuffix} ${TRY_AND_TELL}`
+    : level === "supported"
+      ? `<b>${esc(label || "Supported")}.</b> ${esc(platformName(p) || "This platform")} is ready to decompile.${noteSuffix}`
+      : level === "new"
+        ? `<b>${esc(label || "New")}.</b> ${esc(platformName(p) || "This platform")} support was recently added.${noteSuffix} ${TRY_AND_TELL}`
+        : `<b>${esc(label || "Beta")}.</b> ${esc(platformName(p) || "This platform")} works, and needs more games tried on it.${noteSuffix} ${TRY_AND_TELL}`;
   if (consoleOf(p)?.games_in_folders && !info.dll) {  // a dropped .exe comes alone: its path brings its DLLs along
     $("romStatus").insertAdjacentHTML("beforeend", ` A dropped file comes alone: for the game's own DLLs too, <button class="link-btn" type="button" id="romByPath">use its path</button> (its folder, or the .exe) instead.`);
     $("romByPath").onclick = (e) => { e.stopPropagation(); resetDrop(); askPath(); };
