@@ -64,6 +64,15 @@ def test_saved_project_dialog_preserves_state_and_cancels_pending_requests():
                    capture_output=True, text=True, encoding='utf-8', timeout=GUI_TIMEOUT_SECONDS)
 
 
+def test_moved_project_notice_shows_configure_command_and_recovers():
+    """A moved project opened without running its configure command shows the folder's command and offers both
+    Run configure and Check again instead of leaving the user at a dead end."""
+    if NODE is None:
+        pytest.skip("needs node to run the GUI's scripts")
+    subprocess.run([NODE, str(Path(__file__).with_name("gui_reconfigure.js"))], check=True,
+                   capture_output=True, text=True, encoding='utf-8', timeout=GUI_TIMEOUT_SECONDS)
+
+
 def test_a_removed_compiler_range_can_be_reverted_where_it_was_listed():
     """The Remove button left no way back; the part stays greyed in the list with a Revert that adds the same range,
     compiler and flags again, and says the functions it reopened stay open for agents."""

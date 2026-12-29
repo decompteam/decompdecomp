@@ -222,19 +222,56 @@ def register(app: App) -> None:
         except (NetworkError, ValueError, KeyError) as e:
             return fail(e)
 
-    @mcp.custom_route("/api/restore", methods=["POST"])
-    async def api_restore(request: Request) -> Response:
-        """A project rebuilt from a save (a folder, or a git repository's address) and the user's own copy of the
-        game (app/saves.py), in the background."""
+    @mcp.custom_route("/api/saves/inspect", methods=["POST"])
+    async def api_saves_inspect(request: Request) -> Response:
+        """Inspect a saved ROM project (folder or git address) or an existing project-mode folder before opening it."""
         if (bad := guard(request, write=True)):
             return bad
         data = await body(request)
+        source = str(data.get("source") or "").strip()
+        try:
+            return JSONResponse(await call(saves.inspect_save, net, source))
+        except (NetworkError, ValueError, OSError) as e:
+            return fail(e)
+
+    @mcp.custom_route("/api/restore", methods=["POST"])
+    async def api_restore(request: Request) -> Response:
+        """Rebuild a ROM project from a save and the user's own copy of the game, or re-open an existing
+        project-mode folder in place (app/saves.py), in the background."""
+        if (bad := guard(request, write=True)):
+            return bad
+        data = await body(request)
+        source = str(data.get("source") or "").strip()
+        if not source:
+            return fail(ValueError("pick the saved project or existing project folder (or a git address)"))
+        try:
+            info = await call(saves.inspect_save, net, source)
+        except (NetworkError, ValueError, OSError) as e:
+            return fail(e)
+        if info["kind"] == "project":
+            if info.get("error"):
+                return fail(NetworkError(info["error"]))
+            run_commands = bool(data.get("run_commands"))
+
+            def open_project(log):
+                res = saves.restore(net, source, None, log=log, run_commands=run_commands)
+                settings.data["last_project"] = res["slug"]
+                settings.save()
+                return res
+            return JSONResponse({"job": jobs.start("restore", open_project)})
         if not data.get("confirmed"):
             return fail(ValueError("confirm that this is your own legally obtained copy of the game"))
-        source, game = str(data.get("source") or "").strip(), hostenv.local_path(str(data.get("path") or ""))
-        if not source or not game.is_file():
+        raw_path = str(data.get("path") or "").strip()
+        game = hostenv.local_path(raw_path)
+        if not raw_path or not game.is_file():
             return fail(ValueError("pick the saved project (a folder or a git address) and your copy of the game"))
-        return JSONResponse({"job": jobs.start("restore", lambda log: saves.restore(net, source, game, log=log))})
+
+        def open_rom_save(log):
+            res = saves.restore(net, source, game, log=log)
+            settings.data["last_project"] = res["slug"]
+            settings.save()
+            return res
+        return JSONResponse({"job": jobs.start("restore", open_rom_save)})
 
     @mcp.custom_route("/api/pick", methods=["POST"])
     async def api_pick(request: Request) -> Response:

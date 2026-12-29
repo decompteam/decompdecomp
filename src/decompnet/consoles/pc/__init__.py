@@ -242,7 +242,7 @@ class WindowsPC(Console):
         objdiff couldn't measure it, they're tried again at the next start."""
         from . import scratch
 
-        if not net.fork_slug(slug):
+        if not net.fork_slug(slug) or not net.forks.auto_start_allowed(slug):
             return
         fp = net.forks.get(slug)[1]
         manifest = fp.manifest or {}

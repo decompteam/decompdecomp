@@ -90,7 +90,7 @@ class NintendoDS(Console):
         if that breaks."""
         from . import recover, scratch
 
-        if not net.fork_slug(slug):
+        if not net.fork_slug(slug) or not net.forks.auto_start_allowed(slug):
             return
         fp = net.forks.get(slug)[1]
         manifest = fp.manifest or {}

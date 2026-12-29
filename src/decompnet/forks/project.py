@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import struct
@@ -46,6 +47,8 @@ from ..network import NetworkError
 from . import objdiff
 
 STATE = ".decomp-wtf"
+# Manifest keys written by decompdecomp or a project's repo manifest: an empty `{}` file isn't a project.
+MANIFEST_KEYS = ("created", "platform", "game", "setup", "version", "compiler")
 # What a project covers (its manifest's `scope`): the game's own code, with the code its set-aside list names (library
 # code, middleware, an SDK, the C runtime) kept from agents and out of progress; or the whole program, every function
 # open and counted. A manifest without one covers the game's own code, as every project did before there was a choice.
@@ -127,6 +130,140 @@ def _sha1(path: Path) -> str:
     return h.hexdigest()
 
 
+def _project_title(root: Path, manifest: dict | None, version: str | None, scratch: bool) -> str:
+    """Human-readable project name for an existing folder on disk: manifest title, scratch README heading, or folder."""
+    if isinstance(manifest, dict) and isinstance(manifest.get("title"), str) and manifest["title"].strip():
+        return manifest["title"].strip()
+    if scratch and (readme := root / "README.md").is_file():
+        try:
+            for line in readme.read_text(errors="replace", encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("# "):
+                    heading = re.sub(r"\s+decompilation$", "", line[2:].strip(), flags=re.I)
+                    if version and heading.endswith(f" ({version})"):
+                        heading = heading[:-len(f" ({version})")].strip()
+                    if heading:
+                        return heading
+                break
+        except OSError:
+            pass
+    return root.name
+
+
+def _validate_manifest(data: object) -> dict:
+    """Validate the shape of `.decomp.wtf.json` so malformed fields raise ValueError instead of AttributeError/TypeError."""
+    if not isinstance(data, dict):
+        raise ValueError("it isn't a JSON object")
+    for key in ("created", "platform", "version", "compiler", "title", "scope"):
+        val = data.get(key)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"'{key}' must be a string")
+    game = data.get("game")
+    if game is not None:
+        if not isinstance(game, dict):
+            raise ValueError("'game' must be a JSON object")
+        for key in ("path", "what", "sha1", "help"):
+            val = game.get(key)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"'game.{key}' must be a string")
+    setup = data.get("setup")
+    if setup is not None:
+        if not isinstance(setup, list) or not all(
+            isinstance(cmd, list) and all(isinstance(arg, str) for arg in cmd) for cmd in setup
+        ):
+            raise ValueError("'setup' must be a list of command lists")
+    return data
+
+
+# Files that do not count as a user's game copy inside a game-input directory like orig/<version>/.
+_PLACEHOLDER_FILES = {"thumbs.db", "desktop.ini", "readme", "readme.md", "readme.txt"}
+
+
+def _dir_has_game(folder: Path) -> bool:
+    """Whether a game-input directory like orig/<version>/ contains a real file, ignoring git placeholders
+    (.gitkeep, .gitignore), OS metadata (.DS_Store, Thumbs.db, desktop.ini), READMEs, and empty subdirectories."""
+    if not folder.is_dir():
+        return False
+    for dirpath, dirs, files in os.walk(folder):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in files:
+            if name.startswith(".") or name.lower() in _PLACEHOLDER_FILES:
+                continue
+            if (Path(dirpath) / name).is_file():
+                return True
+    return False
+
+
+def _validate_objdiff(data: object) -> dict:
+    """Validate the shape of `objdiff.json` so malformed fields raise ValueError instead of AttributeError/TypeError."""
+    if not isinstance(data, dict):
+        raise ValueError("it isn't a JSON object")
+    for key in ("target_dir", "base_dir", "custom_make"):
+        val = data.get(key)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"'{key}' must be a string")
+    custom_args = data.get("custom_args")
+    if custom_args is not None and (not isinstance(custom_args, list)
+                                    or not all(isinstance(arg, str) for arg in custom_args)):
+        raise ValueError("'custom_args' must be a list of strings")
+    for key in ("units", "objects"):
+        raw = data.get(key)
+        if raw is None:
+            continue
+        if not isinstance(raw, list):
+            raise ValueError(f"'{key}' must be a JSON list")
+        for unit in raw:
+            if not isinstance(unit, dict):
+                raise ValueError(f"entries in '{key}' must be JSON objects")
+            meta = unit.get("metadata")
+            if meta is not None:
+                if not isinstance(meta, dict):
+                    raise ValueError("unit 'metadata' must be a JSON object")
+                src = meta.get("source_path")
+                if src is not None and not isinstance(src, str):
+                    raise ValueError("unit 'metadata.source_path' must be a string")
+            for field in ("name", "path", "target_path", "base_path"):
+                val = unit.get(field)
+                if val is not None and not isinstance(val, str):
+                    raise ValueError(f"unit '{field}' must be a string")
+    return data
+
+
+def _objdiff_version(cfg: dict | None, known: list[str] | set[str]) -> str | None:
+    """Which known build version objdiff.json was generated for (from its build/<version>/ paths), or None."""
+    if not isinstance(cfg, dict) or not known:
+        return None
+    known_set = set(known)
+    paths: list[str] = []
+    for key in ("target_dir", "base_dir"):
+        val = cfg.get(key)
+        if isinstance(val, str):
+            paths.append(val)
+    raw_units = cfg.get("units") or cfg.get("objects")
+    if isinstance(raw_units, list):
+        for unit in raw_units:
+            if not isinstance(unit, dict):
+                continue
+            for key in ("target_path", "base_path"):
+                val = unit.get(key)
+                if isinstance(val, str):
+                    paths.append(val)
+            rel = unit.get("path")
+            if isinstance(rel, str):
+                for key in ("target_dir", "base_dir"):
+                    base = cfg.get(key)
+                    if isinstance(base, str):
+                        paths.append(f"{base}/{rel}")
+    for raw in paths:
+        parts = [p for p in re.split(r"[\\/]+", raw.strip()) if p and p != "."]
+        for idx, part in enumerate(parts[:-1]):
+            if part == "build" and parts[idx + 1] in known_set:
+                return parts[idx + 1]
+    return None
+
+
 class ForkError(NetworkError):
     """Shown to the user or agent as is."""
 
@@ -180,6 +317,9 @@ _CHECK = re.compile(r"^build (\S+[/\\]ok): check\b")  # dtk-template writes buil
 # build.ninja's top-level variables (`PY = /path/python`) and rules' commands (`  command = /path/tool ...`): the
 # program each runs first (build_problem)
 _NINJA_PROGRAM = re.compile(r"^(?:([A-Za-z_][\w.-]*)|\s+command)\s*=\s*(.*)$")
+# An absolute program path in build.ninja: POSIX `/dir/...` or Windows drive `C:\...` / `C:/...` (never an MSVC flag
+# like `/O2` or `/DNDEBUG`).
+_ABSOLUTE_PROGRAM = re.compile(r"^(?:/[^/\s]+/|[A-Za-z]:[\\/][^\\/\s])")
 # a line ending in an odd number of $ goes on, on the next line ($$ before it is a dollar): _ninja_lines
 _NINJA_CONTINUED = re.compile(r"(?<!\$)(?:\$\$)*\$$")
 # ninja's escapes for a space, a colon and a dollar ($PY and ${cc} are variables, left as they are)
@@ -430,11 +570,12 @@ def _query_outputs(text: str) -> set[str]:
 
 
 class ForkProject:
-    def __init__(self, root: Path, platform: str = ""):
+    def __init__(self, root: Path, platform: str = "", *, create_state: bool = True):
         self.root = Path(root)
         self.platform = platform
         self.home: Path | None = None  # a working copy's project (working_copy)
-        (self.root / STATE).mkdir(parents=True, exist_ok=True)
+        if create_state:
+            (self.root / STATE).mkdir(parents=True, exist_ok=True)
 
     def _game_consoles(self):
         """The named console, or each console's file preparation when a public project's platform is unknown."""
@@ -746,28 +887,162 @@ class ForkProject:
             raise ForkError(f"Could not identify the Splat config Make uses for version {version}.")
         return selected[0]
     def detect_platform(self) -> str:
-        """Use the declared platform, or read it from a Splat config without running project code."""
-        if self.platform:
-            return self.platform
-        if value := (self.manifest or {}).get("platform"):
-            return value
-        path = self._splat_yaml()
-        if path is None:
-            return ""
-        import yaml
-
-        try:
-            config = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, yaml.YAMLError):
-            return ""
-        options = config.get("options") if isinstance(config, dict) else None
-        value = options.get("platform") if isinstance(options, dict) else None
-        if not isinstance(value, str):
-            return ""
+        """Use the declared platform, or read it from the manifest, objdiff.json or a Splat config without running
+        project code."""
         from .. import consoles
 
-        console = consoles.get(value.strip().lower())
-        return console.id if console.id in {c.id for c in consoles.CONSOLES} else ""
+        known = {c.id for c in consoles.CONSOLES}
+
+        def resolve(raw: str) -> str:
+            token = raw.strip().lower()
+            console = consoles.get(token)
+            if console.id not in known:
+                return ""
+            refined = console.fork_platform(self, token)
+            return refined if refined in known else console.id
+
+        if self.platform:
+            return self.platform
+        if isinstance(value := (self.manifest or {}).get("platform"), str) and value.strip():
+            return resolve(value) or value.strip()
+        path = self._splat_yaml()
+        if path is not None:
+            import yaml
+
+            try:
+                config = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, yaml.YAMLError):
+                config = None
+            options = config.get("options") if isinstance(config, dict) else None
+            value = options.get("platform") if isinstance(options, dict) else None
+            if isinstance(value, str) and value.strip():
+                if resolved := resolve(value):
+                    return resolved
+        objdiff_path = self.root / "objdiff.json"
+        if objdiff_path.is_file():
+            try:
+                cfg = json.loads(objdiff_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cfg = None
+            if isinstance(cfg, dict):
+                if isinstance(top := cfg.get("platform"), str) and top.strip():
+                    if resolved := resolve(top):
+                        return resolved
+                raw_units = cfg.get("units") or cfg.get("objects")
+                for unit in raw_units if isinstance(raw_units, list) else ():
+                    scratch = unit.get("scratch") if isinstance(unit, dict) else None
+                    val = scratch.get("platform") if isinstance(scratch, dict) else None
+                    if isinstance(val, str) and val.strip():
+                        if resolved := resolve(val):
+                            return resolved
+        for console in consoles.CONSOLES:
+            if (detected := console.fork_platform(self, "")) in known:
+                return detected
+        return ""
+
+    @classmethod
+    def detect(cls, folder: Path) -> dict | None:
+        """Inspect a local folder without writing anything to disk: its metadata if it is an existing project-mode
+        decomp folder (started from scratch or a public decomp fork), else None (#400).
+
+        Raises ForkError when a manifest or objdiff.json is present but cannot be read."""
+        from .. import consoles
+
+        root = Path(folder)
+        if not root.is_dir():
+            return None
+        manifest = None
+        manifest_path = root / ".decomp.wtf.json"
+        if manifest_path.is_file():
+            try:
+                manifest = _validate_manifest(json.loads(manifest_path.read_text(encoding="utf-8")))
+            except (OSError, ValueError) as e:
+                raise ForkError(
+                    f"the project's .decomp.wtf.json can't be read ({e}). "
+                    "If a git merge left conflicts in it, resolve them, then try again"
+                ) from None
+        objdiff_cfg = None
+        objdiff_path = root / "objdiff.json"
+        if objdiff_path.is_file():
+            try:
+                objdiff_cfg = _validate_objdiff(json.loads(objdiff_path.read_text(encoding="utf-8")))
+            except (OSError, ValueError) as e:
+                raise ForkError(
+                    f"the project's objdiff.json can't be read ({e}). Fix or regenerate it, then try again"
+                ) from None
+        fp = cls(root, create_state=False)
+        has_objdiff = objdiff_cfg is not None
+        has_manifest = isinstance(manifest, dict) and any(k in manifest for k in MANIFEST_KEYS)
+        fork_kind = fp.kind()
+        has_prior_fork = (root / STATE).is_dir() and fork_kind in ("dtk", "configure", "splat")
+        if not (has_objdiff or has_manifest or has_prior_fork):
+            return None
+
+        scratch = isinstance(manifest, dict) and manifest.get("created") == "from scratch"
+        platform = fp.detect_platform()
+        console = consoles.get(platform)
+        versions = fp.versions()
+        known_versions = versions or list(fp.fork_game_versions())
+        version = ((manifest or {}).get("version")
+                   or _objdiff_version(objdiff_cfg, known_versions)
+                   or (versions[0] if versions else fp.default_game_version()))
+        compiler = (manifest or {}).get("compiler")
+        game_info = (manifest or {}).get("game")
+        program_sha1 = game_info.get("sha1") if scratch and isinstance(game_info, dict) else None
+        title = _project_title(root, manifest, version, scratch)
+        need = fp.needs(version)
+        game_path = need.get("path")
+        if not game_path:
+            game_present = None
+        elif game_path.endswith("/"):
+            game_present = _dir_has_game(root / game_path)
+        else:
+            game_present = (root / game_path).is_file()
+        units = fp._units_of(objdiff_cfg) if has_objdiff else []
+        target_units = [u for u in units if u.target is not None]
+        missing_targets = sum(1 for u in target_units if not u.target.is_file()) if has_objdiff else 0
+        # objdiff fails if any unit's target object is missing, so a partly built folder isn't ready to measure yet.
+        targets_present = (missing_targets == 0) if has_objdiff else False
+        build_problem = fp.build_problem() if has_objdiff else None
+        setup_cmds = fp.preview_setup_commands(version)
+        setup_commands: list[str] = []
+        command_reason: str | None = None
+        if not has_objdiff:
+            if game_present and need.get("auto") and setup_cmds:
+                setup_commands = [shlex.join(cmd) for cmd in setup_cmds]
+                command_reason = "missing_objdiff"
+        elif not targets_present:
+            if game_present and need.get("auto") and setup_cmds:
+                setup_commands = [shlex.join(cmd) for cmd in setup_cmds]
+                command_reason = "missing_targets"
+        elif build_problem is not None:
+            if (reconfig := fp.preview_reconfigure_command(version)) is not None:
+                setup_commands = [reconfig]
+                command_reason = "stale_build"
+        return {
+            "root": str(root.resolve()),
+            "title": title,
+            "origin": "scratch" if scratch else "fork",
+            "fork_kind": fork_kind,
+            "platform": console.id,
+            "platform_name": console.name,
+            "platform_short": console.short or console.name,
+            "version": version,
+            "compiler": compiler,
+            "program_sha1": program_sha1,
+            "has_objdiff": has_objdiff,
+            "units": len(units),
+            "target_units": len(target_units),
+            "missing_targets": missing_targets,
+            "targets_present": targets_present,
+            "build_problem": build_problem,
+            "needs_commands": bool(setup_commands),
+            "command_reason": command_reason,
+            "setup_commands": setup_commands,
+            "game_path": game_path,
+            "game_present": game_present,
+            "auto_setup": bool(need.get("auto")),
+        }
 
     def fork_game_versions(self) -> dict[str, str]:
         """Original game hashes, when the project's console recognizes versioned public builds."""
@@ -798,10 +1073,17 @@ class ForkProject:
                   "help": "This project has its own setup. Follow its README in a terminal, in the project folder; "
                           "once its build has produced objdiff.json, click Check again."}
         if kind == "manifest":
-            g = self.manifest.get("game", {})
-            path = self._inside(g.get("path", ""))
-            return {"what": g.get("what", "your copy of the game"), "path": path, "sha1": g.get("sha1"),
-                    "help": g.get("help", ""), "auto": path is not None}
+            try:
+                manifest = _validate_manifest(self.manifest)
+            except ValueError as e:
+                raise ForkError(
+                    f"the project's .decomp.wtf.json can't be read ({e}). "
+                    "If a git merge left conflicts in it, resolve them, then try again"
+                ) from None
+            g = manifest.get("game") or {}
+            path = self._inside(g.get("path") or "")
+            return {"what": g.get("what") or "your copy of the game", "path": path, "sha1": g.get("sha1"),
+                    "help": g.get("help") or "", "auto": path is not None}
         if kind == "dtk":
             v = version or (self.versions()[0] if self.versions() else "")
             return {"what": "your copy of the game's disc (ISO, GCM, RVZ, WIA, WBFS, CISO, NFS or GCZ)",
@@ -902,6 +1184,41 @@ class ForkProject:
             return disc._Disc(data).find(name)
         except (ValueError, IndexError, KeyError):
             return None
+
+    def preview_setup_commands(self, version: str | None = None) -> list[list[str]]:
+        """Read-only preview of the commands defined by this folder that setup or reconfigure would run, without
+        checking or downloading toolchains (used during inspection before opening a folder)."""
+        kind = self.kind()
+        if kind == "manifest":
+            m = _validate_manifest(self.manifest) if self.manifest is not None else {}
+            return [list(cmd) for cmd in (m.get("setup") or [])]
+        if kind == "dtk":
+            cmd = ["python", "configure.py"]
+            if version and len(self.versions()) > 1:
+                cmd += ["--version", version]
+            return [cmd, ["ninja"]]
+        if kind == "configure":
+            return [["python", "configure.py"], ["ninja"]]
+        if kind == "splat":
+            make = (self.root / "Makefile").read_text(errors="replace", encoding="utf-8")
+            chosen = [f"VERSION={version}"] if version and self.fork_game_versions() else []
+            steps = [["make", *chosen, t] for t in ("setup", "extract") if re.search(rf"^{t}\s*:", make, re.M)][:1]
+            return steps + [["make", *chosen, f"-j{os.cpu_count() or 4}"]]
+        if kind == "objdiff":
+            cfg = _validate_objdiff(json.loads((self.root / "objdiff.json").read_text(encoding="utf-8")))
+            return [[cfg.get("custom_make") or "make", *(cfg.get("custom_args") or [])]]
+        return []
+
+    def preview_reconfigure_command(self, version: str | None = None) -> str | None:
+        """Read-only preview of the configure command `reconfigure()` would run, or None when this project kind has
+        no standalone configure step."""
+        if self.kind() not in ("manifest", "dtk", "configure"):
+            return None
+        try:
+            cmds = self.preview_setup_commands(version)
+        except ForkError:
+            return None
+        return shlex.join(cmds[0]) if cmds else None
 
     def setup_commands(self, version: str | None = None) -> list[list[str]]:
         """The commands that set the project up for a version of its game, as its kind of build does it."""
@@ -1131,8 +1448,7 @@ class ForkProject:
             if m is None:
                 continue
             prog = _command_program(m.group(2))
-            # (a folder path, /home/...: not an MSVC flag like /O2 or /DNDEBUG)
-            if re.match(r"^/[^/\s]+/", prog) and prog not in missing and not Path(prog).exists():
+            if _ABSOLUTE_PROGRAM.match(prog) and prog not in missing and not Path(prog).exists():
                 missing.append(prog)
         if missing:
             return (f"build.ninja runs {', '.join(missing[:3])}, which {'is' if len(missing) == 1 else 'are'} not on "
@@ -1191,6 +1507,12 @@ class ForkProject:
         return self._config_entry()[1]
 
     def _units_of(self, cfg: dict) -> list[Unit]:
+        try:
+            cfg = _validate_objdiff(cfg)
+        except ValueError as e:
+            raise ForkError(
+                f"the project's objdiff.json can't be read ({e}). Fix or regenerate it, then try again"
+            ) from None
         tdir, bdir = cfg.get("target_dir"), cfg.get("base_dir")
         out = []
         for u in cfg.get("units") or cfg.get("objects") or []:

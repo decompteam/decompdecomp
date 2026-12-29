@@ -36,6 +36,31 @@ from .support import Jobs, Settings, session_options
 START_PAUSE_SECONDS = 0.02  # between projects in the console work at start (consoles_start)
 
 
+def run_consoles_start(net: RomNetwork, logger, *, pause: float = START_PAUSE_SECONDS) -> None:
+    """Run each console's startup work for every present project (Console.on_start), skipping reopened
+    project-mode folders so restarting the app never runs folder-defined setup commands or commits to git
+    without asking."""
+    # the most recently used first, with a breath between projects: with hundreds of games, the ones the user
+    # opens first are ready first, and this never stands in the way of their work
+    for n, row in enumerate(net.store.all(
+            "SELECT p.id, p.slug, p.root, p.config FROM projects p ORDER BY (SELECT MAX(created_at) FROM events e "
+            "WHERE e.project_id=p.id) DESC, p.id DESC")):
+        if n and pause:
+            time.sleep(pause)
+        try:
+            if net.project_missing(row):
+                continue  # its folder is gone: only its records are left, and those are removed, not set up
+            # #260: after a restart no check is being weighed, so one saved as "checking" waits instead of spinning
+            net.rangechecks.normalise(row["slug"])
+            net.filecompilers.normalise(row["slug"])
+            if net.is_rom(row):
+                net.rangechecks.reopen(row["slug"])
+            if net.is_rom(row) or net.forks.auto_start_allowed(row["slug"]):
+                net.console(row).on_start(net, row["slug"], log=logger.info)
+        except Exception:  # never stands between the user and the app
+            logger.exception("%s's console work at start failed", row["slug"])
+
+
 def build(net: RomNetwork, home: Path, port: int, secret: str, pair: sessions.Sessions | None = None,
           on_exit: Callable[[], None] | None = None, on_stay: Callable[[], None] | None = None):
     """`pair`: `decomp serve`'s browser sessions. The app with its own window passes nothing, and never accepts one.
@@ -120,25 +145,7 @@ def build(net: RomNetwork, home: Path, port: int, secret: str, pair: sessions.Se
     threading.Thread(target=collab.local_addresses, daemon=True).start()  # `tailscale status` can take seconds
 
     def consoles_start() -> None:  # what each console does for its projects at start (Console.on_start)
-
-        # the most recently used first, with a breath between projects: with hundreds of games, the ones the user
-        # opens first are ready first, and this never stands in the way of their work
-        for n, row in enumerate(net.store.all(
-                "SELECT p.id, p.slug, p.root, p.config FROM projects p ORDER BY (SELECT MAX(created_at) FROM events e "
-                "WHERE e.project_id=p.id) DESC, p.id DESC")):
-            if n:
-                time.sleep(START_PAUSE_SECONDS)
-            try:
-                if net.project_missing(row):
-                    continue  # its folder is gone: only its records are left, and those are removed, not set up
-                # #260: after a restart no check is being weighed, so one saved as "checking" waits instead of spinning
-                net.rangechecks.normalise(row["slug"])
-                net.filecompilers.normalise(row["slug"])
-                if net.is_rom(row):
-                    net.rangechecks.reopen(row["slug"])
-                net.console(row).on_start(net, row["slug"], log=jobs.logger.info)
-            except Exception:  # never stands between the user and the app
-                jobs.logger.exception("%s's console work at start failed", row["slug"])
+        run_consoles_start(net, jobs.logger)
 
     def options_now(kind: str, options: dict) -> dict | None:
         """A resumed helper's options as they are now: an API helper's endpoint as saved, with its key (None: the

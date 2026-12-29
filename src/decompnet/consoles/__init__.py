@@ -409,6 +409,12 @@ class Console:
         """Whether a library file is plausible before the search hashes its contents."""
         return True
 
+    def fork_platform(self, project, declared: str = "") -> str | None:
+        """Platform id for a project-mode folder when refining a shared alias (such as "gc_wii") or recognizing a
+        folder without a platform tag (such as a dtk-template checkout before objdiff.json exists). None: keep the
+        declared platform (or not this console's)."""
+        return None
+
     def fork_game_versions(self, project) -> dict[str, str]:
         """Original game hashes for supported versions of a public decomp."""
         return {}

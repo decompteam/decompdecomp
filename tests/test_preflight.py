@@ -9,8 +9,6 @@ import time
 import types
 from pathlib import Path
 
-import pytest
-
 from decompnet.app import agents as agents_mod
 from decompnet.app.engine import RomNetwork
 from decompnet.forks.project import ForkProject, _ninja_lines
@@ -151,7 +149,7 @@ def _ninja_syntax():
 def _wrap_width(command: str) -> int:
     """The width a long home gives at 78 columns: the last space before it is the one in "Application Support"
     (tmp_path's own length would move it)."""
-    return len("  command = ") + command.index(" ") + len(" $") + 1
+    return len("  command = ") + command.index("Application ") + len("Application") + len(" $") + 1
 
 
 def _wrapped_project(tmp_path, program: str) -> ForkProject:
@@ -174,7 +172,6 @@ def test_build_problem_names_a_missing_ninja_syntax_wrapped_path_whole(tmp_path)
     assert why is not None and gone in why  # the whole path, joined back from both lines
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the check reads only /-rooted paths, and Windows' are C:\\...")
 def test_build_problem_finds_a_ninja_syntax_wrapped_path_thats_here(tmp_path):
     """#320: the same wrapped line, the program there, is no problem (it paused agents before every session)."""
     tool = tmp_path / "Users" / "francescanaclerio" / "Library" / "Application Support" / "decompnet" / "dsd" / "dsd"

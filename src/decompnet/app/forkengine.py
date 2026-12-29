@@ -64,6 +64,7 @@ from ..network import (
 from ..rom import RomError
 from ..scoring import percent_text
 from ..textedit import replace_once
+from .saves import _existing_project_at
 
 _REPO = re.compile(r"^(https://(github\.com|gitlab\.com|codeberg\.org|git\.[\w.-]+)/[\w.-]+/[\w.-]+?)(\.git)?/?$")
 # What a failed import's config/ folder is kept of: the text the app and its tools write there, never the game's bytes.
@@ -638,10 +639,11 @@ class ForkEngine:
 
     # ------------------------------------------------------------------ pre-flight
 
-    def preflight(self, slug: str, log=lambda *_: None) -> str | None:
+    def preflight(self, slug: str, log=lambda *_: None, *, auto_reconfigure: bool = True) -> str | None:
         """Whether the project builds on this computer before helpers spend compiles on it: its setup finished and
         build.ninja's programs exist (ForkProject.build_problem). When they don't, the setup's configure step runs
-        again (a project folder moved from another home); what's still wrong is kept on the project (its overview
+        again (a project folder moved from another home) unless `auto_reconfigure` is False or the project was
+        reopened without opting into its configure command; what's still wrong is kept on the project (its overview
         shows it) and returned. None: it builds."""
         proj, fp, cfg = self.get(slug)
         if not cfg.get("ready"):
@@ -654,14 +656,74 @@ class ForkEngine:
                         log(f"{slug}: restored configure.py from an interrupted link trial")
             why = fp.build_problem()
             if why is not None and (fp.root / "objdiff.json").exists():
-                log(f"{slug}: {why}; running its setup's configure step again")
-                ok, tail = fp.reconfigure(cfg.get("version"), log=log)
-                why = fp.build_problem() or (None if ok else f"its setup failed: {_tail(tail, 4)}")
-                if why is None:
-                    self.net.bump_generation(proj["id"])
-            if self.get(slug)[2].get("build_problem") != why:
+                if not auto_reconfigure or cfg.get("skip_auto_reconfigure") or cfg.get("reopened"):
+                    log(f"{slug}: {why}; not running its configure step automatically")
+                    if cfg.get("reopened") and not cfg.get("skip_auto_reconfigure"):
+                        self.net._update_cfg(slug, lambda c: c.__setitem__("skip_auto_reconfigure", True))
+                else:
+                    log(f"{slug}: {why}; running its setup's configure step again")
+                    ok, tail = fp.reconfigure(cfg.get("version"), log=log)
+                    why = fp.build_problem() or (None if ok else f"its setup failed: {_tail(tail, 4)}")
+                    if why is None:
+                        self.net.bump_generation(proj["id"])
+            if why is None and cfg.get("skip_auto_reconfigure"):
+                def clear_problem(c: dict) -> None:
+                    c.pop("skip_auto_reconfigure", None)
+                    c["build_problem"] = None
+
+                self.net._update_cfg(slug, clear_problem)
+            elif self.get(slug)[2].get("build_problem") != why:
                 self.net._update_cfg(slug, lambda c: c.__setitem__("build_problem", why))
         return why
+
+    def reconfigure(self, slug: str, log=print) -> dict:
+        """Explicitly run the project's configure step (after the user reviewed the command on a moved or reopened
+        project) and re-check whether build.ninja's programs exist on this computer."""
+        proj, fp, cfg = self.get(slug)
+        if not cfg.get("ready"):
+            raise NetworkError("finish setting this project up before running its configure step")
+        with self._preflight_locks[proj["id"]], self._tree(proj).exclusive(), self._build_locks[proj["id"]]:
+            self._preflighted.add(proj["id"])
+            why = fp.build_problem()
+            if why is None:
+                def clear(c: dict) -> None:
+                    c.pop("skip_auto_reconfigure", None)
+                    c["build_problem"] = None
+
+                self.net._update_cfg(slug, clear)
+                log("build.ninja already checks out on this computer")
+                return {"slug": slug, "build_problem": None}
+            if not (fp.root / "objdiff.json").exists():
+                raise NetworkError(why)
+            log(f"{slug}: running its configure step")
+            try:
+                ok, tail = fp.reconfigure(cfg.get("version"), log=log)
+            except (ForkError, toolchains.ToolchainError) as e:
+                ok, tail = False, str(e)
+            why = fp.build_problem() or (None if ok else f"its setup failed: {_tail(tail, 4)}")
+            if why is None:
+                def cleared(c: dict) -> None:
+                    c.pop("skip_auto_reconfigure", None)
+                    c["build_problem"] = None
+
+                self.net._update_cfg(slug, cleared)
+                self.net.bump_generation(proj["id"])
+                return {"slug": slug, "build_problem": None}
+            self.net._update_cfg(slug, lambda c: c.__setitem__("build_problem", why))
+            raise NetworkError(why)
+
+    def auto_start_allowed(self, slug: str) -> bool:
+        """Whether Console.on_start may run automatic migrations on this project (running .decomp.wtf.json setup
+        commands through reanalyse or committing analysis files to git).
+
+        Reopened project folders (#400) stay opted out so restarting the app never executes folder-defined commands
+        or commits on the user's current branch without asking."""
+        try:
+            _, _, cfg = self.get(slug)
+        except NetworkError:
+            return False
+        cfg = cfg or {}
+        return not (cfg.get("reopened") or cfg.get("skip_auto_build") or cfg.get("skip_auto_reconfigure"))
 
     def _preflight_once(self, slug: str) -> None:
         """The first look at a project in this run of the app (its page opened): pre-flight it in the background."""
@@ -796,6 +858,8 @@ class ForkEngine:
         it up to date takes the tree alone: it would write over a try another thread is judging, or build it. A caller
         that holds the tree for a try (try_compiler's, a run of tries) gets the copy as it is."""
         proj, fp, cfg = self.get(slug)
+        if cfg.get("skip_auto_build"):
+            cfg = self._update_cfg(proj, lambda c: c.pop("skip_auto_build", None))
         if not cfg.get("ready") or not fp.builds_in_copy:
             return proj, fp, cfg
         tree = self._tree(proj)
@@ -814,6 +878,18 @@ class ForkEngine:
                 self._build_all(proj, copy)
                 copy.copy_built()
         return proj, copy, cfg
+
+    def _view(self, slug: str):
+        """Read-only counterpart to work() for viewing functions and diffs. On a reopened project folder that hasn't
+        been explicitly built yet (`skip_auto_build`) or whose configure step wasn't run (`skip_auto_reconfigure`),
+        reads the existing objects in place (or an already-live working copy) instead of creating a working copy and
+        running custom_make from objdiff.json."""
+        proj, fp, cfg = self.get(slug)
+        if cfg.get("skip_auto_build") or cfg.get("skip_auto_reconfigure"):
+            if cfg.get("ready") and fp.builds_in_copy and (copy := fp.current_copy(as_it_is=True)) is not None:
+                return proj, copy, cfg
+            return proj, fp, cfg
+        return self.work(slug)
 
     def _update_cfg(self, proj, change) -> dict:
         """Change a project's config inside one transaction so concurrent updates (such as answering a suggestion
@@ -901,11 +977,22 @@ class ForkEngine:
         log(f"cloned into {dest} ({kind} project)")
         return slug
 
-    def _free_slug(self, base: str) -> str:
+    def _free_slug(self, base: str, root: Path | None = None) -> str:
+        """A slug not taken in the database or by another folder in the workspace; when re-opening `root` in place,
+        its own folder in the workspace keeps its name."""
+        target = root.resolve() if root is not None else None
         slug, n = base, 2
-        while self.net.store.one("SELECT 1 FROM projects WHERE slug=?", slug) or (self.net.workspace / slug).exists():
+        while True:
+            taken = bool(self.net.store.one("SELECT 1 FROM projects WHERE slug=?", slug))
+            if not taken:
+                candidate = self.net.workspace / slug
+                try:
+                    taken = candidate.exists() and (target is None or candidate.resolve() != target)
+                except OSError:
+                    taken = True
+            if not taken:
+                return slug
             slug, n = f"{base}-{n}", n + 1
-        return slug
 
     def _register(self, slug: str, title: str, description: str, root: Path, cfg: dict, event: str) -> None:
         with self.net.store.tx() as db:
@@ -914,6 +1001,113 @@ class ForkEngine:
             db.execute("INSERT INTO context_versions(project_id,version,header,agent_id,message,created_at,unit) "
                        "VALUES(?,?,?,?,?,?,?)", (pid, 1, "", None, "projects keep their headers in the tree", time.time(), ""))
             self.net._event(db, pid, None, "fork", event)
+
+    def open_existing(self, folder: Path, log=print, *, run_commands: bool = False) -> dict:
+        """Re-register an existing project-mode folder on disk in place (#400): GameCube, Wii, DS, PC, Xbox, PS4, or
+        a public decomp fork. Nothing in src/, orig/ or git is copied or overwritten; objdiff measures the project
+        and populates decomp.db.
+
+        Never runs commands defined by the folder (setup or configure) unless `run_commands=True`."""
+        path = Path(folder).expanduser()
+        if not path.is_dir():
+            raise NetworkError(f"no folder at {folder}")
+        root = path.resolve()
+        info = ForkProject.detect(root)
+        if info is None:
+            raise NetworkError(f"{folder} isn't a decompdecomp project folder (no objdiff.json or .decomp.wtf.json)")
+        if (existing := _existing_project_at(self.net, root)) is not None:
+            raise NetworkError(
+                f"This folder is already open in decompdecomp as {existing['name']} ({existing['slug']}). "
+                "Open that project from the sidebar instead."
+            )
+        getattr(log, "check_cancel", lambda: None)()
+        fp = ForkProject(root, info["platform"])
+        scratch = info["origin"] == "scratch"
+        repo_url = None
+        if not scratch:
+            ok, out = fp.git("config", "--get", "remote.origin.url")
+            if ok and (m := _REPO.match(out.strip())):
+                repo_url = m.group(1)
+        slug = self._free_slug(_slug(root.name), root)
+        cfg = {
+            "kind": "fork",
+            "origin": "scratch" if scratch else None,
+            "repo_url": repo_url,
+            "platform": info["platform"],
+            "version": info["version"],
+            "fork_kind": info["fork_kind"],
+            "ready": False,
+            # Opened from an existing folder on disk (#400): keep pre-existing progress/best/*.c files protected
+            # until this database supersedes them, and never run console on_start upgrades (which execute
+            # .decomp.wtf.json setup commands or commit to the user's current git branch) without asking.
+            "reopened": True,
+            # Never run objdiff.json's build command simply from viewing a reopened folder's functions; cleared once
+            # the user explicitly starts a build, re-measure, or agent compile.
+            "skip_auto_build": True,
+            "legal": {
+                "basis": "personal-copy",
+                "license": "personal use only" if scratch else "the project's own license",
+            },
+        }
+        if info.get("compiler"):
+            cfg["compiler"] = info["compiler"]
+        if info.get("program_sha1"):
+            cfg["program_sha1"] = info["program_sha1"]
+        description = (f"{consoles.name(info['platform']) or 'Project'} game {info['version'] or root.name}, "
+                       "from scratch") if scratch else (f"fork of {repo_url}" if repo_url else f"project in {root.name}")
+        self._register(slug, info["title"], description, root, cfg, f"opened existing folder {root.name}")
+        log(f"registered {info['title']} ({slug}) from {shown_path(root)}")
+        try:
+            getattr(log, "check_cancel", lambda: None)()
+            if not info["has_objdiff"]:
+                if run_commands and info["needs_commands"]:
+                    log("objdiff.json is missing; running the project's setup")
+                    fp.setup(info["version"], log=log)
+                else:
+                    log("no objdiff.json yet; open the project to finish setup"
+                        if not info["needs_commands"]
+                        else "objdiff.json is missing; skipped running the folder's setup commands — open the project to finish setup")
+                    return {"slug": slug, "kind": "project", "matched": 0, "functions": 0, "ready": False}
+            elif not info["targets_present"]:
+                if run_commands and info["needs_commands"]:
+                    log("target objects are missing; running the project's setup")
+                    fp.setup(info["version"], log=log)
+                else:
+                    log("target objects aren't built yet; open the project to finish setup"
+                        if not info["needs_commands"]
+                        else "target objects are missing; skipped running the folder's setup commands — open the project to finish setup")
+                    return {"slug": slug, "kind": "project", "matched": 0, "functions": 0, "ready": False}
+            if (why := fp.build_problem()) is not None:
+                if run_commands:
+                    log(f"{slug}: {why}; running its setup's configure step again")
+                    try:
+                        ok, tail = fp.reconfigure(info["version"], log=log)
+                    except (ForkError, toolchains.ToolchainError) as e:
+                        ok, tail = False, str(e)
+                    if not ok:
+                        log(f"configure step failed (continuing with existing objects): {_tail(tail, 4)}")
+                else:
+                    log(f"{slug}: {why}; skipped running the folder's configure step (running folder commands wasn't enabled)")
+                    self._update_cfg(self.net.project_row(slug), lambda c: c.update(
+                        {"build_problem": why, "skip_auto_reconfigure": True}))
+            getattr(log, "check_cancel", lambda: None)()
+            # Skip linking and working-copy builds on open so re-opening an existing folder never edits configure.py,
+            # commits on the user's branch, or executes build commands from the folder.
+            measures = self.check(slug, log=log, build=False, link=False, use_copy=False)
+            return {
+                "slug": slug,
+                "kind": "project",
+                "matched": int(measures.get("matched_functions") or 0),
+                "functions": int(measures.get("total_functions") or 0),
+                "ready": True,
+            }
+        except BaseException:
+            # Never delete or alter the user's existing project folder on disk: only undo the DB row we just added.
+            try:
+                self.net.remove_project(slug)
+            except Exception:  # cleanup must not hide the error that stopped opening
+                logging.getLogger("decompdecomp").exception("could not remove project row %s after failed open", slug)
+            raise
 
     def create_scratch(self, game: Path, console: consoles.Console, *, compiler: str | None = None, log=print,
                        scope: str | None = None, options: dict | None = None) -> str:
@@ -1075,7 +1269,7 @@ class ForkEngine:
                                 if scope != GAME else "this project covers the game's own code now")
         if scope == PROGRAM and self._unanalysed(fp, cfg) and self.analyse_unanalysed(slug, log=log) is not None:
             return self.get(slug)[2].get("measures") or {}  # (measured again with what it brought in)
-        return self.sync(slug, log=log)
+        return self.sync(slug, log=log, use_copy=not cfg.get("skip_auto_build"))
 
     def _unanalysed(self, fp: ForkProject, cfg: dict) -> str | None:
         """What the project's import left unanalysed that a new analysis can bring in (Console.unanalysed), or None.
@@ -1374,12 +1568,14 @@ class ForkEngine:
         return {"slug": slug, "functions": agg["n"], "matched": agg["m"],
                 "said": said or "the new analysis changed nothing (or was taken back: the project's feed says why)"}
 
-    def check(self, slug: str, log=print, build: bool = False) -> dict:
+    def check(self, slug: str, log=print, build: bool = False, link: bool = True, *, use_copy: bool = True) -> dict:
         """After a manual setup (or to refresh): pick the project up once it has an objdiff.json. `build` (the
         project page's Re-measure and Check again): its build runs first, so sources changed outside decompdecomp (a
         rollback, an editor) are measured as they are; a measure reads build/ as it is, and a rolled-back Xbox game
-        measured its broken build again and again."""
-        proj, fp, cfg = self.work(slug)
+        measured its broken build again and again. `link`: false when re-opening an existing project folder in place,
+        so opening never modifies configure.py or commits on the user's current branch. `use_copy`: false when
+        re-opening a folder so measuring never creates a working copy or runs the folder's build."""
+        proj, fp, cfg = self.work(slug) if use_copy else self.get(slug)
         if not (fp.root / "objdiff.json").exists():
             raise NetworkError("no objdiff.json yet. The project's build creates it (often `python configure.py` "
                                "or `make`); see its README")
@@ -1392,7 +1588,7 @@ class ForkEngine:
 
         cfg["ready"] = True
         self._update_cfg(proj, prepare_check)
-        if fp.linkable() and self._link_trial_path(fp).is_file():
+        if link and fp.linkable() and self._link_trial_path(fp).is_file():
             with self._tree(proj).exclusive(), self._build_locks[proj["id"]]:
                 if self._restore_link_trial(fp):
                     log("restored configure.py from an interrupted link trial")
@@ -1405,18 +1601,18 @@ class ForkEngine:
             # a unit whose source doesn't build keeps its last object: what it matched then doesn't count now
             measures = self.sync(slug, log=log, rep=rep, broken=fp.failed_units(failed))
         else:
-            measures = self.sync(slug, log=log)
-        if fp.linkable():
+            measures = self.sync(slug, log=log, use_copy=use_copy)
+        if link and fp.linkable():
             self.link_soon(slug)  # files that are finished but not linked yet (in the project as it came, too)
         return measures
 
     def sync(self, slug: str, log=print, rep: dict | None = None, broken: set[str] = frozenset(),
-             agent: Agent | None = None) -> dict:
+             agent: Agent | None = None, *, use_copy: bool = True) -> dict:
         """Measure the whole project with objdiff (or take a report just made) and update every function's state.
         Functions in `broken` units (sources that don't build) don't count as matched. Functions that match now and
         didn't before are recorded as matches (credited to `agent`, whose change it was)."""
         # (with a report just made, the caller holds the build's lock)
-        proj, fp, cfg = self.get(slug) if rep is not None else self.work(slug)
+        proj, fp, cfg = self.get(slug) if (rep is not None or not use_copy) else self.work(slug)
         if rep is None:
             log("measuring progress with objdiff")
             try:
@@ -1909,7 +2105,7 @@ class ForkEngine:
     def file_status(self, slug: str, path: str) -> str:
         """A source file on its way to being linked: its functions, its data next to the original's, and why the last
         link attempt failed."""
-        proj, fp, cfg = self.work(slug)
+        proj, fp, cfg = self._view(slug)
         rel = path.strip().lstrip("./")
         units = fp.units_for(rel)
         if not units:  # a function name: its file
@@ -3274,7 +3470,7 @@ class ForkEngine:
 
     def brief(self, fn, agent: Agent | None, header: str, asm_start: int = 0) -> str:
         proj = self.net.store.one("SELECT * FROM projects WHERE id=?", fn["project_id"])
-        _, fp, cfg = self.work(proj["slug"])
+        _, fp, cfg = self._view(proj["slug"])
         meta = self._meta(fn)
         unit = fp.unit(fn["unit"])
         lines = [f"## {header}: {fn['name']}  ({proj['name']})", f"unit {unit.name}, {fn['size']} bytes"]
@@ -4739,7 +4935,7 @@ class ForkEngine:
     def release_hints(self, slug: str, fn) -> list[str]:
         """For a release pushed back: what this project knows about what to do next with the function (in an LTCG
         project: the unresolved names that change its code, and that the rest are no reason to stop)."""
-        _, fp, _ = self.work(slug)
+        _, fp, _ = self._view(slug)
         if not (fp.manifest or {}).get("ltcg"):
             return []
         unit = fp.unit(fn["unit"])
@@ -5135,7 +5331,8 @@ class ForkEngine:
                 "context_version": 0, "folder": proj["root"], "room": self.net._room_info(slug),
                 "measures": cfg.get("measures") or {}, "uncovered": None, "rebuild": None,
                 "reimports": cfg.get("origin") == "scratch" and consoles.get(cfg.get("platform")).reimports,
-                "build_problem": None, "baseline_broken": None, "missing": missing,
+                "build_problem": None, "skip_auto_reconfigure": False, "reconfigure_command": None,
+                "baseline_broken": None, "missing": missing,
             }
         if cfg.get("ready"):
             self._preflight_once(slug)
@@ -5165,6 +5362,9 @@ class ForkEngine:
             **self._scope_facts(proj, fp, cfg),
             # why it doesn't build on this computer (preflight; checked once a run when its page first opens)
             "build_problem": cfg.get("build_problem") if cfg.get("ready") else None,
+            "skip_auto_reconfigure": bool(cfg.get("skip_auto_reconfigure")) if cfg.get("ready") else False,
+            "reconfigure_command": (fp.preview_reconfigure_command(cfg.get("version"))
+                                    if cfg.get("ready") and cfg.get("build_problem") else None),
             # why the untouched tree fails its checksum check (recorded by link/rename_symbol/split_file)
             "baseline_broken": cfg.get("baseline_broken") if cfg.get("ready") else None,
         }
@@ -5460,13 +5660,14 @@ class ForkEngine:
 
     def function_diff(self, slug: str, name: str, which: str = "latest") -> dict:
         """objdiff's diff of the function as it is in the source tree now, or of its best attempt (`which`)."""
-        proj, fp, cfg = self.work(slug)
+        proj, fp, cfg = self._view(slug)
         fn = self._fn(slug, name)
         meta = self._meta(fn)
         if which == "best" and fn["status"] != "matched":
             if not fn["best_source"]:
                 return {"kind": "best", "rows": None,
                         "message": "There's no best attempt for this function yet."}
+            proj, fp, cfg = self.work(slug)
             return self._best_diff(proj, fp, fn)
         try:
             d = fp.diff(fp.unit(fn["unit"]), meta.get("symbol") or fn["name"])
@@ -5481,7 +5682,7 @@ class ForkEngine:
                 "score": None, "percent": _floor_pct(d.match_percent, d.matched), "problems": problems}
 
     def function_detail(self, slug: str, name: str) -> dict:
-        proj, fp, cfg = self.work(slug)
+        proj, fp, cfg = self._view(slug)
         fn = self._fn(slug, name)
         meta = self._meta(fn)
         unit = fp.unit(fn["unit"])

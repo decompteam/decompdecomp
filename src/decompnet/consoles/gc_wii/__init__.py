@@ -15,6 +15,8 @@ Its demo game is projects/demo-gc (the Demo Quest game built with CodeWarrior GC
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from pathlib import Path
 
 from .. import BETA, PROJECT, REBUILD_CHECK, Compiler, Console
@@ -34,10 +36,47 @@ def _from_scratch(manifest: dict) -> bool:
     return manifest.get("created") == "from scratch" and bool(manifest.get("version"))
 
 
+_DTK_LINKER = re.compile(r"""\blinker_version\s*=\s*[^#\n]*["'](Wii|GC)/""", re.I)
+_DTK_COMPILER = re.compile(r"""\b(?:linker_version|mw_version)\s*[:=][^#\n]*["'](Wii|GC)/""", re.I)
+_WII_SCRATCH_COMPILER = re.compile(r"^mwcc_4[123]_")
+
+
+def _dtk_platform(root: Path) -> str:
+    """Tell Wii from GameCube in a dtk-template folder without running its code, defaulting to 'gc' when ambiguous."""
+    configure = root / "configure.py"
+    if configure.is_file():
+        try:
+            text = configure.read_text(errors="replace", encoding="utf-8")
+        except OSError:
+            text = ""
+        if (m := _DTK_LINKER.search(text)) is not None:
+            return m.group(1).lower()
+        found = {m.group(1).lower() for m in _DTK_COMPILER.finditer(text)}
+        if found == {"wii"}:
+            return "wii"
+        if "gc" in found:
+            return "gc"
+    objdiff_path = root / "objdiff.json"
+    if objdiff_path.is_file():
+        try:
+            cfg = json.loads(objdiff_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = None
+        if isinstance(cfg, dict):
+            raw_units = cfg.get("units") or cfg.get("objects")
+            for unit in raw_units if isinstance(raw_units, list) else ():
+                scratch = unit.get("scratch") if isinstance(unit, dict) else None
+                compiler = scratch.get("compiler") if isinstance(scratch, dict) else None
+                if isinstance(compiler, str) and _WII_SCRATCH_COMPILER.match(compiler.strip().lower()):
+                    return "wii"
+    return "gc"
+
+
 class GameCube(Console):
     id = "gc"
     name = "GameCube"
     short = "GameCube"
+    aliases = ("gc_wii",)  # dtk-template writes "platform": "gc_wii" in objdiff.json for GameCube and Wii alike
     status = BETA  # BETA until its conformance test passes and one real game rebuilt byte for byte (CodeWarrior and dtk
     # can't run in public CI, and nothing has been tested end to end yet)
     arch = "ppc"
@@ -113,7 +152,7 @@ class GameCube(Console):
         forkengine.reanalyse: the matches there that every measure reopened count again."""
         from . import scratch
 
-        if not net.fork_slug(slug):
+        if not net.fork_slug(slug) or not net.forks.auto_start_allowed(slug):
             return
         fp = net.forks.get(slug)[1]
         manifest = fp.manifest or {}
@@ -242,16 +281,26 @@ class GameCube(Console):
         fp.update_manifest(compiler=compiler)
         return ["configure.py", ".decomp.wtf.json"]
 
+    def fork_platform(self, fp, declared: str = "") -> str | None:
+        """Resolve dtk-template's shared 'gc_wii' id (and dtk checkouts without objdiff.json) to 'gc' or 'wii'."""
+        if declared == "gc_wii" or (not declared and fp.kind() == "dtk"):
+            return _dtk_platform(fp.root)
+        return None
+
 
 class Wii(GameCube):
     id = "wii"
     name = "Wii"
     short = "Wii"
+    aliases = ()  # don't inherit GameCube's "gc_wii" alias
     compilers = tuple(Compiler(v, f"CodeWarrior {v}") for v in WII_VERSIONS)
     ram = (0x80000000, 0x94000000)  # MEM1, then MEM2
     demo = ""  # none yet: the GameCube demo's tests cover the same code
     usual = "Wii/1.0"
     disc_kinds = ("wii",)  # its programs (DOLs) and compressed discs are taken for a GameCube's, and told apart later
+
+    def fork_platform(self, fp, declared: str = "") -> str | None:
+        return None
 
     def sniff(self, head: bytes, file) -> bool:
         from . import scratch

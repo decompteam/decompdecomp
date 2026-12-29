@@ -18,6 +18,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
+import re
 import shutil
 import subprocess
 import tempfile
@@ -26,8 +28,8 @@ import time
 from contextlib import nullcontext
 from pathlib import Path
 
-from .. import compiler, consoles, toolchains
-from ..forks.project import STATE
+from .. import compiler, consoles, hostenv, toolchains
+from ..forks.project import STATE, ForkProject
 from ..hostenv import NO_WINDOW, stop_process_tree
 from ..network import CLAIM_ORDERS, SET_ASIDE_META, NetworkError
 from ..scoring import percent_text
@@ -512,21 +514,121 @@ def _render_partial(net, proj, folder: Path, names: list[str], *, headers: bool 
     return files, {"matched": matched, "best": len(functions) - matched}
 
 
+_BEST_HEADER = re.compile(
+    r"\A/\*[^\n]*?: the closest attempt so far,\s*([0-9]+(?:\.[0-9]+)?)%\s+match"
+    r"(?:\s*\(score\s+([0-9]+)\))?,\s*by\b[^\n]*?\*/\s*"
+)
+
+
+def _text_digest(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _saved_best_meta(text: str) -> tuple[float | None, int | None, str | None]:
+    """(match percentage, exact integer score or None, saved C body) from a project-mode best/<fn>.c file."""
+    m = _BEST_HEADER.match(text)
+    if not m:
+        return None, None, None
+    return float(m.group(1)), (int(m.group(2)) if m.group(2) is not None else None), text[m.end():].strip()
+
+
+def _remember_saved_best(net, project_id: int, folder_key: str, saved: dict[str, str]) -> None:
+    """Record which best/<fn>.c files this database itself wrote into `folder_key` on a reopened project so later
+    saves always update them (including when deep_permuter.baseline re-scores an attempt worse) while still
+    protecting pre-existing files from before decomp.db was lost."""
+    with net.store.tx() as db:
+        row = db.execute("SELECT config FROM projects WHERE id=?", (project_id,)).fetchone()
+        if row is None:
+            return
+        cfg = json.loads(row["config"])
+        all_saved = dict(cfg.get("saved_best") or {})
+        if saved:
+            all_saved[folder_key] = saved
+        else:
+            all_saved.pop(folder_key, None)
+        if all_saved:
+            cfg["saved_best"] = all_saved
+        else:
+            cfg.pop("saved_best", None)
+        db.execute("UPDATE projects SET config=? WHERE id=?", (json.dumps(cfg), project_id))
+
+
 def _save_best(net, proj, folder: Path) -> dict:
-    """A project-mode game's save: each open function's closest attempt as best/<function>.c, with how close it is,
-    who wrote it and its source file in a comment at its top. Its matched C is in the project's own files."""
+    """A project-mode game's save: each open function's closest attempt as best/<function>.c, with how close it is
+    (percentage and exact score), who wrote it and its source file in a comment at its top. Its matched C is in the
+    project's own files.
+
+    For projects created normally in this database, every open function writes its current database best (so attempts
+    re-scored worse after a header or compiler change — e.g. deep_permuter.baseline — never leave an outdated score
+    blocking newer improvements).
+
+    When a project folder was re-opened after decomp.db was lost (#400), pre-existing files in best/ that this
+    database has not yet superseded are preserved whenever the project isn't set up/measured yet, whenever an open
+    function has no best attempt in the database, or whenever the database's attempt isn't better than the saved
+    file's recorded match quality (comparing exact scores when available so improvements within the same 0.1% are
+    never dropped); once this database writes a function's file (or re-scores the same C body), later saves treat
+    the database as authoritative for that function too."""
+    cfg = net.cfg(proj)
+    reopened = bool(cfg.get("reopened"))
+    try:
+        folder_key = str(folder.resolve())
+    except OSError:
+        folder_key = str(folder)
+    saved_best = dict((cfg.get("saved_best") or {}).get(folder_key) or {}) if reopened else {}
     names = {r["id"]: r["name"] for r in net.store.all("SELECT id, name FROM agents")}
-    rows = net.store.all("SELECT name, unit, n_insns, best_source, best_score, best_agent_id, meta FROM functions WHERE "
-                         "project_id=? AND status='open' AND size > 0 AND best_source IS NOT NULL "
-                         "AND best_score IS NOT NULL ORDER BY unit, name", proj["id"])
+    total_fns = net.store.one(
+        "SELECT COUNT(*) AS n FROM functions WHERE project_id=? AND size > 0", proj["id"]
+    )["n"]
+    open_rows = net.store.all(
+        "SELECT name, unit, n_insns, best_source, best_score, best_agent_id, meta FROM functions WHERE "
+        "project_id=? AND status='open' AND size > 0 ORDER BY unit, name", proj["id"])
     folder.mkdir(parents=True, exist_ok=True)
-    files = {}
-    for r in rows:
-        pct = 100 * (1 - r["best_score"] / max(1, (r["n_insns"] or 1) * 100))
-        source = json.loads(r["meta"] or "{}").get("source") or r["unit"]
-        files[f"best/{_source_file(r['name'])}"] = (
-            f"/* {r['name']}: the closest attempt so far, {percent_text(pct)} match, by "
-            f"{names.get(r['best_agent_id'], '?')}; it belongs in {source} */\n\n" + r["best_source"].strip() + "\n")
+    best_dir = folder / "best"
+    if best_dir.is_symlink():
+        raise NetworkError("Progress paths cannot use symbolic links. Replace the link and try again.")
+    prior = {}
+    for path in best_dir.glob("*.c"):
+        if path.is_symlink() or not path.is_file():
+            raise NetworkError("Progress files must be regular files. Replace the conflicting path and try again.")
+        prior[path.relative_to(folder).as_posix()] = path.read_text(encoding="utf-8")
+    next_saved_best: dict[str, str] = {}
+    if not cfg.get("ready") or total_fns == 0:
+        files = dict(prior)
+        next_saved_best = dict(saved_best)
+    else:
+        files = {}
+        for r in open_rows:
+            rel = f"best/{_source_file(r['name'])}"
+            owned = reopened and rel in prior and saved_best.get(rel) == _text_digest(prior[rel])
+            if r["best_source"] and r["best_score"] is not None:
+                pct = 100 * (1 - r["best_score"] / max(1, (r["n_insns"] or 1) * 100))
+                shown_pct = 100.0 if pct >= 100 else math.floor(max(0.0, pct) * 10) / 10
+                keep_prior = False
+                if reopened and rel in prior and not owned:
+                    prior_pct, prior_score, prior_body = _saved_best_meta(prior[rel])
+                    same_code = prior_body is not None and prior_body == r["best_source"].strip()
+                    # Protect unowned pre-existing files from before the DB was lost unless this DB's attempt is
+                    # strictly better (or re-scored the exact same C body). Legacy files without an exact score
+                    # still protect higher percentages while allowing same-0.1% improvements to upgrade the header.
+                    if not same_code and prior_pct is not None and (
+                        shown_pct < prior_pct
+                        or (prior_score is not None and shown_pct == prior_pct and r["best_score"] >= prior_score)
+                    ):
+                        keep_prior = True
+                if keep_prior:
+                    files[rel] = prior[rel]
+                else:
+                    source = json.loads(r["meta"] or "{}").get("source") or r["unit"]
+                    written = (
+                        f"/* {r['name']}: the closest attempt so far, {percent_text(pct)} match "
+                        f"(score {r['best_score']}), by {names.get(r['best_agent_id'], '?')}; "
+                        f"it belongs in {source} */\n\n"
+                        + r["best_source"].strip() + "\n")
+                    files[rel] = written
+                    if reopened:
+                        next_saved_best[rel] = _text_digest(written)
+            elif reopened and rel in prior and not owned:
+                files[rel] = prior[rel]
     readme = f"""# {proj['name']}: the closest attempts so far
 
 Saved by [decompdecomp](https://github.com/decompteam/decompdecomp). Each file in `best/` is the closest C an agent wrote
@@ -536,26 +638,233 @@ who wrote it and which source file it belongs in. They compile, but they're not 
 The matched functions aren't here: they're in the project's own source files (and its git history), where every
 match was judged byte for byte. No game data is in this folder.
 """
-    save_readme.update(net, proj, folder, readme, len(rows))
-    best_dir = folder / "best"
-    if best_dir.is_symlink():
-        raise NetworkError("Progress paths cannot use symbolic links. Replace the link and try again.")
-    prior = {}
-    for path in best_dir.glob("*.c"):
-        if path.is_symlink() or not path.is_file():
-            raise NetworkError("Progress files must be regular files. Replace the conflicting path and try again.")
-        prior[path.relative_to(folder).as_posix()] = path.read_text(encoding="utf-8")
+    save_readme.update(net, proj, folder, readme, len(files))
     if not _publish(folder, files, prior):
         raise NetworkError("The save folder changed while it was being written. Save again after the change finishes.")
-    return {"folder": str(folder), "matched": 0, "best": len(rows)}
+    if reopened and next_saved_best != saved_best:
+        _remember_saved_best(net, proj["id"], folder_key, next_saved_best)
+    return {"folder": str(folder), "matched": 0, "best": len(files)}
+
+
+REMOTE_PREFIXES = ("https://", "git@", "ssh://")
+
+
+def _is_remote(source: str) -> bool:
+    return source.startswith(REMOTE_PREFIXES)
+
+
+def _existing_project_at(net, folder: Path):
+    """The project row already registered at `folder`, if any."""
+    if net is None:
+        return None
+    try:
+        target = folder.resolve()
+    except OSError:
+        return None
+    for row in net.store.all("SELECT slug, name, root FROM projects"):
+        if not row["root"]:
+            continue
+        try:
+            if Path(row["root"]).resolve() == target:
+                return row
+        except OSError:
+            continue
+    return None
+
+
+def _existing_rom_save(net, folder: Path, sha1: str | None) -> dict | None:
+    """Whether a ROM project with this game's SHA-1 is already open in `net` (and whether it links the same save)."""
+    if net is None or not sha1:
+        return None
+    try:
+        target = folder.resolve()
+    except OSError:
+        return None
+    same_game = []
+    for row in net.store.all("SELECT slug, name, root, config FROM projects"):
+        cfg = json.loads(row["config"])
+        if cfg.get("rom", {}).get("sha1") != sha1:
+            continue
+        linked = Path(cfg.get("progress_folder") or Path(row["root"]) / SAVE_FOLDER)
+        same_game.append((row, linked))
+    if not same_game:
+        return None
+    same_save = len(same_game) == 1 and target == same_game[0][1].resolve()
+    return {"slug": same_game[0][0]["slug"], "title": same_game[0][0]["name"], "same_save": same_save}
+
+
+def _not_a_save_error(source: str, folder: Path, *, local: bool) -> NetworkError:
+    """Actionable error when `folder` is neither a ROM save nor an existing project-mode folder."""
+    if local and folder.name == SAVE_FOLDER:
+        try:
+            if ForkProject.detect(folder.parent) is not None:
+                return NetworkError(
+                    f"{source} is a project's best-attempts folder, not a ROM save (no {MANIFEST} in it): "
+                    f"pick the project folder above it ({folder.parent}) instead"
+                )
+        except NetworkError:
+            pass
+    inside = f", or in its {SAVE_FOLDER} folder" if local else ""
+    return NetworkError(
+        f"{source} isn't a decompdecomp save or project (no {MANIFEST} in it{inside}, "
+        "and no objdiff.json or .decomp.wtf.json)"
+    )
+
+
+def _validate_rom_manifest(data: object) -> dict:
+    """Validate the top-level fields read from a ROM save's manifest before touching them."""
+    if not isinstance(data, dict):
+        raise ValueError("it isn't a JSON object")
+    if data.get("functions") is not None and not isinstance(data["functions"], dict):
+        raise ValueError("'functions' must be a JSON object")
+    game = data.get("game")
+    if game is not None:
+        if not isinstance(game, dict):
+            raise ValueError("'game' must be a JSON object")
+        for key in ("sha1", "file"):
+            val = game.get(key)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"'game.{key}' must be a string")
+    for key in ("platform", "title"):
+        val = data.get(key)
+        if val is not None and not isinstance(val, str):
+            raise ValueError(f"'{key}' must be a string")
+    return data
+
+
+def inspect_save(net, source: str) -> dict:
+    """Inspect a saved ROM project (folder or git address) or an existing project-mode folder on disk (#400).
+
+    Read-only: never modifies files or creates `.decomp-wtf/` on disk, and never clones a remote git URL."""
+    source = str(source or "").strip()
+    if not source:
+        raise NetworkError("give the path to a saved project or an existing project folder (or a git address)")
+    if _is_remote(source):
+        return {
+            "kind": "rom",
+            "needs_rom": True,
+            "remote": True,
+            "source": source,
+            "title": source.rstrip("/").split("/")[-1].removesuffix(".git") or source,
+        }
+    folder = hostenv.local_path(source)
+    if not folder.is_dir():
+        raise NetworkError(f"no folder at {source}, and it isn't a git repository's address")
+    save_dir = folder / SAVE_FOLDER if not (folder / MANIFEST).exists() and (folder / SAVE_FOLDER / MANIFEST).exists() else folder
+    if (save_dir / MANIFEST).exists():
+        try:
+            manifest = _validate_rom_manifest(json.loads((save_dir / MANIFEST).read_text(encoding="utf-8")))
+        except (OSError, ValueError) as e:
+            raise NetworkError(f"the save's {MANIFEST} can't be read ({e}). If a git merge left conflicts in it, "
+                               "resolve them, then try again") from None
+        if manifest.get("format") != FORMAT:
+            raise NetworkError("this save was written by another version of decompdecomp: update it, then try again")
+        console = consoles.get(manifest.get("platform"))
+        functions = manifest.get("functions") or {}
+        matched = sum(1 for info in functions.values() if isinstance(info, dict) and "matched_by" in info)
+        best = sum(1 for info in functions.values() if isinstance(info, dict) and "matched_by" not in info)
+        game_info = manifest.get("game") or {}
+        already = _existing_rom_save(net, save_dir, game_info.get("sha1"))
+        return {
+            "kind": "rom",
+            "needs_rom": True,
+            "remote": False,
+            "folder": str(save_dir.resolve()),
+            "title": manifest.get("title") or save_dir.name,
+            "platform": console.id,
+            "platform_name": console.name,
+            "game_file": game_info.get("file"),
+            "matched": matched,
+            "best": best,
+            "already_open": already,
+            "error": None,
+            "warning": (f"This game is already open as {already['title']} ({already['slug']}). "
+                        "Open its project to keep working, or restore on another computer.")
+                       if already and not already.get("same_save") else None,
+        }
+    info = ForkProject.detect(folder)
+    if info is not None:
+        existing = _existing_project_at(net, folder)
+        already = {"slug": existing["slug"], "title": existing["name"]} if existing is not None else None
+        error = (f"This folder is already open in decompdecomp as {existing['name']} ({existing['slug']}). "
+                 "Open that project from the sidebar instead.") if existing is not None else None
+        warning = None
+        if error is None:
+            reason = info["command_reason"]
+            total_targets = info.get("target_units") or 0
+            missing_targets = info.get("missing_targets") or 0
+            partly_built = 0 < missing_targets < total_targets
+            built_targets = total_targets - missing_targets
+            targets_note = (
+                f"Only {built_targets} of {total_targets} target objects "
+                f"{'is' if built_targets == 1 else 'are'} built in this folder yet"
+            ) if partly_built else "Target objects aren't built in this folder yet"
+            if reason == "missing_objdiff":
+                warning = ("No objdiff.json in this folder yet. Building it requires running commands defined by "
+                           "this folder, which may write or overwrite build files. Review the commands below before "
+                           "allowing them, or open the folder without running them and set it up later.")
+            elif reason == "missing_targets":
+                warning = (f"{targets_note}. Building them requires running commands defined by this folder, which "
+                           "may write or overwrite build files. Review the commands below before allowing them, or "
+                           "open the folder without running them and set it up later.")
+            elif reason == "stale_build":
+                warning = (f"This folder's build.ninja needs updating ({info['build_problem']}). Updating it requires "
+                           "running a command defined by this folder, which rewrites build files. Review the command "
+                           "below before allowing it, or open the folder without running it.")
+            elif not info["has_objdiff"] and info["game_present"] is False and info["game_path"]:
+                warning = (f"No objdiff.json or {info['game_path']} in this folder yet. Opening it will add it to "
+                           "decompdecomp so you can supply your copy of the game and finish setup.")
+            elif not info["has_objdiff"]:
+                warning = ("No objdiff.json in this folder yet. Opening it will add it to decompdecomp so you can "
+                           "finish setup on its page.")
+            elif not info["targets_present"] and info["game_present"] is False and info["game_path"]:
+                warning = (f"{targets_note} and {info['game_path']} isn't in this folder. Opening it will add it to "
+                           "decompdecomp so you can supply your copy of the game and finish setup.")
+            elif not info["targets_present"]:
+                warning = (f"{targets_note}. Opening it will add it to decompdecomp so you can finish setup on its "
+                           "page.")
+            elif info["build_problem"]:
+                warning = (f"This folder's build.ninja needs updating ({info['build_problem']}). Existing build "
+                           "objects can still be indexed, but you will need to regenerate build.ninja before compiling.")
+            elif info["game_present"] is False and info["game_path"]:
+                warning = (f"The game file ({info['game_path']}) isn't in this folder. Existing build objects can "
+                           f"still be indexed, or put your copy back at {info['game_path']} to rebuild.")
+        return {
+            "kind": "project",
+            "needs_rom": False,
+            "remote": False,
+            "folder": info["root"],
+            "title": info["title"],
+            "origin": info["origin"],
+            "fork_kind": info["fork_kind"],
+            "platform": info["platform"],
+            "platform_name": info["platform_name"],
+            "version": info["version"],
+            "compiler": info["compiler"],
+            "has_objdiff": info["has_objdiff"],
+            "units": info["units"],
+            "target_units": info["target_units"],
+            "missing_targets": info["missing_targets"],
+            "targets_present": info["targets_present"],
+            "build_problem": info["build_problem"],
+            "needs_commands": info["needs_commands"],
+            "command_reason": info["command_reason"],
+            "setup_commands": info["setup_commands"],
+            "game_path": info["game_path"],
+            "game_present": info["game_present"],
+            "already_open": already,
+            "error": error,
+            "warning": warning,
+        }
+    raise _not_a_save_error(source, folder, local=True)
 
 
 def fetch(source: str, into: Path, log=print) -> Path:
     """A saved project from a folder, or cloned from a git repository's address into `into`."""
-    path = Path(source).expanduser()
-    if path.is_dir():
-        return path
-    if not source.startswith(("https://", "git@", "ssh://")):
+    if not _is_remote(source):
+        path = hostenv.local_path(source)
+        if path.is_dir():
+            return path
         raise NetworkError(f"no folder at {source}, and it isn't a git repository's address")
     git = shutil.which("git")
     if not git:
@@ -585,37 +894,50 @@ def fetch(source: str, into: Path, log=print) -> Path:
     return into
 
 
-def restore(net, source: str, game: Path, log=print) -> dict:
-    """Rebuild a project from a save (a folder or a git repository) and the user's own copy of the game: import it
-    (or find it already imported), check it's the same game, then put back the layout, names, headers, settings and
-    notes, and judge every saved function again. Returns the project and what came back."""
+def restore(net, source: str, game: Path | None = None, log=print, *, run_commands: bool = False) -> dict:
+    """Rebuild a ROM project from a save (a folder or a git repository) and the user's own copy of the game, or
+    re-open an existing project-mode folder in place (#400). Returns the project and what came back.
+
+    For project-mode folders, `run_commands` defaults to False so commands defined by the folder (setup/configure)
+    never run unless the caller explicitly opted in."""
     from .progress import _manifest, _read
+
+    source = str(source or "").strip()
+    if not _is_remote(source):
+        local_dir = hostenv.local_path(source)
+        if local_dir.is_dir() and not (local_dir / MANIFEST).exists() and not (local_dir / SAVE_FOLDER / MANIFEST).exists():
+            if ForkProject.detect(local_dir) is not None:
+                log("opening existing project folder in place")
+                return net.forks.open_existing(local_dir, log=log, run_commands=run_commands)
+            raise _not_a_save_error(source, local_dir, local=True)
 
     log("checking the saved project and your game copy")
     with tempfile.TemporaryDirectory(prefix="decomp-restore-") as tmp:
         folder = fetch(source, Path(tmp) / "save", log)
-        local = Path(source).expanduser().is_dir()  # not a clone, which is gone after the restore
+        local = not _is_remote(source)  # not a clone, which is gone after the restore
         if local and not (folder / MANIFEST).exists() and (folder / SAVE_FOLDER / MANIFEST).exists():
             folder /= SAVE_FOLDER  # the project's folder was picked: the save, and the folder kept in step, is inside it
             log(f"the save is in its {SAVE_FOLDER} folder: {folder}")
         try:
-            manifest = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
-            if not isinstance(manifest, dict):
-                raise ValueError("it isn't a JSON object")
+            manifest = _validate_rom_manifest(json.loads((folder / MANIFEST).read_text(encoding="utf-8")))
+            if not isinstance(manifest.get("game"), dict) or not manifest["game"].get("sha1"):
+                raise ValueError("'game.sha1' is missing")
         except FileNotFoundError:
-            # (a project made from scratch has the first, a public decomp opened here only the second)
-            if (folder / ".decomp.wtf.json").exists() or (folder / STATE).is_dir():
-                raise NetworkError(f"{source} is a project whose work isn't kept as a save: its matched C is in that "
-                                   "folder's own source files and git history. decompdecomp can't open it from there "
-                                   "yet") from None
-            inside = f", or in its {SAVE_FOLDER} folder" if local else ""
-            raise NetworkError(f"{source} isn't a decompdecomp save (no {MANIFEST} in it{inside})") from None
+            if not local and ((folder / ".decomp.wtf.json").exists() or (folder / "objdiff.json").exists()
+                              or (folder / STATE).is_dir()):
+                raise NetworkError(
+                    f"{source} is a decomp project repository, not a ROM save: "
+                    "choose New project → Continue a community decomp to clone it"
+                ) from None
+            raise _not_a_save_error(source, folder, local=local) from None
         except (OSError, ValueError) as e:
             raise NetworkError(f"the save's {MANIFEST} can't be read ({e}). If a git merge left conflicts in it, "
                                "resolve them, then try again") from None
         if manifest.get("format") != FORMAT:
             raise NetworkError("this save was written by another version of decompdecomp: update it, then try again")
-        data = Path(game).expanduser()
+        if game is None:
+            raise NetworkError("pick your copy of the game to restore this save")
+        data = hostenv.local_path(str(game)) if isinstance(game, str) else Path(game).expanduser()
         getattr(log, "check_cancel", lambda: None)()
         game_sha1 = consoles.identify(data).read_game(data, data.name).info["sha1"]
         if game_sha1 != manifest["game"]["sha1"]:
