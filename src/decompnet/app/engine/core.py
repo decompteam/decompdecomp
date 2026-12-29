@@ -342,7 +342,7 @@ class Core(Network):
         if n < 0 or addr % 4:
             return None
         rom, segs = self._rom(proj)
-        bss_ranges = self._rom_bss_ranges.get(proj["id"], ())
+        bss_ranges = getattr(self, "_rom_bss_ranges", {}).get(proj["id"], ())
         if any(lo <= addr < hi for lo, hi in bss_ranges):
             return None
         if any(s.contains(addr, 1) for s in segs):
@@ -358,7 +358,7 @@ class Core(Network):
             [*(lo for lo, _ in bss_ranges if lo > addr), *(s.vram for s in segs if s.vram > addr)],
             default=1 << 32,
         )
-        tails = self._rom_tails.get(proj["id"], {})
+        tails = getattr(self, "_rom_tails", {}).get(proj["id"], {})
         best = []
         for vram_end, s in preceding:
             if vram_end != nearest:
@@ -381,7 +381,7 @@ class Core(Network):
         """Read helpers and constants from the caller's overlay (and its `.rodata` bin tail, #312), then
         unambiguous shared segments."""
         rom, segs = self._rom(proj)
-        tails = self._rom_tails.get(proj["id"], {})
+        tails = getattr(self, "_rom_tails", {}).get(proj["id"], {})
         caller = (fn["vram"], fn["size"], fn["rom_offset"]) if fn is not None else None
         return split.rom_reader(rom, segs, tails, caller, error=_OverlayReadError)
 

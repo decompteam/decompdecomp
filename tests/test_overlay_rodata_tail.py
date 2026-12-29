@@ -1233,3 +1233,15 @@ def test_match_link_requires_rodata_aware_reader():
     syms = SymbolTable([Symbol(FN1_NAME, FN1_VRAM, len(target.code), "func")])
     with pytest.raises(TypeError):
         match.link(obj, FN1_NAME, target, syms, lambda addr, n: None)
+
+
+def test_core_reader_and_read_tail_tolerate_uninitialized_tail_caches():
+    """Tests that construct `object.__new__(Core)` with pre-seeded `_roms` (without `__init__`) still work."""
+    from decompnet.app.engine.core import Core
+
+    seg_bytes = b"\x00" * 0x20 + b"\x11\x22\x33\x44"
+    net = object.__new__(Core)
+    net._roms = {1: (seg_bytes, [split.Segment("main", 0, len(seg_bytes), 0x80020000)])}
+    fn = {"vram": 0x80020000, "size": 0x20, "rom_offset": 0}
+    assert net.reader({"id": 1}, fn)(0x80020020, 4) == b"\x11\x22\x33\x44"
+    assert net._read_tail({"id": 1}, 0x80020024, 4) is None
