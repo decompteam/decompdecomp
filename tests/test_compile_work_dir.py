@@ -3,6 +3,7 @@ DECOMP_COMPILE_DIR, the include directory cached once per header version instead
 folder, the compiler's own temporary files, and what happens when the chosen folder can't be used. A Deep
 permuter search compiles every variant it tries, and every one of them wrote to the disk."""
 
+import errno
 import io
 import json
 import os
@@ -712,3 +713,145 @@ def test_a_game_started_from_scratch_builds_with_its_temp_files_in_the_compile_f
     assert _build_temp(root, "from a fork").samefile(system)  # a fork's build steps aren't decompdecomp's
     folder.rmdir()  # a RAM disk after a restart: the build still works
     assert _build_temp(root, "from scratch").samefile(system)
+
+
+# A compile folder that fills or goes away while compiles are in it (compiler._FolderFailed)
+
+FAILS_IN_RAM = ("import os, shutil, sys\n"
+                "d = os.getcwd()\n"
+                "if 'ram' in d.split(os.sep)[-2]:\n"
+                "    {then}\n"
+                "    sys.exit('cc1: error: func.c: No such file or directory')\n"
+                "open('func.o', 'wb').write(d.encode())\n")
+
+
+def _said(caplog):
+    return [r.getMessage() for r in caplog.records if r.getMessage().startswith("compile folder")]
+
+
+def test_a_nearly_full_folder_is_passed_over_and_said_again_when_it_fills_again(tmp_path, monkeypatch, caplog,
+                                                                              no_temp_vars):
+    ram, temp = _chosen(tmp_path, "ram"), _system_temp(monkeypatch, tmp_path)
+    full = [True]
+    monkeypatch.setattr(compiler, "_full", lambda folder: full[0] and folder == str(ram))
+    with caplog.at_level("WARNING", logger="decompdecomp"):
+        for full[0], where in ((True, temp), (True, temp), (False, ram), (True, temp)):
+            assert Path(_compile().obj.decode()).parent == where
+    assert len(_said(caplog)) == 2 and all("is full (compiles need 256 MB free)" in line for line in _said(caplog))
+
+
+def test_a_nearly_full_dev_shm_is_passed_over_without_a_word(tmp_path, monkeypatch, caplog, no_temp_vars):
+    shm, temp = tmp_path / "shm", _system_temp(monkeypatch, tmp_path)
+    shm.mkdir()
+    monkeypatch.setattr(compiler, "_SHM", str(shm))
+    monkeypatch.setattr(compiler.sys, "platform", "linux")
+    monkeypatch.setattr(compiler, "_full", lambda folder: True)
+    with caplog.at_level("WARNING", logger="decompdecomp"):
+        assert Path(_compile().obj.decode()).parent == temp
+    assert not _said(caplog)
+
+
+def test_a_compiler_that_failed_for_want_of_room_is_asked_before_its_files_go(tmp_path, monkeypatch, caplog,
+                                                                             no_temp_vars):
+    """The compiler's own "No space left" is only in its log, and removing the work folder gives the room back. A
+    compile that works asks once, when the folder is chosen."""
+    ram, temp = _chosen(tmp_path, "ram"), _system_temp(monkeypatch, tmp_path)
+    asked = []
+
+    def full(folder):
+        left = [p for p in Path(folder).iterdir() if not p.name.startswith(compiler._CACHE_PREFIX)]
+        asked.append(len(left))
+        return bool(left)
+    monkeypatch.setattr(compiler, "_full", full)
+    with caplog.at_level("WARNING", logger="decompdecomp"):
+        result = _compile(cmd=[sys.executable, "-c", FAILS_IN_RAM.format(then="pass")])
+    assert result.ok and Path(result.obj.decode()).parent == temp
+    assert asked[:2] == [0, 1] and len(_said(caplog)) == 1 and "make it bigger" in _said(caplog)[0]
+    asked.clear()
+    assert Path(_compile().obj.decode()).parent == ram and asked == [0]
+
+
+def test_a_folder_that_fills_during_compile_or_linux_runner_transfer_retries_in_fallback(
+        tmp_path, monkeypatch, caplog, no_temp_vars):
+    """An ENOSPC raised after setup (writing func.c, .tmp, or the macOS Linux runner's transfer file) retries in the
+    fallback folder and counts as a fill, even when the freed transfer file restores room immediately."""
+    ram, temp = _chosen(tmp_path, "ram"), _system_temp(monkeypatch, tmp_path)
+    real_exec = compiler._exec
+
+    def full_in_ram(cfg, work, argv, timeout, cwd=None, bind=None, tmp_env=False, **stage):
+        if work.parent == ram:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_exec(cfg, work, argv, timeout, cwd=cwd, bind=bind, tmp_env=tmp_env, **stage)
+
+    monkeypatch.setattr(compiler, "_exec", full_in_ram)
+    with caplog.at_level("WARNING", logger="decompdecomp"):
+        result = _compile()
+    assert result.ok and Path(result.obj.decode()).parent == temp
+    assert len(_said(caplog)) == 1 and "make it bigger" in _said(caplog)[0]
+    assert "filled during a compile" in compiler.compile_dir_status()["problem"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows can't move a folder a running program works in")
+def test_a_folder_that_goes_away_under_a_failing_compiler_isnt_a_c_failure(tmp_path, monkeypatch, caplog,
+                                                                          no_temp_vars):
+    ram, temp = _chosen(tmp_path, "ram"), _system_temp(monkeypatch, tmp_path)
+    gone = f"os.rename({str(ram)!r}, {str(tmp_path / 'ejected')!r})"
+    with caplog.at_level("WARNING", logger="decompdecomp"):
+        result = _compile(cmd=[sys.executable, "-c", FAILS_IN_RAM.format(then=gone)])
+    assert result.ok and Path(result.obj.decode()).parent == temp
+    assert len(_said(caplog)) == 1 and "isn't there" in _said(caplog)[0]
+
+
+def test_a_compiler_that_isnt_installed_isnt_blamed_on_the_folder(tmp_path, monkeypatch, no_temp_vars):
+    _chosen(tmp_path, "ram")
+    monkeypatch.setattr(compiler, "_wrap", lambda cfg, work, argv, bind=None: argv)  # (Linux: prlimit starts it)
+    with pytest.raises(FileNotFoundError):
+        _compile(cmd=[str(tmp_path / "no-such-cc")])
+
+
+def test_a_folder_filling_again_and_again_is_said_now_and_then(caplog, no_temp_vars):
+    with caplog.at_level("WARNING", logger="decompdecomp"):
+        for _ in range(120):
+            compiler._failed_in("/Volumes/DecompRAM", "No space left on device", True, None)
+    said = _said(caplog)
+    assert len(said) == 3 and "a compile," in said[0] and "10 compiles" in said[1] and "100 compiles" in said[2]
+
+
+def test_a_ram_disks_folder_left_on_the_disk_isnt_used(tmp_path, monkeypatch, caplog, no_temp_vars):
+    """Linux keeps the folder a tmpfs was mounted on after a restart: empty, on the disk, writable, with room."""
+    ram, temp = _chosen(tmp_path, "ram"), _system_temp(monkeypatch, tmp_path)
+    compiler.configure_compile_dir(str(ram), mounted=True)  # (was one when saved)
+    with caplog.at_level("WARNING", logger="decompdecomp"):
+        assert Path(_compile().obj.decode()).parent == temp
+    assert len(_said(caplog)) == 1 and "isn't mounted" in _said(caplog)[0]
+    compiler.configure_compile_dir(str(ram))  # saved again as it is
+    assert Path(_compile().obj.decode()).parent == ram
+
+
+def test_a_folder_seen_as_a_mount_point_must_stay_one(tmp_path, monkeypatch, no_temp_vars):
+    ram = tmp_path / "ram"
+    ram.mkdir()
+    monkeypatch.setenv("DECOMP_COMPILE_DIR", str(ram))
+    mounted = [True]
+    monkeypatch.setattr(compiler, "is_mount_point", lambda folder: mounted[0] and folder == str(ram))
+    for mounted[0] in (True, False, True):
+        assert (compiler.chosen_compile_dir() == str(ram)) is mounted[0]
+
+
+def test_settings_know_a_mount_point():
+    assert compiler.is_mount_point(os.path.abspath(os.sep))
+    assert not compiler.is_mount_point("") and not compiler.is_mount_point("/no/such/folder")
+
+
+def test_the_status_says_where_compiles_work_and_whats_wrong(tmp_path, monkeypatch, caplog, no_temp_vars):
+    ram, temp = _chosen(tmp_path, "ram"), _system_temp(monkeypatch, tmp_path)
+    with caplog.at_level("INFO", logger="decompdecomp"):
+        compiler.log_compile_dir()
+    assert f"compiles work in {ram} (settings)" in caplog.text
+    compiler._failed_in(str(ram), "No space left on device", True, None)  # (the room is back since)
+    assert "filled during a compile" in compiler.compile_dir_status()["problem"]
+    compiler.configure_compile_dir(str(tmp_path / "gone"))
+    status = compiler.compile_dir_status()
+    assert status["folder"] == str(temp) and status["source"] == "system" and "isn't there" in status["problem"]
+    compiler.configure_compile_dir("")
+    assert compiler.compile_dir_status()["problem"] is None
