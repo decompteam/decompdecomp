@@ -30,6 +30,10 @@ _status: tuple[bool, str, float] | None = None
 _mount: str | None = None
 _tools_lock = threading.Lock()
 _prepared_tools: set[str] = set()
+_shm_lock = threading.RLock()
+_shm_probed = False
+_shm_path: str | None = None
+_shm_gen = 0
 
 
 @functools.cache
@@ -110,7 +114,7 @@ def path(p: str | Path) -> str:
     if sys.platform != "win32":
         return str(p)
     unc = PureWindowsPath(str(p))
-    if unc.drive.lower().startswith("\\\\wsl.localhost\\"):  # WSL's own files as Windows reaches them (shm)
+    if unc.drive.lower().startswith(("\\\\wsl.localhost\\", "\\\\wsl$\\")):  # WSL's own files as Windows reaches them (shm)
         return "/" + "/".join(unc.parts[1:])
     win = PureWindowsPath(os.path.abspath(str(p)))
     drive = win.drive.rstrip(":").lower()
@@ -134,16 +138,75 @@ def mount() -> str:
     return _mount
 
 
-@functools.cache
-def shm() -> str:
-    """WSL's /dev/shm, which is memory, as Windows reaches it: where a compile works. Its work folder was in Windows'
-    TEMP, and a copy of it in WSL's /tmp, on WSL's virtual disk: both on the SSD, for every compile."""
+def stage_dir() -> str:
+    """A new folder in WSL's /dev/shm (memory), for run(stage=...)."""
+    return f"/dev/shm/decompnet-{secrets.token_hex(8)}"
+
+
+def _probe_shm() -> str | None:
     if sys.platform != "win32":
         return "/dev/shm"
-    code, out = _run(["-e", "printenv", "WSL_DISTRO_NAME"], 60)
+    try:
+        code, out = _run(["-e", "printenv", "WSL_DISTRO_NAME"], 60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     if code or not out:
-        raise OSError("WSL didn't say which distribution it runs, so its /dev/shm can't be reached from Windows")
-    return f"\\\\wsl.localhost\\{out.splitlines()[0].strip()}\\dev\\shm"  # (wsl.exe's own warnings come after)
+        return None
+    distro = out.splitlines()[0].strip()  # (wsl.exe's own warnings come after)
+    if not distro:
+        return None
+    # Windows 11 and Store WSL expose \\wsl.localhost\<distro>; older Windows 10 inbox WSL only exposes \\wsl$\<distro>.
+    # Checking os.path.isdir picks whichever share works here and spots a broken Plan 9 provider once up front.
+    for prefix in ("wsl.localhost", "wsl$"):
+        candidate = f"\\\\{prefix}\\{distro}\\dev\\shm"
+        if os.path.isdir(candidate):
+            return candidate
+    return None
+
+
+def shm() -> str | None:
+    """WSL's /dev/shm, which is memory, as Windows reaches it: where a compile works. Its work folder was in Windows'
+    TEMP, and a copy of it in WSL's /tmp, on WSL's virtual disk: both on the SSD, for every compile.
+
+    Returns None when neither \\\\wsl.localhost\\ nor \\\\wsl$\\ is reachable from Windows so compile_source can stage
+    into WSL's /dev/shm through wsl.run instead."""
+    global _shm_probed, _shm_path, _shm_gen
+    with _shm_lock:
+        if not _shm_probed:
+            _shm_path = _probe_shm()
+            _shm_probed = True
+            _shm_gen += 1
+        return _shm_path
+
+
+def refresh_shm(seen_gen: int) -> str | None:
+    """Wake WSL and re-check its /dev/shm UNC share after an OSError on `seen_gen` (for instance, WSL auto-stopped
+    while idle and tore down its Plan 9 share). Concurrent compiles that failed on the same probe share one wake."""
+    global _shm_probed
+    with _shm_lock:
+        if _shm_probed and _shm_gen != seen_gen:
+            return _shm_path
+        _shm_probed = False
+        return shm()
+
+
+def disable_shm(seen_gen: int) -> None:
+    """Stop trying the Windows UNC path after a fresh wake still couldn't create a work folder there."""
+    global _shm_path, _shm_gen
+    with _shm_lock:
+        if _shm_probed and _shm_gen == seen_gen:
+            _shm_path = None
+            _shm_gen += 1
+
+
+def _clear_shm_cache() -> None:
+    global _shm_probed, _shm_path
+    with _shm_lock:
+        _shm_probed = False
+        _shm_path = None
+
+
+shm.cache_clear = _clear_shm_cache  # type: ignore[attr-defined]
 
 
 def prepare_tools(directories: tuple[Path, ...]) -> tuple[str, ...]:
@@ -186,19 +249,19 @@ def prepare_tools(directories: tuple[Path, ...]) -> tuple[str, ...]:
 
 
 def run(argv: list[str], cwd: Path, timeout: float, *, outputs: list[str] | None = None,
-        inputs: list[str] | None = None, check_cancel=None) -> subprocess.CompletedProcess:
+        inputs: list[str] | None = None, stage: str | None = None, check_cancel=None) -> subprocess.CompletedProcess:
     """Run `argv` (WSL paths) inside WSL in `cwd` (a Windows folder). The command travels as a small script in `cwd`
     (with `outputs`, in the temp folder: `cwd` is the user's), so nothing depends on how wsl.exe splits a Windows
     command line.
 
-    With `outputs`, it runs in a new folder in WSL's /dev/shm instead: `inputs` (paths relative to `cwd`, all of it by
-    default) are copied in first and `outputs` copied back after. The old 32-bit compilers need that: a Windows
-    drive's file IDs don't fit in their inode numbers, so every file they look up there fails with "Value too large for defined data type"."""
+    With `outputs`, it runs in `stage` (a new folder in WSL's /dev/shm by default) instead: `inputs` (paths relative to
+    `cwd`, all of it by default) are copied in first and `outputs` copied back after. The old 32-bit compilers need that:
+    a Windows drive's file IDs don't fit in their inode numbers, so every file they look up there fails with "Value too large for defined data type"."""
     q, here = shlex.quote, path(cwd)
     if outputs is None:
         body = f"cd {q(here)} || exit 1\nexec {shlex.join(argv)}\n"
     else:
-        stage = f"/dev/shm/decompnet-{secrets.token_hex(8)}"
+        stage = stage or stage_dir()
         lines = [f"rm -rf {q(stage)} && mkdir -p {q(stage)} || exit 1", f"trap {q('rm -rf ' + q(stage))} EXIT"]
         for i in inputs if inputs is not None else ["."]:
             into = posixpath.join(stage, posixpath.dirname(i))

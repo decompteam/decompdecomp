@@ -176,7 +176,7 @@ def _exec(cfg: CompilerConfig, work: Path, argv: list[str], timeout: float, cwd:
     if _sandbox_mode(cfg) == "wsl":
         check = _CANCEL_CHECK.get()
         if tmp_env:
-            argv = ["env", f"TMPDIR={wsl.path(work)}", *argv]
+            argv = ["env", f"TMPDIR={stage.get('stage') or wsl.path(work)}", *argv]
         return wsl.run(argv, cwd or work, timeout, **stage, **({"check_cancel": check} if check else {}))
     # in the work folder, never in the app's own: KMC GCC's assembler (binutils 2.6) can't read its input when the
     # current directory is / ("Bad file descriptor"), as it can be for a program its launcher starts
@@ -289,6 +289,14 @@ def _warn_once(folder: str, problem: str, instead: str | None) -> None:
             return
         _WARNED.add((folder, problem))
     log.warning("compile folder: %s; compiles work in %s meanwhile", problem, instead or tempfile.gettempdir())
+
+
+def _warn_wsl_once(problem: str) -> None:
+    with _WARN_LOCK:
+        if ("wsl-shm", "") in _WARNED:
+            return
+        _WARNED.add(("wsl-shm", ""))
+    log.warning("WSL /dev/shm isn't reachable from Windows (%s); staging WSL compiles into /dev/shm instead", problem)
 
 
 # Linux's own RAM disk: a tmpfs on every distribution (and in WSL), writable by everyone like /tmp. macOS and Windows
@@ -557,13 +565,44 @@ def _setup_compile(cfg: CompilerConfig, files: dict[str, bytes],
     return stack, work, bind
 
 
+def _setup_wsl_compile(cfg: CompilerConfig, files: dict[str, bytes]) -> tuple[ExitStack, Path, Path | None, bool]:
+    """Set up a WSL compile's work folder, preferring WSL's /dev/shm UNC share (memory, no second copy).
+
+    WSL stops itself while idle and tears down its Plan 9 share until wsl.exe runs again, so an OSError on the cached
+    share wakes WSL and retries once. If Windows still can't reach either \\\\wsl.localhost\\ or \\\\wsl$\\ (e.g. a
+    broken Plan 9 network provider), fall back to a local temp folder and stage the compile into WSL's /dev/shm through
+    wsl.run (still in memory inside WSL). Returns `(stack, work, bind, staged)`."""
+    parent = wsl.shm()
+    seen_gen = wsl._shm_gen
+    err: OSError | None = None
+    if parent is not None:
+        try:
+            stack, work, bind = _setup_compile(cfg, files, parent)
+            return stack, work, bind, False
+        except OSError as e:
+            err = e
+            refreshed = wsl.refresh_shm(seen_gen)
+            refreshed_gen = wsl._shm_gen
+            if refreshed is not None:
+                try:
+                    stack, work, bind = _setup_compile(cfg, files, refreshed)
+                    return stack, work, bind, False
+                except OSError as e2:
+                    err = e2
+                    wsl.disable_shm(refreshed_gen)
+    _warn_wsl_once(str(err) if err is not None else "neither \\\\wsl.localhost\\ nor \\\\wsl$\\ could be opened")
+    stack, work, bind = _setup_compile(cfg, files, _own_dir())
+    return stack, work, bind, True
+
+
 def compile_source(cfg: CompilerConfig, context_header: str, source: str, trusted: bool = False) -> CompileResult:
     """Compile one function's C with the project's compiler in the sandbox, with the shared header as context.h.
     Agents' C (not `trusted`) is checked first. C++ is tried for what doesn't compile as C when the toolchain
     builds both.
 
-    A compile works in the chosen compile folder when there is one (a WSL compile always works in WSL's /dev/shm,
-    wsl.shm), and one that runs on the host (sandbox none or bwrap) reads its headers from the cache instead of
+    A compile works in the chosen compile folder when there is one (a WSL compile prefers WSL's /dev/shm via wsl.shm,
+    retrying once after waking WSL and falling back to staged execution in WSL's /dev/shm if Windows can't reach the
+    UNC share), and one that runs on the host (sandbox none or bwrap) reads its headers from the cache instead of
     copying them into the work folder. A chosen folder that can't be used is said once in the log and passed over,
     and one that fails while the compile sets itself up there is done once in the app's own folder - our own setup
     only, never a compiler that failed (that could be the C's fault). WSL and the Linux runner keep their
@@ -575,21 +614,25 @@ def compile_source(cfg: CompilerConfig, context_header: str, source: str, truste
             return CompileResult(False, None, f"rejected: {e}")
     files = _read_headers(cfg, context_header)
     mode = _sandbox_mode(cfg)
-    parent = wsl.shm() if mode == "wsl" else chosen_compile_dir()
-    try:
-        stack, work, bind = _setup_compile(cfg, files, parent)
-    except OSError as e:
-        if mode == "wsl" or parent in (None, own := _own_dir()):
-            raise  # nowhere else to go: a real error (WSL's old compilers can't read a Windows drive, see wsl.run)
-        _warn_once(parent, str(e) or e.__class__.__name__, own)
-        stack, work, bind = _setup_compile(cfg, files, own)
+    staged = False
+    if mode == "wsl":
+        stack, work, bind, staged = _setup_wsl_compile(cfg, files)
+    else:
+        parent = chosen_compile_dir()
+        try:
+            stack, work, bind = _setup_compile(cfg, files, parent)
+        except OSError as e:
+            if parent in (None, own := _own_dir()):
+                raise  # nowhere else to go: a real error
+            _warn_once(parent, str(e) or e.__class__.__name__, own)
+            stack, work, bind = _setup_compile(cfg, files, own)
     with stack:
-        root = _root(cfg, work)
-        result = _compile_as(cfg, work, root, source, "c", bind)
+        root = wsl.stage_dir() if staged else _root(cfg, work)
+        result = _compile_as(cfg, work, root, source, "c", bind, staged=staged)
         # C++ for what doesn't compile as C (a class's method, new, templates): C stays C, so what matched as C
         # still compiles exactly as it did (GTA San Andreas is C++; 1,222 of its functions matched as C)
         if not result.ok and cfg.cplusplus and not result.log.startswith("compiler timed out"):
-            cpp = _compile_as(cfg, work, root, source, "cpp", bind)
+            cpp = _compile_as(cfg, work, root, source, "cpp", bind, staged=staged)
             if cpp.ok or _CPP.search(source):
                 return cpp
         return result
@@ -599,7 +642,7 @@ _CPP = re.compile(r"::|\bclass\b|\btemplate\b|\bnew\b|\bdelete\b|\bvirtual\b|\bo
 
 
 def _compile_as(cfg: CompilerConfig, work: Path, root: str, source: str, ext: str,
-                bind: Path | None = None) -> CompileResult:
+                bind: Path | None = None, staged: bool = False) -> CompileResult:
     name = f"func.{ext}"
     (work / name).write_text(cfg.prelude + f'#include "context.h"\n#line 1 "{name}"\n' + source + "\n",
                              encoding="utf-8", newline="\n")
@@ -616,8 +659,9 @@ def _compile_as(cfg: CompilerConfig, work: Path, root: str, source: str, ext: st
         try:
             if check:
                 check()
+            stage = {"outputs": ["func.o"], "stage": root} if (staged or _sandbox_mode(cfg) == "linux-vm") else {}
             proc = _exec(cfg, work, argv, cfg.timeout, bind=bind, tmp_env=_sandbox_mode(cfg) in ("none", "wsl"),
-                         **({"outputs": ["func.o"], "stage": root} if _sandbox_mode(cfg) == "linux-vm" else {}))
+                         **stage)
         finally:
             _SLOTS.release()
     except subprocess.TimeoutExpired:
