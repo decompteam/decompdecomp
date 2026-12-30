@@ -407,8 +407,8 @@ An agent is one of two sorts:
 7. **Pass the tests**: `uv run pytest tests/test_agent_kinds.py tests/test_cursor_agent.py tests/test_kimi_agent.py -q`. It checks the facts, the ids, the command line
    (no token on it) and that no code outside `agents/` asks an agent's name. Add a test of its own to
    `tests/test_agents.py`: a recorded line of its output, and the feed items it gives.
-8. **Say it**: add the agent to README.md's list of agents, docs/GUIDE.md's table and the site's agent list
-   (`site/public/index.html`).
+8. **Say it**: add the agent to README.md's list of agents, docs/GUIDE.md's table and the website
+   (`decompteam/decompdecomp-site`, `decompdecomp.xyz`).
 
 ## Pull requests
 

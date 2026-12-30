@@ -13,9 +13,9 @@ existing installs and projects keep working: the `decomp` command, the `decompne
 `~/Decomp`, `.decomp.wtf.json` manifests, `.decomp-wtf/` state, the `decomp-wtf` git branch. Installs and updates
 come from GitHub (`REPO` in app/updates.py and install.sh); the decomp.wtf domain isn't ours, so nothing may point
 at it. The website lives at [decompdecomp.xyz](https://decompdecomp.xyz) (`decompteam/decompdecomp-site`);
-`site/public/` is still published to GitHub Pages by `.github/workflows/site.yml` to redirect the legacy
-`decomp.ndelic.com` domain and hold the installer, `install.sh` (which updates and `/install.sh` read from GitHub),
-and `favicon.svg`. `main` is what users update from.
+`site/` holds only `site/consoles.json` (synced to the site), `site/public/install.sh` (which auto-updates and
+`/install.sh` fetch from GitHub), and `site/public/favicon.svg` (used by Windows packaging). `main` is what users
+update from.
 
 ## Commands
 
