@@ -105,12 +105,175 @@ def test_windows_compiles_headers_from_paths_with_spaces_and_unicode(tmp_path):
 def test_wsls_memory_has_a_windows_path_and_back(monkeypatch):
     monkeypatch.setattr(wsl.sys, "platform", "win32")
     monkeypatch.setattr(wsl, "_run", lambda args, timeout: (0, "Debian\nwsl: A localhost proxy configuration was detected"))
+    monkeypatch.setattr(wsl.os.path, "isdir", lambda p: p == "\\\\wsl.localhost\\Debian\\dev\\shm")
     wsl.shm.cache_clear()
     try:
         assert wsl.shm() == "\\\\wsl.localhost\\Debian\\dev\\shm"
         assert wsl.path(wsl.shm() + "\\decompnet-1\\func.c") == "/dev/shm/decompnet-1/func.c"
     finally:
         wsl.shm.cache_clear()
+
+
+def test_wsls_memory_uses_wsl_dollar_on_windows_10_and_none_when_unc_is_missing(monkeypatch):
+    """Older Windows 10 WSL builds only expose \\\\wsl$\\<distro>, and a broken Plan 9 provider exposes neither."""
+    monkeypatch.setattr(wsl.sys, "platform", "win32")
+    monkeypatch.setattr(wsl, "_run", lambda args, timeout: (0, "Ubuntu-20.04\n"))
+    monkeypatch.setattr(wsl.os.path, "isdir", lambda p: p == "\\\\wsl$\\Ubuntu-20.04\\dev\\shm")
+    wsl.shm.cache_clear()
+    try:
+        assert wsl.shm() == "\\\\wsl$\\Ubuntu-20.04\\dev\\shm"
+        assert wsl.path(wsl.shm() + "\\decompnet-1\\func.c") == "/dev/shm/decompnet-1/func.c"
+        wsl.shm.cache_clear()
+        monkeypatch.setattr(wsl.os.path, "isdir", lambda p: False)
+        assert wsl.shm() is None
+    finally:
+        wsl.shm.cache_clear()
+
+
+def test_wsl_compile_wakes_stopped_wsl_and_retries_in_memory(tmp_path, monkeypatch, caplog):
+    """WSL stops itself while idle and drops its Plan 9 share: an OSError wakes WSL once and retries in /dev/shm."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from decompnet import compiler
+
+    shm_dir = tmp_path / "wsl-shm"
+    shm_dir.mkdir()
+    awake = {"yes": False}
+    wakes = []
+    failed_together = threading.Barrier(4)
+
+    def fake_probe():
+        wakes.append(1)
+        awake["yes"] = True
+        return str(shm_dir)
+
+    real_mkdtemp = compiler.tempfile.mkdtemp
+
+    def guarded_mkdtemp(suffix=None, prefix=None, dir=None, *args, **kwargs):
+        if dir is not None and str(dir) == str(shm_dir) and not awake["yes"]:
+            failed_together.wait(timeout=5)
+            raise FileNotFoundError(2, "The network path was not found", f"{dir}\\decompnet-stopped")
+        return real_mkdtemp(suffix, prefix, dir, *args, **kwargs)
+
+    ran = []
+
+    def fake_run(args, **kwargs):
+        script = Path(args[-1])
+        ran.append((script.parent, script.read_text()))
+        (script.parent / "func.o").write_bytes(b"ok")
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    monkeypatch.setattr(wsl, "_probe_shm", fake_probe)
+    monkeypatch.setattr(wsl, "path", str)
+    monkeypatch.setattr(wsl.subprocess, "run", fake_run)
+    monkeypatch.setattr(compiler.tempfile, "mkdtemp", guarded_mkdtemp)
+    compiler.configure_compile_dir("")
+    wsl.shm.cache_clear()
+    try:
+        assert wsl.shm() == str(shm_dir)  # initial probe while WSL is up
+        assert len(wakes) == 1
+        awake["yes"] = False  # WSL went idle and stopped between compiles
+
+        with caplog.at_level("WARNING", logger="decompdecomp"):
+            with ThreadPoolExecutor(4) as pool:
+                results = list(pool.map(
+                    lambda _: compile_source(CompilerConfig(cmd=["cc", "{src}"], wsl=True), "", "int f(void) { return 1; }"),
+                    range(4),
+                ))
+        assert all(r.ok and r.obj == b"ok" for r in results)
+        assert len(wakes) == 2  # all four concurrent workers shared one wake
+        assert all(work.parent == shm_dir for work, _ in ran)
+        assert all(body.startswith(f"cd {shlex.quote(str(work))}") for work, body in ran)  # direct in /dev/shm, no copy
+        assert not [r for r in caplog.records if "WSL /dev/shm" in r.getMessage()]
+    finally:
+        wsl.shm.cache_clear()
+        compiler.configure_compile_dir("")
+
+
+def test_wsl_compile_falls_back_to_staged_dev_shm_when_unc_is_unreachable(tmp_path, monkeypatch, caplog):
+    """When neither \\\\wsl.localhost\\ nor \\\\wsl$\\ can be opened, compiles stage into WSL's /dev/shm instead."""
+    from decompnet import compiler
+
+    scripts = []
+
+    def fake_run(args, **kwargs):
+        body = Path(args[-1]).read_text()
+        scripts.append(body)
+        # Extract the Windows work folder copied back to by the staged script (`cp func.o <here>/func.o`)
+        dest = None
+        for line in body.splitlines():
+            if line.startswith("[ ! -e func.o ] || cp func.o "):
+                dest = shlex.split(line.split("|| ", 1)[1])[2]
+        assert dest is not None
+        if "func.c" in body and "func.cpp" not in body and "cc-cpp" in body:
+            return subprocess.CompletedProcess(args, 1, b"", b"not C")
+        Path(dest).write_bytes(b"staged-cpp" if "func.cpp" in body else b"staged-ok")
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    monkeypatch.setattr(wsl, "_probe_shm", lambda: None)
+    monkeypatch.setattr(wsl, "path", str)
+    monkeypatch.setattr(wsl.subprocess, "run", fake_run)
+    monkeypatch.setattr(compiler, "_OWN", str(tmp_path))
+    compiler.configure_compile_dir("")
+    wsl.shm.cache_clear()
+    try:
+        with caplog.at_level("WARNING", logger="decompdecomp"):
+            first = compile_source(CompilerConfig(cmd=["cc", "{src}", "-I{include}", "-o", "{obj}"], wsl=True),
+                                   "int h;\n", "int f(void) { return 1; }")
+            second = compile_source(CompilerConfig(cmd=["cc-cpp", "{src}", "-I{include}", "-o", "{obj}"], wsl=True,
+                                                   cplusplus=True),
+                                    "int h;\n", "struct A { int x; }; int A::f() { return x; }")
+        assert first.ok and first.obj == b"staged-ok" and first.language == "c", first.log
+        assert second.ok and second.obj == b"staged-cpp" and second.language == "c++", second.log
+        assert len(scripts) == 3  # C compile, then C try + C++ retry
+        for body in scripts:
+            assert "/dev/shm/decompnet-" in body and "/tmp/decompnet-" not in body
+            assert "TMPDIR=/dev/shm/decompnet-" in body  # compiler temps stay in WSL RAM, never /mnt/...
+            assert "cp func.o " in body
+        warnings = [r.getMessage() for r in caplog.records if "WSL /dev/shm" in r.getMessage()]
+        assert len(warnings) == 1  # logged once, never spammed per permuter iteration
+    finally:
+        wsl.shm.cache_clear()
+        compiler.configure_compile_dir("")
+
+
+def test_wsl_compile_falls_back_when_share_still_fails_after_wake(tmp_path, monkeypatch, caplog):
+    """If mkdir on the UNC share still raises WinError 53 even after waking WSL, fall back, cache None, and warn once."""
+    from decompnet import compiler
+
+    bad = tmp_path / "gone-share"  # never created, so mkdtemp always raises FileNotFoundError
+    wakes = []
+
+    def fake_probe():
+        wakes.append(1)
+        return str(bad)
+
+    def fake_run(args, **kwargs):
+        body = Path(args[-1]).read_text()
+        for line in body.splitlines():
+            if line.startswith("[ ! -e func.o ] || cp func.o "):
+                Path(shlex.split(line.split("|| ", 1)[1])[2]).write_bytes(b"ok")
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    monkeypatch.setattr(wsl, "_probe_shm", fake_probe)
+    monkeypatch.setattr(wsl, "path", str)
+    monkeypatch.setattr(wsl.subprocess, "run", fake_run)
+    monkeypatch.setattr(compiler, "_OWN", str(tmp_path))
+    compiler.configure_compile_dir("")
+    wsl.shm.cache_clear()
+    try:
+        with caplog.at_level("WARNING", logger="decompdecomp"):
+            for _ in range(3):
+                res = compile_source(CompilerConfig(cmd=["cc", "{src}", "-o", "{obj}"], wsl=True), "",
+                                     "int f(void) { return 1; }")
+                assert res.ok and res.obj == b"ok", res.log
+        assert len(wakes) == 2  # initial probe + one wake; later compiles go straight to staged mode
+        warnings = [r.getMessage() for r in caplog.records if "WSL /dev/shm" in r.getMessage()]
+        assert len(warnings) == 1
+    finally:
+        wsl.shm.cache_clear()
+        compiler.configure_compile_dir("")
 
 
 def test_everything_a_wsl_compile_writes_is_in_its_work_folder_in_memory(tmp_path, monkeypatch):
