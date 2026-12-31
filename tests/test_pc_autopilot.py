@@ -277,7 +277,7 @@ def test_pc_drafts_are_made_in_the_background_and_follow_the_headers(demo):
                                        proj["id"]) if net.forks._compilable(proj, fp, cfg, r, fp.unit(r["unit"])))
     with net.store.tx() as db:  # (autopilot left it its best attempt: the brief shows the draft without one)
         db.execute("UPDATE functions SET best_source=NULL, best_score=NULL WHERE id=?", (fn["id"],))
-    brief = net.forks.get_function(agent, slug, fn["name"])
+    brief = net.get_function(fn["name"], slug, agent)
     assert "Machine draft (Ghidra's, made to compile here" in brief and '#include "ghidra.h"' in brief
     name = fn["name"].lstrip("_@").split("@")[0]
     net.forks.edit_file(agent, slug, "include/hero.h", "", f"struct Hero {{ int {name}(int); }};\n", "a class")

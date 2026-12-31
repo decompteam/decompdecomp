@@ -773,7 +773,7 @@ def test_a_header_edit_put_back_after_measuring_is_checked_too(tripled, monkeypa
     write, edits = forkengine._rewrite, []
 
     def saved_over(p, text):
-        edits.append("int b" in text)
+        edits.append("int b" in str(text))  # (an undo's is bytes)
         write(p, theirs if edits == [True, False, True] else text)
 
     monkeypatch.setattr(forkengine, "_rewrite", saved_over)

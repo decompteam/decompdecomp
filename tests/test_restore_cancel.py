@@ -1,6 +1,7 @@
 """Cancellation reaches compiler waits and imports, before another saved function can be accepted."""
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -110,6 +111,24 @@ def test_wsl_cancellation_signals_linux_before_removing_its_script(tmp_path, mon
     with pytest.raises(RuntimeError, match="cancelled"):
         wsl._cancellable_script(str(script), 60, 0, check)
     assert not marker.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs sh")
+def test_a_wsl_compile_ends_without_waiting_for_its_watcher(tmp_path, monkeypatch):
+    """The watcher's `sleep` held the command's output open after both ended."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name, text in {"setsid": 'exec "$@"', "sleep": "exec /bin/sleep 5",
+                       "wsl": f'shift\nPATH="{tools}:$PATH" exec "$@"'}.items():
+        (tools / name).write_text(f"#!/bin/sh\n{text}\n")
+        (tools / name).chmod(0o755)
+    script = tmp_path / "compile.sh"
+    script.write_text("/bin/sleep 0.3\necho done\nexit 3\n")  # (long enough for the watcher to be in its sleep)
+    monkeypatch.setattr(wsl, "path", str)
+    monkeypatch.setattr(wsl, "exe", lambda: str(tools / "wsl"))
+    started = time.monotonic()
+    result = wsl._cancellable_script(str(script), 60, 0, lambda: None)
+    assert (result.returncode, result.stdout) == (3, b"done\n") and time.monotonic() - started < 4
 
 
 def test_wsl_compiler_receives_cancellation_check(tmp_path, monkeypatch):

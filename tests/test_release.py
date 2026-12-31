@@ -257,7 +257,8 @@ def test_what_a_function_waits_for_is_claimed_first_and_its_match_brings_it_back
         db.execute("INSERT INTO waits VALUES(?,?,?,?)", (ids["f"], ids["g"], None, time.time()))
     a, _ = net.local_agent("a")
     assert net.claim_row(a, "game", None, "easiest")["name"] == "g"  # wanted: before the smaller h
-    assert "Waiting for this one: f" in net.dependents_note(ids["g"])
+    note = net.dependents_note(ids["g"])
+    assert "Waiting for this one: f" in note and "claim_function" not in note  # (a polishing helper reads it too)
     with net.store.tx() as db:
         db.execute("UPDATE functions SET status='matched' WHERE id=?", (ids["g"],))
         db.execute("DELETE FROM claims")

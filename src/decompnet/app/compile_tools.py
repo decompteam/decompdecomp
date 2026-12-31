@@ -18,7 +18,7 @@ from pathlib import Path
 from .. import consoles
 from ..forks import csource
 from ..forks.objdiff import ObjdiffError
-from ..forks.project import STATE, ForkError
+from ..forks.project import STATE, ForkError, newline_of, source_bytes, source_text
 from ..network import NetworkError
 from ..scoring import percent_text
 
@@ -108,9 +108,9 @@ def snapshot(engine, slug, function):
     if not unit.source:
         raise NetworkError('This function needs a unit source file before using patches or recipes.')
     try:
-        text = _read(fp.safe_path(unit.source)).decode('utf-8').replace('\r\n', '\n').replace('\r', '\n')
-    except (OSError, UnicodeError) as exc:
-        raise NetworkError('Cannot read the unit source; fix its path and encoding before using patches.') from exc
+        text = source_text(_read(fp.safe_path(unit.source)))
+    except OSError as exc:
+        raise NetworkError('Cannot read the unit source; fix its path before using patches.') from exc
     _, span = engine._find(text, engine._names(engine._meta(fn), fn))
     if span is None or csource.is_stub(text[span[0]:span[1]]):
         raise NetworkError('Add the definition with compile_and_diff first.')
@@ -279,18 +279,18 @@ def _score_diff(engine, proj, fp, unit, fn, diff):
 
     diff.rows = with_constant_values(diff.rows, consoles.get(fp.platform), fp)
     score = max(1, len(diff.literals)) if diff.literals else scaled(diff.match_percent, fn['n_insns'])
-    return {'text': f'{percent_text(diff.match_percent)} (score {score})\n' + diff.render(),
+    return {'text': f'{percent_text(diff.match_percent)} (score {score})\n' + diff.render(more_hint=False),
             'score': score, 'matched': diff.matched}
 
 
-def _evaluate_candidate(engine, agent, proj, fp, unit, fn, symbol, path, after, baseline, protected,
-                        on_write=None):
+def _evaluate_candidate(engine, agent, proj, fp, unit, fn, symbol, write, held, baseline, protected):
+    """Build and judge one candidate. `write` puts it in the unit's file; `held` raises when an editor (or anything
+    else) has written the file since, as what was built may be that."""
     try:
         _claim(engine, agent, fn)
-        if on_write is not None:
-            on_write()
-        path.write_text(after, encoding='utf-8')
+        write()
         ok, log = _fresh_build(engine, proj, fp, unit)
+        held()
         if not ok:
             return {'text': 'BUILD ERROR: ' + log[-1500:], 'score': None, 'matched': False}
         diff = fp.diff(unit, symbol)
@@ -303,32 +303,33 @@ def _evaluate_candidate(engine, agent, proj, fp, unit, fn, symbol, path, after, 
 
 
 def _restore_unit(engine, proj, fp, unit, path, raw):
-    path.write_bytes(raw)
+    """Put the file back and build it; `raw` None: build the file somebody else saved, whether or not it compiles."""
+    if raw is not None:
+        path.write_bytes(raw)
     restored, log = _fresh_build(engine, proj, fp, unit)
     if unit.complete and fp.linkable() and restored:
         restored, log = engine._build_all(proj, fp)
-    if not restored:
+    if not restored and raw is not None:
         raise NetworkError('Preview restored the source but rebuilding it failed: ' + log[-1500:])
 
 
 @contextmanager
 def _trial_batch(engine, agent, slug, function, source, candidates):
     """Build and diff the baseline once for a batch of candidates, yielding (baseline_result, evaluate),
-    then restore the original file and rebuild once on exit if anything was written."""
-    from .forkengine import _CHEAT, _strip_comments
+    then restore the original file and rebuild once on exit if anything was written. A file that somebody else saved
+    meanwhile stays as they saved it, and ends the batch: the next recipe, or the restore, wrote over it."""
+    from .forkengine import _overwritten
 
     proj, fp, _ = engine.work(slug)
     fn = engine._fn(slug, function)
-    for src in (source, *candidates):
-        definition(engine, fn, src)
-        if _CHEAT.search(_strip_comments(src)):
-            raise NetworkError('Inline assembly and binary includes are not allowed.')
     unit = fp.unit(fn['unit'])
     symbol = engine._meta(fn).get('symbol') or fn['name']
     names = engine._names(engine._meta(fn), fn)
     _claim(engine, agent, fn)
     _, after, path, before = engine._place(proj, fp, unit, fn, source, names)
     raw = path.read_bytes()
+    if source_text(raw) != before:  # (saved since it was placed in)
+        raise _overwritten(path, unit.source, 'the definition these recipes change')
     ok, log = _fresh_build(engine, proj, fp, unit)
     if not ok:
         yield {'text': 'Baseline build failed; no trial applied.\n' + log[-1500:], 'score': None, 'matched': False}, None
@@ -347,23 +348,36 @@ def _trial_batch(engine, agent, slug, function, source, candidates):
     protected = {n for n, pct in baseline.unit_scores.items() if pct is not None and pct >= 100 and n not in held}
     # Place every candidate against the untouched original file before anything overwrites it.
     placed = {cand: engine._place(proj, fp, unit, fn, cand, names)[1] for cand in candidates}
-    written = False
+    ours = raw  # what the file holds unless somebody else saved it
 
-    def mark_written():
-        nonlocal written
-        written = True
+    def is_ours():
+        try:
+            return path.read_bytes() == ours
+        except OSError:
+            return False
 
-    def evaluate(cand_source):
-        return _evaluate_candidate(engine, agent, proj, fp, unit, fn, symbol, path, placed[cand_source],
-                                   baseline, protected, on_write=mark_written)
+    def held():
+        if not is_ours():
+            raise _overwritten(path, unit.source, 'the recipe')
+
+    def trial(text):
+        def write():
+            nonlocal ours
+            held()
+            ours = source_bytes(text, newline_of(raw))
+            path.write_bytes(ours)
+
+        return _evaluate_candidate(engine, agent, proj, fp, unit, fn, symbol, write, held, baseline, protected)
 
     try:
         if parked:
-            baseline_result = _evaluate_candidate(engine, agent, proj, fp, unit, fn, symbol, path, after, baseline,
-                                                  protected, on_write=mark_written)
-        yield baseline_result, evaluate
+            baseline_result = trial(after)
+        yield baseline_result, lambda cand: trial(placed[cand])
+        held()  # (saved since the last recipe was built)
     finally:
-        if written:
+        if not is_ours():
+            _restore_unit(engine, proj, fp, unit, path, None)
+        elif ours is not raw:
             _restore_unit(engine, proj, fp, unit, path, raw)
 
 
@@ -413,6 +427,8 @@ def compile_patch(net, agent, slug, function, revision, edits):
 
 def try_recipes(net, agent, slug, function, revision, recipes, apply=False):
     """Preview up to eight explicit patch sets from one baseline; publish only through the ordinary judge."""
+    from .forkengine import _CHEAT, _strip_comments
+
     if not isinstance(apply, bool):
         raise NetworkError('apply must be true or false.')
     if not isinstance(recipes, list) or not 1 <= len(recipes) <= MAX_TRIALS:
@@ -431,11 +447,15 @@ def try_recipes(net, agent, slug, function, revision, recipes, apply=False):
             if not isinstance(name, str) or not name.strip() or len(name) > 80 or name in names or '\n' in name or '\r' in name:
                 raise NetworkError('Recipe names must be unique nonempty single lines of at most 80 characters.')
             names.add(name)
-            candidate = definition(engine, fn, patch(source, recipe['edits']))
+            candidate = patch(source, recipe['edits'])
             if candidate in seen:
                 raise NetworkError('Each recipe must produce a distinct, changed definition.')
             seen.add(candidate)
             variants.append((name, candidate))
+        for src in (source, *(cand for _, cand in variants)):  # (before the hold: a refused batch claims nothing)
+            definition(engine, fn, src)
+            if _CHEAT.search(_strip_comments(src)):
+                raise NetworkError('Inline assembly and binary includes are not allowed.')
         _claim(engine, agent, fn)
         if (over := _hold(net, agent, fn, function, slug)):
             return over

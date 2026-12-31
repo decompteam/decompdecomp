@@ -294,6 +294,7 @@ def test_the_project_can_choose_which_functions_helpers_take_first(gui):
     folded = html[html.index('id="claimOrderExceptions"'):]
     folded = folded[:folded.index("</details>")]
     assert "starred function" in folded and "gave back lately" in folded
+    assert "twins come first among the untried ones" in folded and "said no C makes it" in folded  # (#425)
     assert any("read-only" in note for note in order["notes"])
 
 

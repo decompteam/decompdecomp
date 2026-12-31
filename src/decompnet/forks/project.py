@@ -160,6 +160,49 @@ def replace_file(src: Path, dst: Path) -> None:
             time.sleep(wait)
 
 
+# A project's source can be in another encoding (Shift-JIS comments, in many games' own). Each byte that isn't UTF-8 is a
+# character of its own in the app, from a private range no source uses, and is written back as that byte. Read as
+# "\ufffd" it was lost: an edit to one function damaged the comments of the whole file. Python's surrogateescape alone
+# won't do, as SQLite, a hash or an API request refuses its characters.
+_BYTE_TO_CHAR = {0xDC00 + byte: 0x10DC00 + byte for byte in range(0x80, 0x100)}
+_CHAR_TO_BYTE = {char: byte for byte, char in _BYTE_TO_CHAR.items()}
+
+
+def source_text(data: bytes) -> str:
+    """A source file's bytes as text, its line ends as "\\n" (`source_bytes`, with the file's own, gives them back)."""
+    text = data.decode("utf-8", "surrogateescape").translate(_BYTE_TO_CHAR)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def newline_of(data: bytes) -> str:
+    """The line end most of a file's lines have; the system's for a file with no lines yet."""
+    crlf = data.count(b"\r\n")
+    lf = data.count(b"\n") - crlf
+    return os.linesep if not crlf and not lf else "\r\n" if crlf > lf else "\n"
+
+
+def source_bytes(text: str, newline: str | None = None) -> bytes:
+    """The bytes a source file with this text has, with these line ends (None: the system's, as text mode writes them)."""
+    return text.replace("\n", newline or os.linesep).translate(_CHAR_TO_BYTE).encode("utf-8", "surrogateescape")
+
+
+def read_source(path: Path) -> str:
+    return source_text(path.read_bytes())
+
+
+def source_lines(path: Path):
+    """The lines of `read_source`, read one at a time."""
+    with path.open(encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            yield line.translate(_BYTE_TO_CHAR)
+
+
+def write_source(path: Path, text: str) -> None:
+    """Write a source file with the line ends it has: with the system's, an edit of one line on Windows changed every
+    line of a file that git keeps with "\\n"."""
+    path.write_bytes(source_bytes(text, newline_of(path.read_bytes() if path.exists() else b"")))
+
+
 def write_whole(path: Path, text: str, *, newline: str | None = None) -> None:
     """Write a file whole or not at all, by moving a new one over it: a reader in another thread sees the old text or
     the new, never half. Windows refuses the move while a reader has the file open, so it's tried again for a moment."""
@@ -627,7 +670,7 @@ class ForkProject:
                     if new is None:
                         saved.unlink()
                     else:
-                        os.replace(new, saved)
+                        replace_file(new, saved)
             except BaseException:
                 for saved, new, old in changes[:done]:
                     if old is None:
@@ -1383,16 +1426,18 @@ class ForkProject:
         except OSError:
             return []
 
-    def build_all(self, log=lambda *_: None, failed: list[str] | None = None) -> tuple[bool, str]:
+    def build_all(self, log=lambda *_: None, failed: list[str] | None = None,
+                  stopped: list[bool] | None = None) -> tuple[bool, str]:
         """Build every object, going on past sources that don't compile yet (work in progress); `failed`
-        collects the ones that didn't."""
+        collects the ones that didn't, and `stopped` is as in run."""
         cfg = self.objdiff_config()
         make = cfg.get("custom_make") or "make"
         if (make == "ninja" or Path(make).name.startswith("ninja")) and self._all_source():
             # -k 0: keep going past work in progress that doesn't compile yet
             return self.run([_tool(make) or make, *cfg.get("custom_args", []), "-k", "0", "all_source"], log=log,
-                            failed=failed)
-        return self.run(keep_going([_tool(make) or make, *cfg.get("custom_args", [])]), log=log, failed=failed)
+                            failed=failed, stopped=stopped)
+        return self.run(keep_going([_tool(make) or make, *cfg.get("custom_args", [])]), log=log, failed=failed,
+                        stopped=stopped)
 
     def report(self) -> dict:
         """The progress report, saved in the project whichever folder it measures: the app reads the last one there."""

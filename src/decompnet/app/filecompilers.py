@@ -356,7 +356,8 @@ class FileCompilers:
     def propose(self, slug: str, suggestion: dict, compiler: str, spans: list[list[int]], origin: str | None) -> str:
         """Test a suggested compiler for files on their neighbours before it applies."""
         check = {"id": 0, "suggestion": suggestion["id"], "toolchain": compiler, "origin": origin, "spans": spans,
-                 "status": "checking", "evidence": {}, "tasks": [], "range": None, "t": time.time()}
+                 "status": "checking", "evidence": {}, "tasks": [], "starred": {}, "given_up": [], "range": None,
+                 "t": time.time()}
         found: list[dict] = []
 
         def add(cfg):
@@ -440,8 +441,9 @@ class FileCompilers:
             try:
                 with self._lock:
                     for c in checks:
-                        try:
-                            self._weigh(slug, copy.deepcopy(c))
+                        try:  # (as it's stored now: the run this one waited for may have moved it on)
+                            if (now := self._stored(slug, c["id"])) is not None:
+                                self._weigh(slug, now)
                         except Exception:  # noqa: BLE001  #260: a check that failed waits, it doesn't say "checking"
                             log.exception("file range check #%s failed", c["id"])
                             try:
@@ -506,6 +508,8 @@ class FileCompilers:
             source = files[k][2]
             if evidence.get(source) not in ("confirmed", "refuted"):
                 evidence[source] = self.verdict(slug, source, c["toolchain"])
+            if evidence[source] == "unknown" and source in c.get("given_up", ()):
+                return "neutral"  # an agent gave up on its task: no evidence either way, the walk goes past it
             return evidence[source]
 
         seen = {files[o][2]}  # (a file with code in several places is one neighbour, and never the origin's own)
@@ -558,19 +562,29 @@ class FileCompilers:
                 if choices:
                     _, _, nxt, open_in, fn = min(choices, key=lambda x: (x[0], x[4]["n_insns"], x[1]))
             source = source_of[nxt.vram]
-            if nxt.vram in c["tasks"]:
-                said = (f"waiting: {fn['name']} in {source} is next (first in line for an agent)" if fn is not None else
-                        "waiting: an agent has the next file's task; its answer moves the check on")
-                return self._wait(slug, c, said)  # (its answer moves it on)
-            if len(c["tasks"]) < MAX_TASKS and fn is not None:
-                c["tasks"] = c["tasks"] + [nxt.vram]
+            given = nxt.vram in c["tasks"]
+            if given:
+                starred = self._starred(slug, c)
+                name = starred.pop(source, None)
+                if any(f["name"] == name for f in open_in):
+                    return self._wait(slug, c, f"waiting: {name} in {source} is next (first in line for an agent)")
+                # its function was set aside or is gone, so no agent will answer: another of the file's, or past it
+                self._unstar(slug, [name])
+                c["starred"] = starred
+                if fn is None:
+                    c["given_up"] = [*c.get("given_up", ()), source]
+                    return self._weigh(slug, c)
+            if fn is not None and (given or len(c["tasks"]) < MAX_TASKS):
+                if not given:
+                    c["tasks"] = c["tasks"] + [nxt.vram]
+                c["starred"] = {**self._starred(slug, c), source: fn["name"]}
                 self.net.set_priority(slug, fn["name"], True)
                 self.net.add_note(self.net.local_agent("autopilot")[0], slug, self.task_text(c, fn["name"], source),
                                   fn["name"])
                 return self._wait(slug, c, f"waiting: {fn['name']} in {source} is next (first in line for an agent)")
             if open_in and fn is None:
-                return self._wait(slug, c, f"waiting: {source}'s open functions are too large or unsized to star for a "
-                                           "check; the user decides, or an agent's try_compiler does")
+                return self._wait(slug, c, f"waiting: {source}'s open functions are too small, too large or unsized to "
+                                           "star for a check; the user decides, or an agent's try_compiler does")
         c["status"] = "waiting"
         self._save(slug, c, "waiting: no neighbouring file settled it yet; the user decides, or an agent's "
                             "try_compiler does")
@@ -607,26 +621,42 @@ class FileCompilers:
                                       "files around it need their own compilers. Look for C that matches with this "
                                       "file's compiler.", fn["name"])
             self._save(slug, c, text, "dismissed")
-        for vram in c["tasks"]:
-            source = next((s for s0, _, s, _ in self._files(slug) if s0 == vram), None)
-            for f in self._rows_by_file(proj).get(source, ()):
-                self.net.set_priority(slug, f["name"], False)
+        self._unstar(slug, self._starred(slug, c).values())  # its tasks are done: out of the line
         with self.net.store.tx() as db:
             self.net._event(db, proj["id"], None, "compiler", f"range check #{c['id']} ({compiler}): {text}")
+
+    def _starred(self, slug: str, c: dict) -> dict[str, str]:
+        """The function a check starred in each file it gave to agents. A check saved before it kept them (#425) finds
+        them by the note it left on each (task_text), so stars the user set in those files stay."""
+        if "starred" in c:
+            return dict(c["starred"])
+        proj = self.net.project_row(slug)
+        noted = {r["function_id"] for r in self.net.store.all(
+            "SELECT function_id FROM notes WHERE project_id=? AND text LIKE ?", proj["id"], f"Range check #{c['id']}: is %")}
+        return {source: f["name"] for source, rows in self._rows_by_file(proj).items() for f in rows if f["id"] in noted}
+
+    def _unstar(self, slug: str, names) -> None:
+        """Take functions out of the line (by name: one that is gone from the project has no row to look up)."""
+        names = set(names)
+        if names & set(self.net.cfg(self.net.project_row(slug)).get("priority", [])):
+            self.net._update_cfg(slug, lambda cfg: cfg.__setitem__(
+                "priority", [n for n in cfg["priority"] if n not in names]))
 
     def _wait(self, slug: str, c: dict, said: str) -> None:
         """Save a check waiting, so the panel doesn't read it as work still running (#260)."""
         c["status"] = "waiting"
         self._save(slug, c, said)
 
+    def _stored(self, slug: str, cid: int) -> dict | None:
+        """A copy of an open check as it's saved now, None when it's settled or gone."""
+        return next((copy.deepcopy(c) for c in self.net.cfg(self.net.project_row(slug)).get("file_checks") or []
+                     if c["id"] == cid and c["status"] in OPEN), None)
+
     def _wait_stored(self, slug: str, cid: int, said: str) -> None:
         """A weigh that failed waits with its reason, on the check as it is stored now: evidence an agent's tried()
         added while this run waited for the lock stays (#260 review)."""
-        stored = next((old for old in (self.net.cfg(self.net.project_row(slug)).get("file_checks") or [])
-                       if old["id"] == cid), None)
-        if stored is None or stored["status"] not in OPEN:
+        if (stored := self._stored(slug, cid)) is None:
             return
-        stored = copy.deepcopy(stored)
         stored["status"] = "waiting"
         self._save(slug, stored, said)
 
@@ -636,6 +666,14 @@ class FileCompilers:
         def change(cfg):
             for i, old in enumerate(cfg.get("file_checks", [])):
                 if old["id"] == c["id"]:
+                    # what agents said while this check was weighed stays: a file given up on (gave_up), a compiler
+                    # that was tried (tried)
+                    if left := [s for s in old.get("given_up", ()) if s not in c.get("given_up", ())]:
+                        c["given_up"] = [*c.get("given_up", ()), *left]
+                        if "starred" in c:
+                            c["starred"] = {s: task for s, task in c["starred"].items() if s not in left}
+                    c["evidence"].update({s: v for s, v in old["evidence"].items() if v in ("confirmed", "refuted")
+                                          and c["evidence"].get(s) not in ("confirmed", "refuted")})
                     cfg["file_checks"][i] = c
             for s in cfg.get("suggestions", []):
                 if s["id"] == c["suggestion"]:
@@ -645,6 +683,32 @@ class FileCompilers:
                     if resolve and s["status"] == "open":
                         s["status"] = resolve
         self.net._update_cfg(slug, change)
+
+    def gave_up(self, slug: str, name: str) -> None:
+        """An agent released a check's task: inconclusive (failing says nothing about the compiler), so the next file
+        is tried. Without this the star stayed, and helpers passed one function round for as long as they ran (#425)."""
+        for c in self.net.cfg(self.net.project_row(slug)).get("file_checks") or []:
+            if c["status"] not in OPEN:
+                continue
+            starred = self._starred(slug, c)
+            sources = [source for source, task in starred.items() if task == name]
+            if sources:
+                self._unstar(slug, [name])  # not the next agent's first task again
+
+                def change(cfg, cid=c["id"], starred=starred, sources=sources):
+                    """On the check as it is now, not as read above: a run that weighs it may have saved it since."""
+                    now = next((x for x in cfg["file_checks"] if x["id"] == cid and x["status"] in OPEN), None)
+                    if now is None:
+                        return
+                    now["starred"] = {s: task for s, task in now.get("starred", starred).items() if task != name}
+                    now["given_up"] = [*now.get("given_up", ()), *(s for s in sources if s not in now.get("given_up", ()))]
+                    now["status"] = "checking"
+                    now["said"] = f"{name}: the agent gave up (inconclusive); the next file"
+                    for s in cfg.get("suggestions", []):
+                        if s["id"] == now["suggestion"]:
+                            s["check"] = f"range check #{cid}: {now['said']}"
+                self.net._update_cfg(slug, change)
+                self.recheck(slug, c["id"])
 
     def tried(self, slug: str, source: str, compiler: str) -> None:
         """try_compiler switched a file (a function of it matches only with `compiler`): evidence for the checks

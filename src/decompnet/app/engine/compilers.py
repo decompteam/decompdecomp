@@ -703,7 +703,7 @@ class CompilerMixin:
             self.rangechecks.tried(proj, fn, tc, flag_list, source, True)
             return (f"{what}: MATCHES the game byte for byte. Suggest it: suggest(compiler=\"{tc}\", flags=\"{' '.join(flag_list)}\", "
                     f"function=\"{fn['name']}\", ranges=<the address range it built>, source=<this C>)")
-        return f"{what}: score {d.score} ({d.percent:.1f}%), not a match\n{d.render(context=1, max_rows=40)}"
+        return f"{what}: score {d.score} ({d.percent:.1f}%), not a match\n{d.render(context=1, max_rows=40, more_hint=False)}"
 
     def flag_variants(self, toolchain: str, base: list[str], more: tuple[str, ...] = ()) -> list[list[str]]:
         """The flags worth trying for a function on this compiler: its optimisation levels, small data on and off

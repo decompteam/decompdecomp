@@ -121,6 +121,40 @@ def test_a_permuter_variant_is_scored_again_when_progress_changed_while_it_compi
     assert len(compiles) == 2 and net._function("f", "game")["best_score"] == 40
 
 
+@pytest.mark.parametrize("pulled", ["a match", "another compiler"])
+def test_a_permuter_variant_is_judged_by_what_was_pulled_between_two_variants(tmp_path, monkeypatch, pulled):
+    """The turn kept its first project and function: its match replaced a contributor's, or was the old compiler's."""
+    net, _ = _rom_project(tmp_path)
+    net.progress.sync("game", force=True)
+    agent, _ = net.local_agent("permuter")
+    proj, fn = net.project_row("game"), net._function("f", "game")  # as the turn read them at its start
+    config = json.loads(proj["config"])
+    config["compiler"]["toolchain"] = "gcc-2.8.1"
+    with net.store.tx() as db:
+        if pulled == "a match":
+            db.execute("UPDATE functions SET status='matched', matched_source='theirs' WHERE name='f'")
+        else:
+            db.execute("UPDATE projects SET config=? WHERE slug='game'", (json.dumps(config),))
+    net.progress.revisions["game"] = net.progress.revisions.get("game", 0) + 1
+    monkeypatch.setattr(net.progress, "sync", lambda *a, **k: False)
+    monkeypatch.setattr(net, "on_match", lambda *_: None)
+
+    def compiled(project, *_):  # only the old compiler's object matches
+        old = json.loads(project["config"])["compiler"]["toolchain"] != "gcc-2.8.1"
+        return SimpleNamespace(ok=True, obj=DiffResult(0 if old else 40, 1000, [], old), log="")
+
+    monkeypatch.setattr(net, "_compile", compiled)
+    monkeypatch.setattr(net, "_evaluate", lambda _fn, _proj, obj: (obj, None, []))
+    monkeypatch.setattr(net, "_target_obj", lambda *_: object())
+    monkeypatch.setattr("decompnet.scoring.diff", lambda _, candidate: candidate)
+    score = net.permuter._score(agent, proj, fn, "ours", 100, None)
+    now = net._function("f", "game")
+    if pulled == "a match":
+        assert score is None and now["matched_source"] == "theirs"
+    else:
+        assert score == 40 and now["status"] == "open" and now["best_score"] == 40
+
+
 def test_rom_permuter_score_skips_progress_judging_on_discarded_variants(tmp_path, monkeypatch):
     net, _ = _rom_project(tmp_path)
     net.progress.sync("game", force=True)
@@ -268,7 +302,7 @@ def _compile_rig(tmp_path, monkeypatch):
             percent = 80
         return SimpleNamespace(match_percent=percent, matched=percent == 100,
                                unit_scores={"work": percent, "neighbor": 100}, literals=[],
-                               rows=[], render=lambda: "synthetic diff")
+                               rows=[], render=lambda **_: "synthetic diff")
 
     def attempt(agent, slug, name, source):
         state.placements.append(source)
@@ -316,6 +350,7 @@ def test_try_recipes_restores_on_unexpected_error_and_rejects_inline_asm_without
     with pytest.raises(NetworkError, match="Inline assembly"):
         compile_tools.try_recipes(rig.net, rig.agent, "test", "work", rev, asm_batch)
     assert rig.state.builds == 0 and rig.path.read_bytes() == before
+    assert rig.net.store.one("SELECT COUNT(*) n FROM claims")["n"] == 0  # (it was claimed, for nothing)
 
     # Baseline build failure does no restore build and leaves source untouched.
     rig.state.fail_baseline = True

@@ -400,17 +400,20 @@ class Permuter:
             return None
         if d.score < best:
             # Only an improving variant writes to the database: skip judging()'s two forced folder walks on
-            # discarded variants. If progress changed since the compile started, or syncing on entry to judging()
-            # pulls an earlier edit, re-compile and re-score this one variant against the updated project inside
-            # judging() instead of dropping a valid improvement.
+            # discarded variants. The turn's project and function are from its start, so both are read again: a pull
+            # may have matched the function or changed its compiler since. If the compiler or progress changed,
+            # re-compile and re-score this one variant against the updated project inside judging() instead of
+            # dropping a valid improvement.
             with self.net.progress.judging(slug):
-                if not self.net.progress.applying and self.net.progress.revisions.get(slug, 0) != revision:
-                    proj = self.net.project_row(slug)
-                    fn = self.net.store.one("SELECT * FROM functions WHERE id=?", fn["id"])
-                    if fn is None or fn["status"] != "open":
-                        return None
-                    if fn["best_score"] is not None:
-                        best = min(best, fn["best_score"])
+                config = proj["config"]
+                proj = self.net.project_row(slug)
+                fn = self.net.store.one("SELECT * FROM functions WHERE id=?", fn["id"])
+                if fn is None or fn["status"] != "open":
+                    return None
+                if fn["best_score"] is not None:
+                    best = min(best, fn["best_score"])
+                if not self.net.progress.applying and (self.net.progress.revisions.get(slug, 0) != revision
+                                                       or proj["config"] != config):
                     d, ctx_version = self._compile_rom(proj, fn, source)
                     if d is None:
                         return None

@@ -34,6 +34,7 @@ class RoomMixin:
             db.execute("UPDATE projects SET config=? WHERE id=?", (json.dumps(cfg), proj["id"]))
         link = Link(self, slug, info["url"], info["room"], info["token"], info["member"], client=client, sync=sync)
         self.links[slug] = link
+        self.unlinked.discard(slug)
         if start:
             link.run()
         return link
@@ -42,12 +43,28 @@ class RoomMixin:
         for p in self.store.all("SELECT slug, config FROM projects"):
             info = json.loads(p["config"]).get("link")
             if info and p["slug"] not in self.links:
-                try:
-                    self.link_project(p["slug"], info, sync=False)
-                except Exception:  # (a locked database, say) the rooms after it still link
-                    logging.getLogger("decompdecomp").exception("could not reconnect %s to its room", p["slug"])
+                self.unlinked.add(p["slug"])
+                self.restore_link(p["slug"], info)
+
+    def restore_link(self, slug: str, info: dict | None = None) -> bool:
+        """Link a joined project that isn't linked yet since the app started; whether nothing is left to do. One that
+        fails (a locked database, say) is logged, leaves the other rooms alone and is tried again before a helper's
+        next session (agents.Manager._room_away): unlinked, helpers there claimed functions without asking the host.
+        Only the database is read and written here; the link's own thread asks the host."""
+        with self._relinking:  # (several helpers at once: one link)
+            if slug not in self.unlinked:
+                return True
+            try:
+                self.link_project(slug, info or json.loads(self._project(slug, sync=False)["config"])["link"], sync=False)
+            except Exception:
+                if info is not None:  # (at the start; not again at every try)
+                    logging.getLogger("decompdecomp").exception("could not reconnect %s to its room", slug)
+                return False
+            return True
 
     def unlink(self, slug: str) -> None:
+        with self._relinking:
+            self.unlinked.discard(slug)  # (left: never linked again)
         link = self.links.pop(slug, None)
         if link is not None:
             link.stop()

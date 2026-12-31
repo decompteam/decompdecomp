@@ -59,7 +59,15 @@ from decompnet.hostenv import NO_WINDOW
 
 from ... import kits, toolchains, wine
 from ...arch import x86 as x86_arch
-from ...forks.project import FORBIDDEN_PARTS, NOT_SEARCHED, ForkError, ForkProject, mark_ninja_stale, write_whole
+from ...forks.project import (
+    FORBIDDEN_PARTS,
+    NOT_SEARCHED,
+    ForkError,
+    ForkProject,
+    mark_ninja_stale,
+    write_source,
+    write_whole,
+)
 from ...kits.visualcpp import VC14_BUILDS, VISUAL_STUDIO, product_name, rich_version
 from .. import compiler_name
 from . import debuginfo
@@ -2786,7 +2794,7 @@ def split_unit(root: Path, version: str, source: str, at: str, new: str, keep: s
         units[u] = fns[:k] if u == unit else fns
         if u == unit:
             units[m.group(1)] = fns[k:]
-    path.write_text(json.dumps({**info, "units": units}, indent=1), encoding="utf-8")
+    write_source(path, json.dumps({**info, "units": units}, indent=1))
     saved = {path: text}
     compilers = compilers_file(root, version)
     if source in (own := file_compilers(root, version)):

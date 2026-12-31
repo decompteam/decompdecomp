@@ -96,6 +96,8 @@ def register(app: App) -> None:
         else:
             local = collab_server()
             code = room.open_invite(keep=keep, mode="tunnel")
+            if share["tunnel"] is not None and share["tunnel"].port != local:
+                share["tunnel"].stop()  # it leads to a room server that crashed; the new one has another port
             if share["tunnel"] is None or share["tunnel"].proc is None or share["tunnel"].proc.poll() is not None:
                 log("opening a private tunnel to this computer (Cloudflare quick tunnel, no account needed)")
                 share["tunnel"] = collab.Tunnel(local)

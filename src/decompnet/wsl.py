@@ -34,6 +34,9 @@ _shm_lock = threading.RLock()
 _shm_probed = False
 _shm_path: str | None = None
 _shm_gen = 0
+_shm_looked = 0.0  # when the share was last found missing
+_LOOK_AGAIN = 300  # seconds; a look can take a while (a dead share answers late) and every WSL compile waits for it
+SETUP_FAILED = 125  # run()'s script couldn't copy or enter a folder: WSL's trouble, not the command's (as env's own 125)
 
 
 @functools.cache
@@ -169,13 +172,15 @@ def shm() -> str | None:
     TEMP, and a copy of it in WSL's /tmp, on WSL's virtual disk: both on the SSD, for every compile.
 
     Returns None when neither \\\\wsl.localhost\\ nor \\\\wsl$\\ is reachable from Windows so compile_source can stage
-    into WSL's /dev/shm through wsl.run instead."""
-    global _shm_probed, _shm_path, _shm_gen
+    into WSL's /dev/shm through wsl.run instead. A None is looked at again after a few minutes: WSL may only have been
+    slow to start (#504)."""
+    global _shm_probed, _shm_path, _shm_gen, _shm_looked
     with _shm_lock:
-        if not _shm_probed:
+        if not _shm_probed or (_shm_path is None and time.monotonic() - _shm_looked >= _LOOK_AGAIN):
             _shm_path = _probe_shm()
             _shm_probed = True
             _shm_gen += 1
+            _shm_looked = time.monotonic()
         return _shm_path
 
 
@@ -191,12 +196,13 @@ def refresh_shm(seen_gen: int) -> str | None:
 
 
 def disable_shm(seen_gen: int) -> None:
-    """Stop trying the Windows UNC path after a fresh wake still couldn't create a work folder there."""
-    global _shm_path, _shm_gen
+    """Leave the Windows UNC path alone for a while after a fresh wake still couldn't create a work folder there."""
+    global _shm_path, _shm_gen, _shm_looked
     with _shm_lock:
         if _shm_probed and _shm_gen == seen_gen:
             _shm_path = None
             _shm_gen += 1
+            _shm_looked = time.monotonic()
 
 
 def _clear_shm_cache() -> None:
@@ -256,46 +262,54 @@ def run(argv: list[str], cwd: Path, timeout: float, *, outputs: list[str] | None
 
     With `outputs`, it runs in `stage` (a new folder in WSL's /dev/shm by default) instead: `inputs` (paths relative to
     `cwd`, all of it by default) are copied in first and `outputs` copied back after. The old 32-bit compilers need that:
-    a Windows drive's file IDs don't fit in their inode numbers, so every file they look up there fails with "Value too large for defined data type"."""
+    a Windows drive's file IDs don't fit in their inode numbers, so every file they look up there fails with "Value too large for defined data type".
+
+    A return code of SETUP_FAILED is the script's own: a folder it couldn't enter, or a copy that failed."""
     q, here = shlex.quote, path(cwd)
     if outputs is None:
-        body = f"cd {q(here)} || exit 1\nexec {shlex.join(argv)}\n"
+        body = f"cd {q(here)} || exit {SETUP_FAILED}\nexec {shlex.join(argv)}\n"
     else:
         stage = stage or stage_dir()
-        lines = [f"rm -rf {q(stage)} && mkdir -p {q(stage)} || exit 1", f"trap {q('rm -rf ' + q(stage))} EXIT"]
+        lines = [f"rm -rf {q(stage)} && mkdir -p {q(stage)} || exit {SETUP_FAILED}", f"trap {q('rm -rf ' + q(stage))} EXIT"]
         for i in inputs if inputs is not None else ["."]:
             into = posixpath.join(stage, posixpath.dirname(i))
-            lines.append(f"mkdir -p {q(into)} && cp -R {q(posixpath.join(here, i))} {q(into + '/')} || exit 1")
-        lines += [f"mkdir -p {q(posixpath.join(stage, posixpath.dirname(o)))} || exit 1" for o in outputs]
-        lines += [f"cd {q(stage)} || exit 1", shlex.join(argv), "rc=$?"]
-        lines += [f"[ ! -e {q(o)} ] || cp {q(o)} {q(posixpath.join(here, o))} || rc=1" for o in outputs]
+            lines.append(f"mkdir -p {q(into)} && cp -R {q(posixpath.join(here, i))} {q(into + '/')} || exit {SETUP_FAILED}")
+        lines += [f"mkdir -p {q(posixpath.join(stage, posixpath.dirname(o)))} || exit {SETUP_FAILED}" for o in outputs]
+        lines += [f"cd {q(stage)} || exit {SETUP_FAILED}", shlex.join(argv), "rc=$?"]
+        lines += [f"[ ! -e {q(o)} ] || cp {q(o)} {q(posixpath.join(here, o))} || rc={SETUP_FAILED}" for o in outputs]
         body = "\n".join([*lines, 'exit "$rc"', ""])
     fd, script = tempfile.mkstemp(prefix="decomp-wsl-", suffix=".sh", dir=cwd if outputs is None else None)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(body.encode())  # LF line ends, whatever the platform
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        if check_cancel is None:
+        if check_cancel is None and outputs is None:
             res = subprocess.run([exe() or "wsl", "-e", "sh", path(script)], capture_output=True, timeout=timeout,
                                  stdin=subprocess.DEVNULL, creationflags=flags)
         else:
-            res = _cancellable_script(script, timeout, flags, check_cancel)
+            # a copy in WSL's memory goes this way without a check too: one stopped at its time limit must not stay there
+            res = _cancellable_script(script, timeout, flags, check_cancel or (lambda: None), stage)
     finally:
         os.unlink(script)
     return subprocess.CompletedProcess(res.args, res.returncode, _text(res.stdout), _text(res.stderr))
 
 
-def _cancellable_script(script: str, timeout: float, flags: int, check) -> subprocess.CompletedProcess:
-    """Stop the Linux process group too: killing wsl.exe alone can leave its compiler running."""
+def _cancellable_script(script: str, timeout: float, flags: int, check,
+                        stage: str | None = None) -> subprocess.CompletedProcess:
+    """Stop the Linux process group too: killing wsl.exe alone can leave its compiler running. `stage` is removed from
+    out here, as a script that's killed doesn't run its own trap."""
     from .hostenv import stop_process_tree
 
     marker = Path(script + ".cancel")
     # The watcher lives outside the command's session, so cancellation kills its children as well.
+    clean = f"rm -rf {shlex.quote(stage)}\n" if stage else ""
     wrapper = (f"setsid sh {shlex.quote(path(script))} &\nchild=$!\n"
                f"(while kill -0 \"$child\" 2>/dev/null; do\n"
                f"  if [ -e {shlex.quote(path(marker))} ]; then /bin/kill -KILL -- -\"$child\" 2>/dev/null && exit; fi\n"
-               "  sleep 0.1\ndone) &\nwatcher=$!\n"
-               "wait \"$child\"\nrc=$?\nkill \"$watcher\" 2>/dev/null\nwait \"$watcher\" 2>/dev/null\nexit \"$rc\"\n")
+               # (its `sleep` outlives it: with the command's output open, each run ended up to 0.1 s late)
+               "  sleep 0.1\ndone) >/dev/null 2>&1 &\nwatcher=$!\n"
+               "wait \"$child\"\nrc=$?\nkill \"$watcher\" 2>/dev/null\nwait \"$watcher\" 2>/dev/null\n"
+               f"{clean}exit \"$rc\"\n")
     check()
     proc = subprocess.Popen([exe() or "wsl", "-e", "sh", "-c", wrapper], stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, creationflags=flags)

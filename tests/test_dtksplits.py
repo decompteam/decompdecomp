@@ -560,12 +560,12 @@ def test_forkengine_split_file_supports_renamed_text_sections(tmp_path):
     )
     (tmp_path / "configure.py").write_text(
         'config.libs = [\n    {\n        "lib": "main",\n        "objects": [\n'
-        '            Object(NonMatching, "auto/text_80005E40.c"),\n        ],\n    },\n]\n',
-        encoding="utf-8",
+        '            Object(NonMatching, "auto/text_80005E40.c"),\n        ],\n    },\n]\n# caf\xe9\n',
+        encoding="latin-1",  # (neither file is UTF-8, and both keep their bytes)
     )
     src_old = tmp_path / "src" / "auto" / "text_80005E40.c"
     src_old.parent.mkdir(parents=True)
-    src_old.write_text("void fn_80005E40(void) {}\n\nvoid fn_80005E60(void) {}\n", encoding="utf-8")
+    src_old.write_text("void fn_80005E40(void) {} // \xe9\n\nvoid fn_80005E60(void) {} // \xe8\n", encoding="latin-1")
 
     rows = [
         {"id": 1, "name": "fn_80005E40", "meta": json.dumps({"symbol": "fn_80005E40"})},
@@ -604,9 +604,10 @@ def test_forkengine_split_file_supports_renamed_text_sections(tmp_path):
     splits_text = (cfg_dir / "splits.txt").read_text(encoding="utf-8")
     assert "auto/text_80005E40.c:\n\t.text3      start:0x80005E40 end:0x80005E60" in splits_text
     assert "auto/text_80005E60.c:\n\t.text3      start:0x80005E60 end:0x80005E80" in splits_text
-    assert "fn_80005E60" in (tmp_path / "src" / "auto" / "text_80005E60.c").read_text(encoding="utf-8")
-    assert "fn_80005E60" not in src_old.read_text(encoding="utf-8")
-    assert 'Object(NonMatching, "auto/text_80005E60.c")' in (tmp_path / "configure.py").read_text(encoding="utf-8")
+    assert b"fn_80005E60(void) {} // \xe8" in (tmp_path / "src" / "auto" / "text_80005E60.c").read_bytes()
+    assert "fn_80005E60" not in src_old.read_text(encoding="latin-1") and b"\xe9" in src_old.read_bytes()
+    configure = (tmp_path / "configure.py").read_text(encoding="latin-1")
+    assert 'Object(NonMatching, "auto/text_80005E60.c")' in configure and configure.endswith("# caf\xe9\n")
 
 
 def _section_flags(root) -> dict[str, list[str]]:

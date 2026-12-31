@@ -158,7 +158,7 @@ class NintendoDS(Console):
         """ds-decomp's symbols.txt: the line `old kind:...` becomes `new kind:...` (the delinked objects take it)."""
         import re
 
-        from ...forks.project import ForkError
+        from ...forks.project import ForkError, write_source
 
         saved = {}
         for path in sorted((fp.root / "config" / version).rglob("symbols.txt")):
@@ -168,7 +168,7 @@ class NintendoDS(Console):
             changed = re.sub(rf"^{re.escape(old)}(?= kind:)", new, text, flags=re.M)
             if changed != text:
                 saved[path] = text
-                path.write_text(changed, encoding="utf-8")
+                write_source(path, changed)
         if not saved:
             raise ForkError(f"{old} isn't one of the game's symbols")
         return saved
@@ -179,7 +179,7 @@ class NintendoDS(Console):
         (file_compilers.json)."""
         import re
 
-        from ...forks.project import ForkError
+        from ...forks.project import ForkError, write_source
         from . import recover, scratch
 
         where = [int(s.group(4), 16) for p in (fp.root / "config" / version).rglob("symbols.txt")
@@ -200,7 +200,7 @@ class NintendoDS(Console):
             block = m.group(0).rstrip("\n").replace(t.group(0), f"{t.group(1)}{t.group(2)} end:{at_addr:#010x}", 1)
             new_block = f"{new}:\n    .text start:{at_addr:#010x} end:{t.group(3)}"
             saved[path] = text
-            path.write_text(text[:m.start()] + block + "\n\n" + new_block + "\n" + text[m.end():], encoding="utf-8")
+            write_source(path, text[:m.start()] + block + "\n\n" + new_block + "\n" + text[m.end():])
             break
         else:
             raise ForkError(f"{source} isn't one of the project's source files")
@@ -209,7 +209,7 @@ class NintendoDS(Console):
             saved[compilers] = compilers.read_text(encoding="utf-8")
             own = json.loads(saved[compilers])
             if source in own:
-                compilers.write_text(json.dumps({**own, new: own[source]}, indent=2) + "\n", encoding="utf-8")
+                write_source(compilers, json.dumps({**own, new: own[source]}, indent=2) + "\n")
         return saved
 
     def join_functions(self, fp, first: str, last: str, keep: set[str], log=print) -> str:

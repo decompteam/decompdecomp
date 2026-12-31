@@ -592,7 +592,7 @@ class WindowsPC(Console):
         given before) gets the name `new`."""
         import json
 
-        from ...forks.project import ForkError
+        from ...forks.project import ForkError, write_source
 
         path = fp.root / "config" / version / "functions.json"
         text = path.read_text(encoding="utf-8")
@@ -607,7 +607,7 @@ class WindowsPC(Console):
         if new in names.values() or _address_key(new):
             raise ForkError(f"{new} names another of the game's symbols already: pick another name")
         names[key] = new
-        path.write_text(json.dumps({**info, "names": dict(sorted(names.items()))}, indent=1), encoding="utf-8")
+        write_source(path, json.dumps({**info, "names": dict(sorted(names.items()))}, indent=1))
         return {path: text}
 
     def real_names(self, fp, version: str) -> dict[str, str]:

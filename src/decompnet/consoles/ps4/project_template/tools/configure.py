@@ -15,6 +15,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 try:
@@ -49,12 +50,24 @@ PYTHON = str(_W.with_name("python.exe")) if _W.name.lower() == "pythonw.exe" and
 PY = q([PYTHON]).replace("$", "$$")
 
 
+def replace_file(src, dst) -> None:
+    """os.replace, tried again for a moment: Windows refuses it while a virus scanner or a reader has `dst` open, and
+    a configure step that failed on that stopped the whole build. (The app's own is forks/project.py's: these tools
+    also run without the app.)"""
+    for wait in (0.05, 0.2, 0.5, 1.0):
+        try:
+            return os.replace(src, dst)
+        except PermissionError:  # (Python's for WinError 5 and 32)
+            time.sleep(wait)
+    os.replace(src, dst)
+
+
 def write_atomic(path: Path, text: str) -> None:
     """Write beside the target and rename: parallel builds each run configure, and a file written in place gets
     interleaved into a corrupt one (ninja then refuses the whole project)."""
     tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    replace_file(tmp, path)
 
 
 def files(top: str, suffixes: tuple[str, ...]) -> list[Path]:

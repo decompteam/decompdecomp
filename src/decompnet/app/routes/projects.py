@@ -70,7 +70,7 @@ def register(app: App) -> None:
         return out
 
     profile_jobs = {}
-    compiler_jobs: dict[str, str] = {}
+    compiler_jobs: dict[str, tuple[str, str]] = {}  # slug -> (its whole-game switch's job, the compiler)
 
     def p_compiler_default_test(slug, request, data):
         from .. import compiler_default_test as trial
@@ -110,11 +110,14 @@ def register(app: App) -> None:
             tc = str(data.get("toolchain", ""))
             if not str(data.get("ranges") or "").strip():  # the whole game: one running switch per project
                 with jobs._lock:
-                    previous = compiler_jobs.get(slug)
-                    if previous and jobs.jobs.get(previous, {}).get("state") == "running":
+                    previous, switching_to = compiler_jobs.get(slug, ("", ""))
+                    if jobs.jobs.get(previous, {}).get("state") == "running":
+                        if switching_to != tc:  # (its answer would read as this compiler's)
+                            raise NetworkError(f"The game is being switched to {consoles.compiler_name(switching_to)}. "
+                                               "Wait until that ends, then choose the other compiler again.")
                         return {"job": previous}
                     jid = jobs.start("compiler", lambda log: net.forks.set_compiler_everywhere(slug, tc, log))
-                    compiler_jobs[slug] = jid
+                    compiler_jobs[slug] = (jid, tc)
                     return {"job": jid}
             said = net.forks.set_compiler_ranges(slug, parse_ranges(str(data["ranges"])), None if data.get("remove") else tc)
             return net.overview(slug) | {"said": said, "reopened": []}

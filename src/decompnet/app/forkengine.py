@@ -53,8 +53,15 @@ from ..forks.project import (
     ForkError,
     ForkProject,
     keep_going,
+    newline_of,
     project_macro,
+    read_source,
     replace_file,
+    source_bytes,
+    source_lines,
+    source_text,
+    write_source,
+    write_whole,
 )
 from ..hostenv import NO_WINDOW, shown_path
 from ..network import (
@@ -69,11 +76,12 @@ from ..network import (
     model_of,
     move_on_brief,
     set_aside,
+    source_shown,
     state_text,
     tried_brief,
 )
 from ..rom import RomError
-from ..scoring import percent_text
+from ..scoring import asm_page, percent_text
 from ..textedit import replace_once
 
 _REPO = re.compile(r"^(https://(github\.com|gitlab\.com|codeberg\.org|git\.[\w.-]+)/[\w.-]+/[\w.-]+?)(\.git)?/?$")
@@ -110,19 +118,23 @@ def _strip_comments(code: str) -> str:
     return _REGVAR.sub(" ", _LINKAGE_DECL.sub(" ", re.sub(r"//[^\n]*|/\*.*?\*/", " ", code, flags=re.S)))
 
 
-def _as_written(text: str) -> bytes:
-    return text.replace("\n", os.linesep).encode("utf-8")  # as text mode writes it
+def _bytes(path: Path) -> bytes:
+    """A file as it is, for an undo to put back (`_rewrite`): its text alone doesn't say which line ends it had."""
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return b""
 
 
-def _rewrite(path: Path, text: str) -> None:
-    """`path.write_text(text, encoding="utf-8")`, the same bytes, writing only from the first 4 KB block that differs.
+def _rewrite(path: Path, text: str | bytes) -> None:
+    """`write_source(path, text)`, the same bytes (or these bytes), writing only from the first 4 KB block that differs.
     A compile writes the agent's version of a unit's source and an undo writes the original back: a dtk unit can be
     a megabyte, and only the part from the changed function on is new. An unchanged file is only touched, so a build
     still sees it as new."""
-    data = _as_written(text)
     try:
         with open(path, "r+b") as f:
             old = f.read()
+            data = text if isinstance(text, bytes) else source_bytes(text, newline_of(old))
             if old == data:
                 os.utime(path)
                 return
@@ -133,14 +145,15 @@ def _rewrite(path: Path, text: str) -> None:
             f.write(data[at:])
             f.truncate()
     except FileNotFoundError:
-        path.write_bytes(data)
+        path.write_bytes(text if isinstance(text, bytes) else source_bytes(text))
 
 
 def _holds(path: Path, text: str) -> bool:
     """Whether the file is what `_rewrite(path, text)` left. Asked after a build: a write that didn't land and an editor
     that saved its own copy meanwhile were both judged, recorded and committed as the agent's code."""
     try:
-        return path.read_bytes() == _as_written(text)
+        data = path.read_bytes()
+        return data == source_bytes(text, newline_of(data))
     except OSError:
         return False
 
@@ -149,7 +162,7 @@ def _reads(path: Path, text: str) -> bool:
     """Whether the file still reads as `text`, as it did before a build of what was there. Not `_holds`: its line ends and
     bytes are the user's own until `_rewrite` writes it."""
     try:
-        return path.read_text(errors="replace", encoding="utf-8") == text
+        return read_source(path) == text
     except OSError:
         return not text
 
@@ -481,7 +494,7 @@ def _headers_defining(fp: ForkProject, rel: str, include_lines: list[str], names
             if not h.is_file():
                 continue
             try:
-                text = csource._blank(h.read_text(errors="replace", encoding="utf-8"))
+                text = csource._blank(read_source(h))
             except OSError:
                 break
             if any(re.search(rf"(?:struct|union|enum)\s+{re.escape(n)}\b|\}}\s*{re.escape(n)}\s*;|#\s*define\s+{re.escape(n)}\b|"
@@ -659,6 +672,14 @@ class ForkEngine:
             return None  # not set up yet: Setup says so
         with self._preflight_locks[proj["id"]]:
             self._preflighted.add(proj["id"])
+            half_switched, undone = None, False
+            if self._switch_copy(fp).is_file():
+                try:
+                    with self._tree(proj).exclusive():
+                        if undone := self._undo_switch(proj, fp):
+                            log(f"{slug}: put back the compilers an interrupted switch was changing")
+                except (OSError, ValueError, NetworkError) as e:  # (helpers would work against unchecked compilers)
+                    half_switched = f"a compiler switch was interrupted and couldn't be undone (starting a helper tries again): {e}"
             if fp.linkable() and self._link_trial_path(fp).is_file():
                 with self._tree(proj).exclusive(), self._build_locks[proj["id"]]:
                     if self._restore_link_trial(fp):
@@ -670,6 +691,10 @@ class ForkEngine:
                 why = fp.build_problem() or (None if ok else f"its setup failed: {_tail(tail, 4)}")
                 if why is None:
                     self.net.bump_generation(proj["id"])
+                    if undone:  # (its files' objects couldn't be built again before)
+                        with self._tree(proj).exclusive():
+                            self._build_all(proj, fp)
+            why = half_switched or why
             if self.get(slug)[2].get("build_problem") != why:
                 self.net._update_cfg(slug, lambda c: c.__setitem__("build_problem", why))
         return why
@@ -725,9 +750,9 @@ class ForkEngine:
                         unit.base.unlink(missing_ok=True)
             return fp.build_units(units)
 
-    def _build_all(self, proj, fp: ForkProject, failed: list[str] | None = None) -> tuple[bool, str]:
+    def _build_all(self, proj, fp: ForkProject, failed: list[str] | None = None, **more) -> tuple[bool, str]:
         with self._build_locks[proj["id"]]:
-            return fp.build_all(failed=failed)
+            return fp.build_all(failed=failed, **more)
 
     @contextmanager
     def trial_run(self, proj, unit_name: str):
@@ -1549,8 +1574,7 @@ class ForkEngine:
                     if status == "matched" and old["status"] != "matched":
                         if uname not in texts:
                             try:
-                                texts[uname] = (fp.root / u.source).read_text(errors="replace",
-                                                                              encoding="utf-8") if u and u.source else None
+                                texts[uname] = read_source(fp.root / u.source) if u and u.source else None
                             except OSError:
                                 texts[uname] = None
                         self._matched(db, proj, old, agent, texts[uname])
@@ -2119,7 +2143,7 @@ class ForkEngine:
             create, split = self._code_without_files(slug, fp.report())
             if not create and not split:
                 return {"created": [], "split": [], "functions": 0}
-            saved = {conf: conf.read_text(encoding="utf-8")}
+            saved = {conf: conf.read_bytes()}
             made: list[Path] = []
             try:
                 for path in create:
@@ -2131,11 +2155,11 @@ class ForkEngine:
                 by_module: dict[str, list] = defaultdict(list)
                 for item in split:
                     by_module[item[0]].append(item)
-                text = saved[conf]
+                text = source_text(saved[conf])
                 for module, items in by_module.items():
                     sp_path = mods[module].splits
-                    saved.setdefault(sp_path, sp_path.read_text(encoding="utf-8"))
-                    sp = dtksplits.Splits.parse(saved[sp_path])
+                    saved.setdefault(sp_path, sp_path.read_bytes())
+                    sp = dtksplits.Splits.parse(source_text(saved[sp_path]))
                     for _, section, name, start, end, _n in items:
                         sp.files.append(dtksplits.FileSplit(name, {section: (start, end)}))
                         p = fp.root / src / name
@@ -2145,16 +2169,16 @@ class ForkEngine:
                                      "// split_file divides it into the game's real files (file_status shows its range).\n"
                                      + common, encoding="utf-8")
                         made.append(p)
-                    sp_path.write_text(sp.render(), encoding="utf-8")
+                    write_source(sp_path, sp.render())
                     text = dtksplits.add_objects(text, module, [name for _, _, name, _, _, _ in items])
-                conf.write_text(text, encoding="utf-8")
+                write_source(conf, text)
                 log(f"giving {len(split)} stretch(es) of code a source file; the build splits the game again")
                 ok, out = fp.verify()
                 if not ok:
                     raise ForkError(f"the game didn't build identically with the new files:\n{_tail(out)}")
             except (ForkError, OSError, ValueError) as e:
                 for path, old in saved.items():
-                    path.write_text(old, encoding="utf-8")
+                    _rewrite(path, old)
                 for p in made:
                     p.unlink(missing_ok=True)
                 fp.verify()
@@ -2261,17 +2285,17 @@ class ForkEngine:
         unit = fp.units_for(rel)[0]
         rows = self.net.store.all("SELECT id, name, meta FROM functions WHERE project_id=? AND unit=?", proj["id"], unit.name)
         with self._tree(proj).exclusive():  # no other build runs meanwhile
-            text = old_path.read_text(errors="replace", encoding="utf-8") if old_path.exists() else ""
+            text = read_source(old_path) if old_path.exists() else ""
             going = self._going_symbols(rows, syms, addr, hi, sec_name)
             new_text, rest, moved = self._divide(text, rows, going)
             scores_before = self._baseline(proj, fp, unit, text)[0] or {}
-            saved = {conf: conf.read_text(encoding="utf-8"), mod.splits: mod.splits.read_text(encoding="utf-8"), old_path: text}
+            saved = {conf: conf.read_bytes(), mod.splits: mod.splits.read_bytes(), old_path: _bytes(old_path)}
             protected = {n for n, pct in scores_before.items() if pct is not None and pct >= 100}
             try:
                 f.sections = kept
                 sp.files.append(dtksplits.FileSplit(new, moved_sections))
-                mod.splits.write_text(sp.render(), encoding="utf-8")
-                ctext = saved[conf]
+                write_source(mod.splits, sp.render())
+                ctext = source_text(saved[conf])
                 states = dtksplits.libs(ctext)
                 entry = next(((s0, e0) for lib in states for p_, s0, e0 in lib.objects if p_ == name), None)
                 if entry is None:
@@ -2280,10 +2304,10 @@ class ForkEngine:
                 new_entry = re.sub(r'^(Object\(\s*)\w+(\s*,\s*)"[^"]+"', lambda mm: f'{mm.group(1)}NonMatching{mm.group(2)}"{new}"',
                                    old_entry, count=1)
                 indent = dtksplits.indent_of(ctext, entry[0])
-                conf.write_text(ctext[:entry[1]] + f",\n{indent}{new_entry}" + ctext[entry[1]:], encoding="utf-8")
+                write_source(conf, ctext[:entry[1]] + f",\n{indent}{new_entry}" + ctext[entry[1]:])
                 new_path.parent.mkdir(parents=True, exist_ok=True)
-                new_path.write_text(new_text, encoding="utf-8")
-                old_path.write_text(rest, encoding="utf-8")
+                write_source(new_path, new_text)
+                write_source(old_path, rest)
                 ok, out = fp.verify()
                 if not ok:
                     raise ForkError(f"the game didn't build identically with the files divided there:\n{_tail(out)}")
@@ -2300,7 +2324,7 @@ class ForkEngine:
                     raise ForkError(f"these functions would stop matching: {', '.join(lost[:8])}")
             except (ForkError, ObjdiffError, OSError, ValueError) as e:
                 for p_, old in saved.items():
-                    p_.write_text(old, encoding="utf-8")
+                    _rewrite(p_, old)
                 new_path.unlink(missing_ok=True)
                 base_ok, base_out = fp.verify()
                 for u in fp.units_for(rel):
@@ -2399,17 +2423,17 @@ class ForkEngine:
         old_path, new_path = fp.root / rel, fp.root / new
         if not fp.safe_path(new, write=True) or new_path.exists() or fp.units_for(new):
             raise NetworkError(f"{new} exists already: pick another new_name")
-        text = old_path.read_text(errors="replace", encoding="utf-8") if old_path.exists() else ""
+        text = read_source(old_path) if old_path.exists() else ""
         new_text, rest, moved = self._divide(text, rows, going)
         protected = {n for n, pct in (self._baseline(proj, fp, unit, text)[0] or {}).items() if pct is not None and pct >= 100}
         checks = consoles.REBUILD_CHECK in console.features
         with self._tree(proj).exclusive(), self._build_locks[proj["id"]]:
             before = (fp.manifest or {}).get("rebuild") or {}
-            saved = {old_path: text}
+            saved: dict[Path, str | bytes] = {old_path: _bytes(old_path)}
             try:
                 saved.update(console.split_source(fp, version, rel, sym, new, keep=protected))
-                new_path.write_text(new_text, encoding="utf-8")
-                old_path.write_text(rest, encoding="utf-8")
+                write_source(new_path, new_text)
+                write_source(old_path, rest)
                 for cmd in fp.setup_commands(version):
                     ok, out = fp.run(cmd, log=lambda *_: None)
                     if not ok:  # (dsd's warnings drown what failed)
@@ -2429,7 +2453,7 @@ class ForkEngine:
                     raise ForkError(f"these functions would stop matching: {', '.join(lost[:8])}")
             except (ForkError, RomError, ObjdiffError, OSError, ValueError) as e:
                 for p_, old in saved.items():
-                    p_.write_text(old, encoding="utf-8")
+                    _rewrite(p_, old)
                 new_path.unlink(missing_ok=True)
                 for cmd in fp.setup_commands(version):
                     fp.run(cmd, log=lambda *_: None)
@@ -2485,20 +2509,21 @@ class ForkEngine:
             # the others' renames, and half of an Xbox game's renames were undone in some files and not others
             files = sorted(p for d in ("src", "include") if (fp.root / d).is_dir() for p in (fp.root / d).rglob("*")
                            if p.is_file() and p.suffix in self.SOURCE_SUFFIXES)
-            texts = {p: p.read_text(errors="replace", encoding="utf-8") for p in files}
+            originals = {p: p.read_bytes() for p in files}
+            texts = {p: source_text(data) for p, data in originals.items()}
             if not thunk and any(taken.search(t) for t in texts.values()):
                 raise NetworkError(f"{new} is used in the project already: pick another name")
             matched = {self._meta(r).get("symbol") or r["name"] for r in self.net.store.all(
                 "SELECT name, meta FROM functions WHERE project_id=? AND status='matched'", proj["id"])}
             before = (fp.manifest or {}).get("rebuild") or {}
-            saved: dict[Path, str] = {}
+            saved: dict[Path, str | bytes] = {}
             try:
                 saved.update(console.rename_symbol(fp, version, old, new))
                 if not thunk:  # (no source spells a thunk's name: only the game's symbols change)
                     for p, t in texts.items():
                         if word.search(t):
-                            saved[p] = t
-                            p.write_text(word.sub(new, t), encoding="utf-8")
+                            saved[p] = originals[p]
+                            write_source(p, word.sub(new, t))
                 for cmd in fp.setup_commands(version):
                     ok, out = fp.run(cmd, log=lambda *_: None)
                     if not ok:
@@ -2513,7 +2538,7 @@ class ForkEngine:
                     raise ForkError(f"these functions would stop matching: {', '.join(lost[:8])}")
             except (ForkError, RomError, ObjdiffError, OSError, ValueError) as e:
                 for p, t in saved.items():
-                    p.write_text(t, encoding="utf-8")
+                    _rewrite(p, t)
                 for cmd in fp.setup_commands(version):
                     fp.run(cmd, log=lambda *_: None)
                 if fp.linkable():
@@ -2698,7 +2723,7 @@ class ForkEngine:
         if best is not None:
             src = self._current_source(fp, best)
             if src:
-                lines += ["", f"Source of {best['name']} (matched):", "```c", src.strip()[:4000], "```"]
+                lines += ["", f"Source of {best['name']} (matched):", *source_shown(src, best["name"])]
         return "\n".join(lines)
 
     def _current_source(self, fp: ForkProject, fn, comment: bool = False) -> str | None:
@@ -2715,7 +2740,7 @@ class ForkEngine:
                 continue
             seen.add(path)
             try:
-                text = path.read_text(errors="replace", encoding="utf-8")
+                text = read_source(path)
             except OSError:
                 continue
             _, span = self._find(text, names)
@@ -2739,8 +2764,8 @@ class ForkEngine:
             return None
         includes = includes and theirs is None
         try:
-            text_a = (fa.root / ua.source).read_text(errors="replace", encoding="utf-8")
-            text_b = (fp.root / ub.source).read_text(errors="replace", encoding="utf-8") if (fp.root / ub.source).exists() else ""
+            text_a = read_source(fa.root / ua.source)
+            text_b = read_source(fp.root / ub.source) if (fp.root / ub.source).exists() else ""
         except OSError:
             return None
         _, span = self._find(text_a, self._names(self._meta(a), a))
@@ -2802,8 +2827,8 @@ class ForkEngine:
         fp = ForkProject(Path(proj["root"]))
         ua, ub = fp.unit(a["unit"]), fp.unit(b["unit"])
         try:
-            text_a = (fp.root / ua.source).read_text(errors="replace", encoding="utf-8")
-            text_b = (fp.root / ub.source).read_text(errors="replace", encoding="utf-8") if (fp.root / ub.source).exists() else ""
+            text_a = read_source(fp.root / ua.source)
+            text_b = read_source(fp.root / ub.source) if (fp.root / ub.source).exists() else ""
         except (OSError, TypeError):
             return None
         a_name = {v: k for k, v in names.items()}.get(missing, missing)
@@ -2837,8 +2862,8 @@ class ForkEngine:
         fp = ForkProject(Path(proj["root"]))
         ua, ub = fp.unit(a["unit"]), fp.unit(b["unit"])
         try:
-            text_a = (fp.root / ua.source).read_text(errors="replace", encoding="utf-8")
-            text_b = (fp.root / ub.source).read_text(errors="replace", encoding="utf-8") if (fp.root / ub.source).exists() else ""
+            text_a = read_source(fp.root / ua.source)
+            text_b = read_source(fp.root / ub.source) if (fp.root / ub.source).exists() else ""
         except (OSError, TypeError):
             return ""
         blocks = _type_blocks(text_a)
@@ -2908,7 +2933,7 @@ class ForkEngine:
                 f"{float(m.get('matched_code_percent', 0) or 0):.2f}% of code, in {len(units)} source files\n"
                 f"compiler: {scratch.get('compiler', 'set by the project build')} {scratch.get('c_flags', '')}\n"
                 + per_file +
-                "You work in the project's real source tree. claim_function, then compile_and_diff writes your function "
+                "You work in the project's real source tree: compile_and_diff writes your function "
                 "into its source file, builds that file with the project's build system and diffs it with objdiff. "
                 "read_file and search_code show how the codebase is written; edit_file changes headers and file-level "
                 "declarations (undone if it breaks any match). Guides: guide()."
@@ -2995,7 +3020,7 @@ class ForkEngine:
         if text is None:
             try:
                 u = ForkProject(Path(proj["root"])).unit(unit)
-                text = (Path(proj["root"]) / u.source).read_text(errors="replace", encoding="utf-8") if u.source else ""
+                text = read_source(Path(proj["root"]) / u.source) if u.source else ""
             except (ForkError, OSError):
                 return set()
         out = set()
@@ -3255,11 +3280,11 @@ class ForkEngine:
                     if h.is_file():
                         if h not in seen and len(seen) < MAX_HEADERS and h.is_relative_to(fp.root.resolve()):
                             seen.add(h)
-                            own = h.read_text(errors="replace", encoding="utf-8")
+                            own = read_source(h)
                             out += [*headers(own, h.parent), own]
                         break
             return out
-        source = (fp.root / unit.source).read_text(errors="replace", encoding="utf-8")
+        source = read_source(fp.root / unit.source)
         return "\n".join([*headers(source, (fp.root / unit.source).parent), _without_bodies(source)])
 
     def _data_used(self, proj, refs: list[str]) -> list[str]:
@@ -3271,7 +3296,8 @@ class ForkEngine:
         funcs = {r["name"] for r in self.net.store.all(
             f"SELECT name FROM functions WHERE project_id=? AND name IN ({marks})", proj["id"], *refs)}
         out = []
-        for name in [r for r in refs if r not in funcs][:self.DATA_LISTED]:
+        data = [r for r in refs if r not in funcs]
+        for name in data[:self.DATA_LISTED]:
             try:
                 said = self.read_data(None, proj["slug"], name, 4).split("\n", 1)[0]
             except NetworkError:
@@ -3280,6 +3306,8 @@ class ForkEngine:
             out.append(f"- {name}: {m.group(1)}, {m.group(2)} bytes" if m else f"- {name}")
         if not out:
             return []
+        if more := data[self.DATA_LISTED:]:
+            out.append(f"- and {len(more)} more (read_data(name) says where each is and how big): {', '.join(more)}")
         return ["", "### Data it uses", *out,
                 "Declare what isn't declared yet once, with edit_file at the top of the source file: `extern` and the "
                 "type its loads and stores use (2 bytes: `extern u16 name;`; bigger ones: an array, or a struct whose "
@@ -3306,7 +3334,7 @@ class ForkEngine:
                 lines.append(f"this file's compiler: {own} (try_compiler(\"{fn['name']}\", \"all\") tries the others)")
                 lines += self.net.filecompilers.brief(proj["slug"], fn, unit.source)
             p = fp.root / unit.source
-            src_text = p.read_text(errors="replace", encoding="utf-8") if p.exists() else None
+            src_text = read_source(p) if p.exists() else None
         else:
             lines.append("this unit has no source file yet, so it can't be decompiled from here")
         try:
@@ -3314,22 +3342,17 @@ class ForkEngine:
             pct = ("not in your build yet" if d.match_percent is None else
                    d.why_not() if d.literals else
                    f"{percent_text(d.match_percent)} match")
-            asm = d.target_asm().splitlines()
-            total, start = len(asm), max(0, asm_start)
-            asm = asm[start:start + 500]
-            if (end := start + len(asm)) < total:
-                asm.append(f"... ({total - end} more instructions: get_function(\"{fn['name']}\", asm_start={end}))")
-            if start:  # a later page: only the assembly, the rest of the brief was in the first
-                return "\n".join([f"## {header}: {fn['name']}, target assembly from instruction {start} of {total} "
-                                  "(counted from 0)", "```asm", *asm, "```"])
-            lines += [f"current state: {pct}", "", "### Target assembly", "```asm", *asm, "```"]
+            asm = asm_page(d.target_asm().splitlines(), fn["name"], asm_start)
+            if asm_start:  # a later page: only the assembly, the rest of the brief was in the first
+                return "\n".join([f"## {header}: {fn['name']}", *asm])
+            lines += [f"current state: {pct}", "", *asm]
             if cfg.get("origin") == "scratch":
                 lines += self._data_used(proj, d.refs)
             if d.literals:
                 lines += ["", d.literals_note()]
             elif d.match_percent is not None and not d.matched:
                 d.rows = with_constant_values(d.rows, consoles.get(cfg.get("platform")), fp)
-                lines += ["", "### Diff against the current build", d.render()]
+                lines += ["", "### Diff against the current build", d.render(more_hint=False)]
         except (ObjdiffError, ForkError) as e:
             lines.append(f"(objdiff couldn't diff this function: {e})")
         _, span = self._find(src_text, self._names(meta, fn)) if src_text else (None, None)
@@ -3686,9 +3709,6 @@ class ForkEngine:
             fn = self.net.claim_row(agent, slug, name, strategy)
         return self.brief(fn, agent, "CLAIMED")
 
-    def get_function(self, agent: Agent | None, slug: str, function: str) -> str:
-        return self.brief(self._fn(slug, function), agent, "VIEW")
-
     def list_functions(self, slug: str, status: str = "open", limit: int = 40) -> str:
         proj, _, _ = self.get(slug)
         where = {"open": "status='open'", "matched": "status='matched'", "all": "1"}.get(status)
@@ -3782,7 +3802,7 @@ class ForkEngine:
         path = fp.safe_path(unit.source, write=True)
         fp.take(unit.source)
         try:
-            before = path.read_text(errors="replace", encoding="utf-8")
+            before = read_source(path)
         except OSError:
             before = ""
         includes, before_lines, after_lines = _around(source, span, before, unit.source)
@@ -3925,7 +3945,7 @@ class ForkEngine:
             # compile's result, not another build
             agents_try = keep and quiet is None and not was_matched
             # (an LTCG project's driver and stand-ins are part of what the unit builds with: harness/<unit>.*.cpp)
-            harness = "".join(p.read_text(errors="replace", encoding="utf-8")
+            harness = "".join(read_source(p)
                               for p in sorted((fp.root / "harness").glob(f"{unit.name}.*.cpp")))
             key = self.net.compile_key(fn, unit.name, after, harness)
             if agents_try and (again := self.net.repeat_of(key, agent, fn)) is not None:
@@ -3947,7 +3967,7 @@ class ForkEngine:
                     return
                 with self._build_locks[proj["id"]]:
                     for p, t in renamed.items():
-                        p.write_text(t, encoding="utf-8")
+                        write_source(p, t)
 
             committed = [unit.source, *(p.relative_to(fp.root).as_posix() for p in renamed)]
 
@@ -3957,6 +3977,7 @@ class ForkEngine:
                 self._build_unit(proj, fp, unit)
                 return refusal
 
+            original = _bytes(path)
             if not _reads(path, before):  # (saved while the file was built as it was)
                 raise overwritten()
             _rewrite(path, after)
@@ -3971,7 +3992,7 @@ class ForkEngine:
                 return text + self.net.same_score_note(fn["id"], agent.id, score, code)
 
             def undo() -> None:
-                _rewrite(path, before)
+                _rewrite(path, original)
                 unname()
                 if (proj["id"], unit.name) in self._trials and scores is not None and not renamed:
                     self._trials[(proj["id"], unit.name)] = True  # (a run of tries: built once, at its end)
@@ -3986,7 +4007,7 @@ class ForkEngine:
                 # the build itself is broken, not the agent's code: nothing recorded or counted, and the project
                 # is set up again in the background (one project spent five compiles on a build.ninja whose python
                 # was in another home, then the sessions quit)
-                _rewrite(path, before)
+                _rewrite(path, original)
                 unname()
                 threading.Thread(target=self.preflight, args=(slug,), daemon=True, name=f"preflight-{slug}").start()
                 return {"text": f"❌ The project's build is broken, not your code: {broken}. Your change was undone, "
@@ -4153,7 +4174,7 @@ class ForkEngine:
             path = fp.safe_path(unit.source, write=True)
             fp.take(unit.source)
             try:
-                before = path.read_text(errors="replace", encoding="utf-8")
+                before = read_source(path)
             except OSError as e:
                 raise NetworkError(f"couldn't read {unit.source}: {e}") from None
             _, span = self._find(before, self._names(meta, fn))
@@ -4184,7 +4205,7 @@ class ForkEngine:
                              if n != symbol and n not in held and pct is not None and pct >= 100}
 
             def undo() -> None:
-                _rewrite(path, before)
+                _rewrite(path, original)
                 if self._build_unit(proj, fp, unit)[0] and scores is not None:
                     self._keep_scores(proj, unit, before, scores)
 
@@ -4194,6 +4215,7 @@ class ForkEngine:
                     self._build_unit(proj, fp, unit)
                     raise refusal
 
+            original = _bytes(path)
             check_landed(_reads(path, before))
             _rewrite(path, after)
             ok, log = self._build_unit(proj, fp, unit)
@@ -4288,7 +4310,7 @@ class ForkEngine:
             with self._tree(proj).exclusive(), self._tree(proj).shared(), self._unit_lock(proj, unit.name):
                 try:
                     # what matches with the file's own compiler, measured before it changes: what every try must keep
-                    self._baseline(proj, fp, unit, (fp.root / unit.source).read_text(errors="replace", encoding="utf-8"))
+                    self._baseline(proj, fp, unit, read_source(fp.root / unit.source))
                     for c in wanted:
                         if tried and time.monotonic() > until:
                             break
@@ -4365,7 +4387,7 @@ class ForkEngine:
             # Also hold shared() so work() called mid-try won't refresh the working copy.
             with self._tree(proj).exclusive(), self._tree(proj).shared(), self._unit_lock(proj, unit.name):
                 try:
-                    self._baseline(proj, fp, unit, (fp.root / unit.source).read_text(errors="replace", encoding="utf-8"))
+                    self._baseline(proj, fp, unit, read_source(fp.root / unit.source))
                     for variant in variants:
                         if done and time.monotonic() > until:
                             break
@@ -4463,7 +4485,7 @@ class ForkEngine:
                     unit_name, source = unit.name, unit.source
             if source not in sources:
                 try:
-                    sources[source] = ((fp.root / source).read_text(errors="replace", encoding="utf-8")
+                    sources[source] = (read_source(fp.root / source)
                                        if source else None)
                 except OSError:
                     sources[source] = None
@@ -4477,7 +4499,7 @@ class ForkEngine:
         parts = []
         for path in [*sorted((fp.root / "include").rglob("*.h")), *([fp.root / unit.source] if unit.source else [])]:
             try:
-                parts.append(path.read_text(errors="replace", encoding="utf-8"))
+                parts.append(read_source(path))
             except OSError:
                 continue
         return "\n".join(parts)
@@ -4514,7 +4536,7 @@ class ForkEngine:
         if span is None:
             return
         try:
-            current = (fp.root / unit.source).read_text(errors="replace", encoding="utf-8")
+            current = read_source(fp.root / unit.source)
         except OSError:
             current = ""
         yield "", "/* machine draft (m2c), tried by autopilot */\n" + drafts.self_contained(text, span, current)
@@ -4734,7 +4756,9 @@ class ForkEngine:
                 self.attempt(agent, slug, function, fn["best_source"])
             except NetworkError:
                 pass
-        return Network.release(self.net, agent, function, notes, slug, not_c)
+        said = Network.release(self.net, agent, function, notes, slug, not_c)
+        self.net.filecompilers.gave_up(slug, fn["name"])
+        return said
 
     def release_exempt(self, slug: str, fn) -> str | None:
         """Why compiling can't help with this function (release_function lets such a release through at once), or
@@ -4780,7 +4804,7 @@ class ForkEngine:
             head = f.read(8192)
         if b"\0" in head or p.stat().st_size > 4 * 1024 * 1024:
             raise NetworkError(f"{path} isn't a source or text file")  # never the user's game data
-        lines = p.read_text(errors="replace", encoding="utf-8").splitlines()
+        lines = read_source(p).splitlines()
         start = max(1, int(start))
         chunk = lines[start - 1:start - 1 + max(1, min(int(count), 600))]
         out = [f"{path} (lines {start}-{start + len(chunk) - 1} of {len(lines)})"]
@@ -4934,12 +4958,11 @@ class ForkEngine:
             rel = rp.relative_to(root)
             if excluded & set(rel.parts):
                 continue
-            with rp.open(errors="replace", encoding="utf-8") as source:
-                for i, line in enumerate(source, 1):
-                    if rx.search(line):
-                        hits.append(f"{rel.as_posix()}:{i}: {line.strip()[:160]}")
-                        if len(hits) >= 80:
-                            return "\n".join(hits + ["... (more matches; narrow the pattern)"])
+            for i, line in enumerate(source_lines(rp), 1):  # (its odd bytes as read_file shows them)
+                if rx.search(line):
+                    hits.append(f"{rel.as_posix()}:{i}: {line.strip()[:160]}")
+                    if len(hits) >= 80:
+                        return "\n".join(hits + ["... (more matches; narrow the pattern)"])
         return "\n".join(hits) or "no matches"
 
     def edit_file(self, agent: Agent, slug: str, path: str, old: str, new: str, message: str = "") -> str:
@@ -4965,7 +4988,7 @@ class ForkEngine:
     @staticmethod
     def _edited(p: Path, path: str, old: str, new: str) -> tuple[bool, str, str]:
         existed = p.exists()
-        text = p.read_text(errors="replace", encoding="utf-8") if existed else ""
+        text = read_source(p) if existed else ""
         if old:
             return existed, text, replace_once(text, old, new, path)
         return existed, text, text.rstrip("\n") + ("\n" if text else "") + new.strip("\n") + "\n"
@@ -4987,13 +5010,14 @@ class ForkEngine:
                         self._build_unit(proj, fp, each)
                     raise refusal
 
+            original = _bytes(p)
             check_landed(before=True)
             p.parent.mkdir(parents=True, exist_ok=True)
             _rewrite(p, updated)
 
             def undo() -> None:
                 if existed:
-                    _rewrite(p, text)
+                    _rewrite(p, original)
                 else:
                     p.unlink(missing_ok=True)
                 for u in units:
@@ -5066,13 +5090,14 @@ class ForkEngine:
                     self._build_all(proj, fp)
                     raise refusal
 
+            original = _bytes(p)
             check_landed(before=True)
             p.parent.mkdir(parents=True, exist_ok=True)
             _rewrite(p, updated)
 
             def undo() -> None:
                 if existed:
-                    _rewrite(p, text)
+                    _rewrite(p, original)
                 else:
                     p.unlink(missing_ok=True)
                 self._build_all(proj, fp)
@@ -5287,6 +5312,61 @@ class ForkEngine:
                            "check": "confirmed", "said": f"{p['file']}: its matched functions match with it"}
                           for p in parts]}
 
+    @staticmethod
+    def _switch_copy(fp: ForkProject) -> Path:
+        return fp.root / STATE / "compiler-switch.json"
+
+    def _undo_switch(self, proj, fp: ForkProject) -> bool:
+        """Put back the compilers a switch that didn't finish was changing, from the copy it saved (_switch_saved).
+        They are set again one setting at a time, not whole files written back: after a quit, those files may hold
+        later edits. The copy stays when this fails, for the next try. The files' objects go before it does, and are
+        built again: left there, they are the other compiler's, and what only reads them (a brief, a function's page,
+        the report) measured that."""
+        copy = self._switch_copy(fp)
+        if not copy.is_file():
+            return False
+        saved = json.loads(copy.read_text(encoding="utf-8"))
+        console = consoles.get(json.loads(proj["config"]).get("platform"))
+        sources = {u.source for u in fp.units() if u.source}
+        with self._build_locks[proj["id"]]:
+            if saved["own"]:  # (first: what a file's own compiler is written as depends on the project's)
+                console.set_own_compiler(fp, saved["own"], sorted(sources))
+            console.set_file_compilers(fp, {s: c for s, c in saved["files"].items() if s in sources})
+            units = [u for u in fp.units() if u.source in saved["files"] and u.base is not None]
+            for u in units:
+                u.base.unlink(missing_ok=True)
+        copy.unlink()
+        self.net.bump_generation(proj["id"])
+        self._build_switched(proj, fp, units)
+        return True
+
+    def _build_switched(self, proj, fp: ForkProject, units: list) -> None:
+        """Build a switch's files with the compilers they have again: many in one run of the whole build, as a build
+        that's broken itself (its compiler gone) then fails once, not once for each file."""
+        if len(units) > 64:
+            self._build_all(proj, fp)
+        elif units:
+            self._build_units(proj, fp, units)
+
+    @contextmanager
+    def _switch_saved(self, proj, fp: ForkProject, own: str | None, files: dict[str, str]):
+        """Run a compiler switch with what it changes saved first: the project's own compiler (`own`, None: it stays)
+        and its files' (`files`). An error puts them back now, and a quit or crash in the middle at the next pre-flight:
+        a whole game's build takes minutes, and its matched files stayed on a compiler nothing had checked. Yields
+        the copy, for the caller to delete once every file is checked."""
+        copy = self._switch_copy(fp)
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        write_whole(copy, json.dumps({"own": own, "files": files}))
+        try:
+            yield copy
+        except BaseException:
+            try:
+                self._undo_switch(proj, fp)
+            except Exception:  # (the switch's own error is the one to show)
+                logging.getLogger("decompdecomp").exception("couldn't put a switch's compilers back; the next "
+                                                            "pre-flight tries again")
+            raise
+
     def _switch_sources(self, slug: str, sources: list[str], compiler: str, *,
                         set_own: bool = False, log=print) -> tuple[int, list[str]]:
         """Switch every source file in `sources` to `compiler` in one batched build, keeping each file's previous
@@ -5300,13 +5380,19 @@ class ForkEngine:
         if compiler not in {c.id for c in console.project_compilers(fp)}:
             raise NetworkError(f"{compiler!r} isn't one of this project's compilers")
         with self._tree(proj).exclusive():
+            self._undo_switch(proj, fp)  # (one that was interrupted and not put back yet)
+            own = console.file_compiler(fp, "")
             previous = {s: console.file_compiler(fp, s) for s in sources}
             units_by_source = {s: fp.units_for(s) for s in sources}
             to_switch = [s for s in sources if previous[s] is not None and units_by_source[s] and previous[s] != compiler]
+            # (a file with the project's own needs no line, unless this switch gives it one)
+            saved = (own if set_own else None, {s: c for s, c in previous.items() if c and (s in to_switch or c != own)})
             if not to_switch:
                 if set_own:
-                    with self._build_locks[proj["id"]]:
-                        changed = console.set_own_compiler(fp, compiler, sources)
+                    with self._switch_saved(proj, fp, *saved) as copy:
+                        with self._build_locks[proj["id"]]:
+                            changed = console.set_own_compiler(fp, compiler, sources)
+                        copy.unlink()
                     self.net.bump_generation(proj["id"])
                     self._commit_paths(proj, fp, changed,
                                        f"Build the game with {compiler}\n\nChosen in decompdecomp's project "
@@ -5325,42 +5411,45 @@ class ForkEngine:
             for s in to_switch:
                 if not any(u.name in matched_units for u in units_by_source[s]):
                     continue
-                text = (fp.root / s).read_text(errors="replace", encoding="utf-8")
+                text = read_source(fp.root / s)
                 texts[s] = text
                 for u in units_by_source[s]:
                     before[u.name] = self._baseline(proj, fp, u, text)[0] or {}
 
             log(f"switching {len(to_switch)} source file{'s' if len(to_switch) != 1 else ''} to "
                 f"{consoles.compiler_name(compiler)}")
-            committed = False
-            with self._build_locks[proj["id"]]:
-                changed_map = console.set_file_compilers(fp, {s: compiler for s in to_switch})
-            try:
+            with self._switch_saved(proj, fp, *saved) as copy:
+                with self._build_locks[proj["id"]]:
+                    changed_map = console.set_file_compilers(fp, {s: compiler for s in to_switch})
                 all_units = [u for s in to_switch for u in units_by_source[s]]
                 unit_logs: dict[str, str] = {}
                 broken_units: set[str] = set()
                 # Large whole-game switches run one parallel `ninja -k 0 all_source` (avoids Windows' 32 KB argv cap);
                 # smaller switches build only the affected units in chunks of 64.
+                unchecked = all_units
                 if set_own and len(to_switch) == len(sources) and len(all_units) > 64:
                     failed_targets: list[str] = []
-                    ok_all, build_log = self._build_all(proj, fp, failed=failed_targets)
-                    broken_units = fp.failed_units(failed_targets)
-                    if not ok_all and not failed_targets:
+                    stopped: list[bool] = []
+                    ok_all, build_log = self._build_all(proj, fp, failed=failed_targets, stopped=stopped)
+                    if ok_all:
+                        unchecked = []
+                    elif not failed_targets and not stopped:  # the build's own error: every run would end in it
+                        raise NetworkError("the project's build itself failed, so no file could be checked and every "
+                                           f"one keeps its compiler:\n{_tail(build_log)}")
+                    elif any(Path(t).name == "build.ninja" for t in failed_targets):  # configure failed: nothing built
                         broken_units = {u.name for u in all_units}
-                    for u in all_units:
-                        if u.name in broken_units:
-                            unit_logs[u.name] = build_log
-                else:
-                    for i in range(0, len(all_units), 64):
-                        batch = all_units[i:i + 64]
-                        results = self._build_units(proj, fp, batch)
-                        for u, res in zip(batch, results):
-                            if isinstance(res, Exception):
-                                broken_units.add(u.name)
-                                unit_logs[u.name] = str(res)
-                            elif not res[0]:
-                                broken_units.add(u.name)
-                                unit_logs[u.name] = res[1]
+                    else:
+                        broken_units = fp.failed_units(failed_targets)
+                    unit_logs = dict.fromkeys(broken_units, build_log)
+                    # A build that was stopped (out of time) names only what failed before: the others' old objects are
+                    # still there and match, so each is asked for again (one that's built costs nothing).
+                    unchecked = [u for u in unchecked if u.name not in broken_units]
+                for i in range(0, len(unchecked), 64):
+                    batch = unchecked[i:i + 64]
+                    for u, res in zip(batch, self._build_units(proj, fp, batch)):
+                        if isinstance(res, Exception) or not res[0]:
+                            broken_units.add(u.name)
+                            unit_logs[u.name] = str(res) if isinstance(res, Exception) else res[1]
 
                 stayed_map: dict[str, str] = {}
                 kept_after: dict[str, tuple[str, dict[str, dict[str, float]]]] = {}
@@ -5371,7 +5460,7 @@ class ForkEngine:
                         why_log = unit_logs.get(failed_u[0].name, "")
                         stayed_map[s] = (f"{s} stays with {consoles.compiler_name(previous[s])}: "
                                          f"the file doesn't build with it:\n{_tail(why_log)}")
-                    elif s in texts or len(to_switch) <= 64:
+                    else:  # (every file: one with no match before may have its first now)
                         after: dict[str, dict[str, float]] = {}
                         broken_fns: list[str] = []
                         for u in us:
@@ -5387,7 +5476,7 @@ class ForkEngine:
                                    else "the file doesn't build with it:\n")
                             stayed_map[s] = f"{s} stays with {consoles.compiler_name(previous[s])}: {why}"
                         else:
-                            text = texts.get(s) or (fp.root / s).read_text(errors="replace", encoding="utf-8")
+                            text = texts.get(s) or read_source(fp.root / s)
                             kept_after[s] = (text, after)
                     if n % 100 == 0 or n == len(to_switch):
                         log(f"{n} of {len(to_switch)} source files tried, {len(stayed_map)} kept their compiler")
@@ -5407,6 +5496,7 @@ class ForkEngine:
                     for i in range(0, len(stayed_units), 64):
                         self._build_units(proj, fp, stayed_units[i:i + 64])
 
+                copy.unlink()  # every file is checked: from here the switch stays
                 switched_units = {u.name for s in to_switch if s not in stayed_map for u in units_by_source[s]}
                 self._scores = {k: v for k, v in self._scores.items()
                                 if k[0] != proj["id"] or k[1] not in switched_units}
@@ -5421,20 +5511,11 @@ class ForkEngine:
                     self._commit_paths(proj, fp, changed,
                                        f"Build {switched_n} source file{'s' if switched_n != 1 else ''} with "
                                        f"{compiler}\n\nChosen in decompdecomp's project settings.")
-                committed = True
                 for s, (text, after) in kept_after.items():
                     for u in units_by_source[s]:
                         self._keep_scores(proj, u, text, after[u.name])
                         self._apply_scores(proj, u.name, after[u.name], text=text)
                 return len(sources) - len(stayed_map), list(stayed_map.values())
-            except Exception:
-                if not committed:
-                    try:
-                        with self._build_locks[proj["id"]]:
-                            console.set_file_compilers(fp, {s: previous[s] for s in to_switch})
-                    except Exception:
-                        pass
-                raise
 
     def set_compiler_ranges(self, slug: str, ranges: list[list[int]], compiler: str | None) -> str:
         """The Settings panel's "only for these address ranges", where each source file has a compiler: the files
@@ -5449,15 +5530,9 @@ class ForkEngine:
         if not files:
             raise NetworkError("no source file's code is in those ranges")
         target = compiler or own
-        if len(files) == 1 or type(self).set_file_compiler_by_hand is not ForkEngine.set_file_compiler_by_hand:
-            done, stayed = [], []
-            for f in files:
-                try:
-                    self.set_file_compiler_by_hand(slug, f, target)
-                    done.append(f)
-                except NetworkError as e:
-                    stayed.append(str(e))
-            switched = len(done)
+        if len(files) == 1:
+            self.set_file_compiler_by_hand(slug, files[0], target)
+            switched, stayed = 1, []
         else:
             switched, stayed = self._switch_sources(slug, files, target, log=lambda *_: None)
         if not switched:
@@ -5487,7 +5562,7 @@ class ForkEngine:
         units = fp.units_for(source)
         if own is None or not units:
             raise NetworkError(f"{source} isn't a source file whose compiler this project lets you choose")
-        text = (fp.root / source).read_text(errors="replace", encoding="utf-8")
+        text = read_source(fp.root / source)
         with self._tree(proj).exclusive(), self._units_locked(proj, [u.name for u in units]):
             before: dict[str, float] = {}
             for u in units:
@@ -5525,28 +5600,28 @@ class ForkEngine:
             raise NetworkError(f"{compiler!r} isn't one of this project's compilers")
         if compiler == own:
             return
-        text = (fp.root / source).read_text(errors="replace", encoding="utf-8")
+        text = read_source(fp.root / source)
         with self._tree(proj).exclusive(), self._units_locked(proj, [u.name for u in units]):
+            if self._undo_switch(proj, fp):  # (one that was interrupted: its copy is about to be written over)
+                own = console.file_compiler(fp, source)
             before = {u.name: self._baseline(proj, fp, u, text)[0] or {} for u in units}
-            with self._build_locks[proj["id"]]:
-                rel = console.set_file_compiler(fp, source, compiler)
-            after, broken = {}, []
-            for u in units:
-                ok, log = self._build_unit(proj, fp, u)
-                try:
-                    after[u.name] = fp.diff(u, None).unit_scores if ok else {}
-                except (ObjdiffError, ForkError):
-                    after[u.name] = {}
-                broken += [n for n, pct in before[u.name].items()
-                           if (pct or 0) >= 100 and (after[u.name].get(n) or 0) < 100]
-            if broken or not all(after.values()):
+            with self._switch_saved(proj, fp, None, {source: own}) as copy:  # (an error in it puts the file's back)
                 with self._build_locks[proj["id"]]:
-                    console.set_file_compiler(fp, source, own)
+                    rel = console.set_file_compiler(fp, source, compiler)
+                after, broken = {}, []
                 for u in units:
-                    self._build_unit(proj, fp, u)
-                why = (f"{', '.join(sorted(broken)[:8])} no longer match with it" if broken
-                       else f"the file doesn't build with it:\n{_tail(log)}")
-                raise NetworkError(f"{source} stays with {consoles.compiler_name(own)}: {why}")
+                    ok, log = self._build_unit(proj, fp, u)
+                    try:
+                        after[u.name] = fp.diff(u, None).unit_scores if ok else {}
+                    except (ObjdiffError, ForkError):
+                        after[u.name] = {}
+                    broken += [n for n, pct in before[u.name].items()
+                               if (pct or 0) >= 100 and (after[u.name].get(n) or 0) < 100]
+                if broken or not all(after.values()):
+                    why = (f"{', '.join(sorted(broken)[:8])} no longer match with it" if broken
+                           else f"the file doesn't build with it:\n{_tail(log)}")
+                    raise NetworkError(f"{source} stays with {consoles.compiler_name(own)}: {why}")
+                copy.unlink()  # checked: from here it stays
             self._commit(proj, fp, rel, f"Build {source} with {compiler}\n\nChosen in decompdecomp's project settings.")
             self.net.bump_generation(proj["id"])  # (the file's compiler: earlier compiles aren't repeats any more)
             for u in units:
@@ -5569,7 +5644,7 @@ class ForkEngine:
             with self._tree(proj).exclusive() if linked else self._tree(proj).shared(), \
                     self._unit_lock(proj, unit.name):
                 _, after, path, before = self._place(proj, fp, unit, fn, source, names)
-                existed = path.exists()
+                existed, original = path.exists(), _bytes(path)
                 target = unit.target.stat().st_mtime_ns if unit.target is not None and unit.target.exists() else None
                 key = self.net.compile_key(fn, unit.name, source, after, before, str(target))
                 if key in self._best_diffs:
@@ -5596,7 +5671,7 @@ class ForkEngine:
                     if not _holds(path, after):
                         refusal = _overwritten(path, unit.source, "the best attempt")
                     elif existed:
-                        _rewrite(path, before)
+                        _rewrite(path, original)
                     else:  # a unit with no source file yet: leave none behind
                         path.unlink(missing_ok=True)
                     self._build_unit(proj, fp, unit)  # the file's object is its own source's again
@@ -5645,7 +5720,7 @@ class ForkEngine:
         except (ObjdiffError, ForkError) as e:
             asm = f"(objdiff: {e})"
         if unit.source and (fp.root / unit.source).exists():
-            text = (fp.root / unit.source).read_text(errors="replace", encoding="utf-8")
+            text = read_source(fp.root / unit.source)
             _, span = self._find(text, self._names(meta, fn))
             current = text[span[0]:span[1]] if span else None
         attempts = self.net.store.all("SELECT t.score, t.created_at, a.name AS agent FROM attempts t LEFT JOIN agents a "

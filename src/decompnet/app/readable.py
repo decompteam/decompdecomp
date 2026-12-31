@@ -319,6 +319,7 @@ class Readability:
             self.net._record(fn, agent, None, source, ctx["version"], compiled=True)
             return f"❌ No function named `{fn['name']}` in it: keep its name (rename it with rename_symbol)."
         d = scoring.diff(self.net._target_obj(fn, proj), cand)
+        self.net.keep_diff(agent.id, fn["id"], d.rows)  # (a refusal's cut diff names last_diff)
         self.net._record(fn, agent, d.score, source, ctx["version"])  # not as a match: it was one already
         if not (d.bytes_match if verdict is None else verdict):
             note = "\n".join(f"- {p}" for p in problems)
