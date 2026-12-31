@@ -111,8 +111,8 @@ changing project/compiler inputs externally while trials run. A changed revision
 application and asks for a new brief. Candidate outputs must be regular generated
 `.o`/`.obj` files inside the project, separate from targets and originals.
 
-The shared project engine serves all source-tree consoles. End-to-end checks in
-this contribution use the synthetic PS4 demo with pinned Clang/objdiff. The GC, PC,
-Xbox and DS demo tests use the same dispatch calls and skip without their pinned
-tools (Wii shares GC's project engine). ROM-mode transactions and recipes for
-absent definitions remain planned in ROADMAP.md.
+The shared project engine serves all source-tree consoles. End-to-end checks use
+the synthetic PS4, GC, PC, Xbox and DS demos with their pinned compilers, and skip
+without them (Wii shares GC's project engine). On PC and Xbox they also cover a C++
+method, and a game built with /GL, judged through its harness. ROM-mode transactions
+and recipes for absent definitions remain planned in ROADMAP.md.

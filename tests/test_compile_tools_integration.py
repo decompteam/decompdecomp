@@ -150,3 +150,13 @@ def test_a_rename_between_the_brief_and_the_patch_leaves_the_revision_good(patch
     result = net.attempt(agent, other, 'CFoo::~CFoo() {\n    x = 1;\n}\n', slug)
     assert result['score'], result['text']  # (kept, not a match)
     assert 'CFoo::~CFoo() {' in compile_tools.brief(net, agent, slug, other)
+    # a method is patched and previewed as any function
+    revision = compile_tools.snapshot(net.forks, slug, other)[2]
+    result = compile_tools.compile_patch(net, agent, slug, other, revision, [{'old': 'x = 1;', 'new': 'x = 2;'}])
+    assert 'revision:' in result and 'BUILD ERROR' not in result, result
+    revision, before = compile_tools.snapshot(net.forks, slug, other)[2], path.read_bytes()
+    kept = 'x = 2;' if b'x = 2;' in before else 'x = 1;'
+    result = compile_tools.try_recipes(net, agent, slug, other, revision,
+                                       [{'name': 'three', 'edits': [{'old': kept, 'new': 'x = 3;'}]}])
+    assert 'three: ' in result and 'source unchanged' in result and 'BUILD ERROR' not in result, result
+    assert path.read_bytes() == before

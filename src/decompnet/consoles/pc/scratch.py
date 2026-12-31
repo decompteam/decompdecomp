@@ -3418,8 +3418,7 @@ def _programs_of(root: Path, manifest: dict) -> list[PE]:
             return found
     if info is None:  # (a DLL changed under a functions.json that didn't)
         info = _functions_json(config)
-    modules = programs(root, info) if info.get("modules") else {}
-    found = [read_pe(exe.read_bytes()), *(pe for name, pe in modules.items() if name)]
+    found = list(programs(root, info).values()) if info.get("modules") else [read_pe(exe.read_bytes())]
     with _PROGRAMS_LOCK:
         for old in [k for k in _PROGRAMS if k[0][0] == head[0][0] and k[1][0] == head[1][0] and k != key]:
             del _PROGRAMS[old]

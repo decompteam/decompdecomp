@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 
 from decompnet import toolchains, wine
+from decompnet.app import tools
 from decompnet.app.engine import RomNetwork
 from decompnet.consoles.pc import scratch as scratch_pe
 from decompnet.consoles.pc.scratch import DIR32, REL32
@@ -907,6 +908,17 @@ int (*keep[])(int, int) = { add, mul };
 void start(void) { keep[0](1, 2); }
 """
 
+PC_DRIVER = """#include "common.h"
+
+s32 func_00401000(s32 a, s32 b);
+extern "C" __declspec(dllexport) void *keep_00401000 = reinterpret_cast<void *>(&func_00401000);
+
+extern "C" __declspec(dllexport) s32 HarnessEntry(s32 a, s32 b)
+{
+    return func_00401000(a, b);
+}
+"""
+
 
 def _pc_ltcg_ready() -> bool:
     from decompnet.forks import ghidra
@@ -969,12 +981,50 @@ def test_a_pc_game_built_with_gl_starts_in_harness_mode_and_its_function_matches
     net.claim(agent, slug, name)
     # the driver calls add as the original does (arguments on the stack) and takes its address as the original's
     # table does, so the linker emits it with the standard convention rather than choosing one from the call
-    (fp.root / "harness" / "game.drv.cpp").write_text(
-        '#include "common.h"\n\ns32 func_00401000(s32 a, s32 b);\n'
-        'extern "C" __declspec(dllexport) void *keep_00401000 = reinterpret_cast<void *>(&func_00401000);\n\n'
-        'extern "C" __declspec(dllexport) s32 HarnessEntry(s32 a, s32 b)\n{\n    return func_00401000(a, b);\n}\n',
-        encoding="utf-8")
+    (fp.root / "harness" / "game.drv.cpp").write_text(PC_DRIVER, encoding="utf-8")
     res = net.attempt(agent, name, "s32 func_00401000(s32 a, s32 b) { return a + b; }\n", slug)
     assert res["matched"], res["text"]
     report = json.loads((net.forks.work(slug)[1].root / "build" / fp.manifest["version"] / "src" / "auto" / "game.ltcg.json").read_text())
+    assert report["functions"][name]["conflicts"] == [] and report["problems"] == []
+
+
+@pytest.mark.parametrize("game", ["demo", "pc_ltcg"], ids=["xbox", "pc"])
+def test_patches_and_recipes_are_judged_through_the_harness(game, request, tmp_path):
+    """compile_patch and try_recipes on a /GL unit, as compile_and_diff: with the driver's link, not the plain build,
+    and a preview leaves the source as it was."""
+    program = request.getfixturevalue(game)
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    slug = net.import_rom(program[0], confirmed=True, log=lambda *_: None)
+    fp = net.forks.get(slug)[1]
+    if game == "demo":
+        name, unit, address = _function(net, slug, program[1], ABS_S32)
+        driver, right = DRIVER.format(address=address), ABS_C.format(address=address)
+        good = "v < 0 ? -v : v"
+    else:
+        info = json.loads((fp.root / "config" / fp.manifest["version"] / "functions.json").read_text())
+        unit, name = "game", next(f["name"] for f in info["units"]["game"] if f["addr"] == 0x401000)
+        driver, right, good = PC_DRIVER, "s32 func_00401000(s32 a, s32 b)\n{\n    return a + b;\n}\n", "a + b"
+    (fp.root / "harness" / f"{unit}.drv.cpp").write_text(driver)
+    agent, _ = net.local_agent("ltcg-patches")
+    first = good.split()[0]
+    assert not net.attempt(agent, name, right.replace(good, f"{first} * 3"), slug)["matched"]
+
+    def call(tool, **args):
+        brief = tools.call(net, agent, slug, "function_brief", {"function": name})
+        revision = re.search("revision: ([0-9a-f]{64})", brief)[1]
+        return tools.call(net, agent, slug, tool, {"function": name, "revision": revision} | args)
+    patched = call("compile_patch", edits=[{"old": f"{first} * 3", "new": f"{first} * 5"}])
+    assert "revision:" in patched and "BUILD ERROR" not in patched, patched
+    source = fp.root / fp.unit(net._function(name, slug)["unit"]).source
+    before = source.read_bytes()
+    now = next(f"{first} * {n}" for n in (5, 3) if f"{first} * {n}".encode() in before)  # (the better of the two)
+    recipes = [{"name": "worse", "edits": [{"old": now, "new": f"{first} * 7"}]},
+               {"name": "right", "edits": [{"old": now, "new": good}]}]
+    preview = call("try_recipes", recipes=recipes)
+    assert "Preview only" in preview and "100%" in preview, preview
+    assert source.read_bytes() == before and net._function(name, slug)["status"] != "matched"
+    applied = call("try_recipes", recipes=recipes, apply=True)
+    assert "Applying right" in applied and net._function(name, slug)["status"] == "matched", applied
+    built = net.forks.work(slug)[1].unit(net._function(name, slug)["unit"]).base
+    report = json.loads(built.with_suffix(".ltcg.json").read_text())
     assert report["functions"][name]["conflicts"] == [] and report["problems"] == []

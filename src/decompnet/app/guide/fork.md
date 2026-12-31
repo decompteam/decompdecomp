@@ -94,4 +94,7 @@ previews up to eight named edit sets and restores the source; `apply=true` rejud
 and keeps only a strictly better winner. Refresh the brief after a stale revision.
 Both count against the claim's compile limit: a patch is a compile, and a batch of
 recipes is one compile unless it applies a better winner.
-Shared declarations still belong in `edit_file`. Full details: decompdecomp's own documentation, `docs/COMPILE_PATCHES.md` (outside your project).
+An edit is `{"old": ..., "new": ...}`, up to 16 at once, and each old text must occur exactly once in the
+definition. A recipe is `{"name": ..., "edits": [...]}`. Only that function may change: shared declarations,
+includes and `#if` lines belong in `edit_file`. Work on other functions doesn't make a revision stale; a change
+to this file, a header, its compiler or flags, or a name its code uses does.

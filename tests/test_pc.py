@@ -5602,7 +5602,7 @@ def test_a_dll_changed_in_the_project_is_read_again_without_the_program_changing
         os.utime(path, (old, old))
     assert scratch_pe.data_bytes(root, manifest, 0x10011000, 6) == bytes.fromhex("a110100110c3")
     assert scratch_pe.data_bytes(root, manifest, 0x401000, 3) == bytes.fromhex("33c0c3")
-    assert len(parsed) == 4  # the .exe and its two DLLs, once (the .exe twice: programs reads it too, as before)
+    assert len(parsed) == 3  # the .exe and its two DLLs, once
     assert len(loaded) == 1  # (functions.json once: until it changes, the DLLs are the ones the key names)
     mine = [k for k in scratch_pe._PROGRAMS if Path(k[0][0]) == exe]
     assert len(mine) == 1 and [Path(path) for path, _ in mine[0]] == [exe, config, engine, logic]
@@ -5612,17 +5612,17 @@ def test_a_dll_changed_in_the_project_is_read_again_without_the_program_changing
     assert scratch_pe.data_bytes(root, manifest, 0x10011000, 6) == bytes.fromhex("3310100110c3")
     assert "33 10 10 01 10 c3" in scratch_pe.read_data(root, manifest, "D_10011000", 8)
     mine = [k for k in scratch_pe._PROGRAMS if Path(k[0][0]) == exe]
-    assert len(parsed) == 8 and len(mine) == 1  # (parsed again, once; replaced the stale entry for this project)
+    assert len(parsed) == 6 and len(mine) == 1  # (parsed again, once; replaced the stale entry for this project)
     engine.unlink()
     assert scratch_pe.data_bytes(root, manifest, 0x10011000, 6) is None
     with pytest.raises(OSError):
         scratch_pe.read_data(root, manifest, "D_10011000", 8)
-    assert len(parsed) == 10  # (each read the .exe, then looked for engine.dll and stopped: nothing is kept)
+    assert len(parsed) == 8  # (each read the .exe, then looked for engine.dll and stopped: nothing is kept)
     info = json.loads(config.read_text())
     info["modules"] = [m for m in info["modules"] if m["name"] != "engine"]
     config.write_text(json.dumps(info))
     assert scratch_pe.data_bytes(root, manifest, 0x10011000, 6) == bytes.fromhex("3310100110c3")
-    assert len(parsed) == 13  # (the .exe twice and logic.dll: what functions.json names now)
+    assert len(parsed) == 10  # (the .exe and logic.dll: what functions.json names now)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows' st_ctime is the file's creation time, which a rewrite "
