@@ -298,10 +298,14 @@ WITH_UNSAVED = (f"WITH attempts AS (SELECT {', '.join(TRY_COLUMNS)} FROM main.at
 ANALYSIS_LIMIT = 400  # rows PRAGMA optimize reads per index: enough for the planner, quick on a big database
 
 
+BUSY_WAIT_SECONDS = 30  # a write waits this long for another process to let go (Python's default is 5)
+
+
 class Store:
     def __init__(self, path: str | Path):
         self.path = str(path)
-        self.conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        self.conn = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None,
+                                    timeout=BUSY_WAIT_SECONDS)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute(f"PRAGMA synchronous={SYNCHRONOUS}")

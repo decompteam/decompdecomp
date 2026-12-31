@@ -89,6 +89,10 @@ def file_log(path: Path) -> logging.Logger:
 
     def uncaught(kind, value, tb):
         logger.critical("uncaught error", exc_info=(kind, value, tb))
+        if sys.stderr is None and not issubclass(kind, KeyboardInterrupt):  # pythonw: the app would just vanish
+            from . import window
+
+            window.tell_desktop("decompdecomp stopped with an error", f"{value}\n\nThe log says more: {path}")
         sys.__excepthook__(kind, value, tb)
     sys.excepthook = uncaught
     threading.excepthook = lambda a: logger.critical("uncaught error in thread %s", a.thread.name if a.thread else "?",
