@@ -559,10 +559,16 @@ class BriefMixin:
         if addr is None:
             raise NetworkError(f"`{what}` is not an address or a known symbol")
         length = max(4, min(int(length), 512))
+        sym = syms.containing(addr)
         data = self.reader(proj)(addr, length)
-        head = f"{syms.label(addr)} at 0x{addr:08X}"
+        tail_seg = None
+        if data is None and not (sym and sym.kind == "bss"):
+            if (tail := self._read_tail(proj, addr, length)) is not None:
+                data, tail_seg = tail
+                if syms.overlaps_bss(addr, len(data)):
+                    data, tail_seg = None, None
+        head = f"{syms.label(addr)} at 0x{addr:08X}" + (f" (tail of {tail_seg})" if tail_seg else "")
         if data is None:
-            sym = syms.by_addr.get(addr)
             if sym and sym.kind == "bss":
                 return f"{head}: uninitialized data (.bss), {sym.size} bytes; it starts as zeros at boot."
             return f"{head}: not in a loaded part of the ROM (maybe .bss, or a segment that isn't split yet)."

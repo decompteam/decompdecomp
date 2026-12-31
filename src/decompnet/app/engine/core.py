@@ -8,14 +8,77 @@ import hashlib
 import json
 import re
 import secrets
+import struct
 import threading
 from pathlib import Path
+from typing import NamedTuple
 
 from ... import consoles, hostenv
+from ...arch import mips
 from ...network import Agent, Network, NetworkError, hash_token
 from ...rom import split
 from ...rom.symbols import Symbol, SymbolTable
 from .common import _ADDRESS
+
+
+class _OverlayReadError(NetworkError, split.RomError):
+    """Ambiguous overlay read: a NetworkError for direct callers and a RomError for the linker."""
+
+
+class _RomData(NamedTuple):
+    """A project's loaded ROM image, mapped segments, and splat tail/bss layout, published atomically as one entry."""
+
+    rom: bytes
+    segments: list[split.Segment]
+    tails: dict[tuple[int, int, int], int]
+    bss_ranges: list[tuple[int, int]]
+
+
+def _mips_tail_refs(code: bytes, big_endian: bool) -> tuple[set[int], bool]:
+    """Addresses formed by `lui` + low-half pairs in MIPS `code`, and whether `code` has an indirect `jr`."""
+    count = len(code) // 4
+    if not count:
+        return set(), False
+    words = struct.unpack((">" if big_endian else "<") + f"{count}I", code[:count * 4])
+    hi: dict[int, int] = {}
+    refs: set[int] = set()
+    has_jr = False
+    for w in words:
+        op = w >> 26
+        if op == 0:  # SPECIAL
+            funct = w & 0x3F
+            rs, rt, rd = (w >> 21) & 0x1F, (w >> 16) & 0x1F, (w >> 11) & 0x1F
+            if funct == 0x08 and rs != 31:  # jr to a non-$ra register
+                has_jr = True
+            elif funct in (0x20, 0x21, 0x22, 0x23, 0x2C, 0x2D, 0x2E, 0x2F):  # add/addu/sub/subu (32/64)
+                if rd:
+                    if rs in hi and rt not in hi:
+                        hi[rd] = hi[rs]
+                    elif rt in hi and rs not in hi and funct in (0x20, 0x21, 0x2C, 0x2D):
+                        hi[rd] = hi[rt]
+                    else:
+                        hi.pop(rd, None)
+            elif funct == 0x25 and rt == 0 and rs in hi and rd:  # move rd, rs (`or rd, rs, $zero`)
+                hi[rd] = hi[rs]
+            elif rd:
+                hi.pop(rd, None)
+        elif op == 0x0F:  # lui
+            rt = (w >> 16) & 0x1F
+            if rt:
+                hi[rt] = (w & 0xFFFF) << 16
+        elif op in (0x08, 0x09, 0x18, 0x19, 0x23, 0x27, 0x37):  # addi/addiu/daddi/daddiu/lw/lwu/ld
+            rs, rt = (w >> 21) & 0x1F, (w >> 16) & 0x1F
+            if rs in hi:
+                refs.add((hi[rs] + mips.signed_immediate(w)) & 0xFFFFFFFF)
+            hi.pop(rt, None)
+        elif op == 0x0D:  # ori
+            rs, rt = (w >> 21) & 0x1F, (w >> 16) & 0x1F
+            if rs in hi:
+                refs.add((hi[rs] | (w & 0xFFFF)) & 0xFFFFFFFF)
+            hi.pop(rt, None)
+        elif op in (0x0A, 0x0B, 0x0C, 0x0E, 0x20, 0x21, 0x22, 0x24, 0x25, 0x26):  # other GPR-writing I-type ops
+            hi.pop((w >> 16) & 0x1F, None)
+    return refs, has_jr
 
 # Settings parsed, by their text: GTA San Andreas's are 193 KB, and one request read them 4 to 12 times (a range
 # check after a match, 462 times). A few versions are kept: each change of a project's settings is a new text.
@@ -30,7 +93,8 @@ class Core(Network):
         self.workspace = Path(workspace)
         self._syms: dict[int, SymbolTable] = {}
         self._sym_override: dict[int, SymbolTable] = {}
-        self._roms: dict[int, tuple[bytes, list[split.Segment]]] = {}
+        self._roms: dict[int, _RomData] = {}
+        self._rom_lock = threading.Lock()
         self._xrefs: dict[int, dict] = {}
         self._draft_locks: dict[int, threading.Lock] = {}  # function id -> held while its machine draft is made
         self._headers: dict[tuple, object] = {}  # (project id, header version, for m2c) -> its declarations
@@ -203,36 +267,150 @@ class Core(Network):
             self._syms[project_id] = table
         return self._syms[project_id]
 
-    def _rom(self, proj) -> tuple[bytes, list[split.Segment]]:
-        if proj["id"] not in self._roms:
+    def _rom_data(self, proj) -> _RomData:
+        """Load and cache a project's ROM bytes, segments, and splat tail/bss layout as one atomic entry.
+
+        All four fields are published together only after `splat.yaml` finishes parsing, serialized under `_rom_lock`,
+        so concurrent first compiles wait for the complete entry rather than seeing the ROM loaded with empty tails
+        (which would make `verify_data` skip constants in the tail).
+        """
+        pid = proj["id"]
+        entry = self._roms.get(pid)
+        if entry is not None:
+            return entry
+        with self._rom_lock:
+            entry = self._roms.get(pid)
+            if entry is not None:
+                return entry
             cfg = self.cfg(proj)
-            rom = (Path(proj["root"]) / cfg["rom"]["file"]).read_bytes()
+            root = Path(proj["root"])
+            rom = (root / cfg["rom"]["file"]).read_bytes()
             segs = [split.Segment(**s) for s in cfg["segments"]]
-            self._roms[proj["id"]] = (rom, segs)
-        return self._roms[proj["id"]]
+            tails, bss_ranges = self._load_rom_layout(root, len(rom), cfg)
+            entry = _RomData(rom, segs, tails, bss_ranges)
+            self._roms[pid] = entry
+            return entry
+
+    def _clear_rom_cache(self, pid: int) -> None:
+        with self._rom_lock:
+            self._roms.pop(pid, None)
+
+    def _rom(self, proj) -> tuple[bytes, list[split.Segment]]:
+        cached = self._rom_data(proj)
+        return cached.rom, cached.segments
+
+    @staticmethod
+    def _load_rom_layout(root: Path, rom_size: int, cfg: dict) -> tuple[dict[tuple[int, int, int], int], list[tuple[int, int]]]:
+        """Per-segment ROM tail bounds and declared `.bss` ranges from the project's splat config, or empty for
+        non-splat layouts and when no readable splat config is on disk (never fall back to unmapped gaps, which
+        would lose `main`'s `.bss` protection)."""
+        if consoles.of(cfg).layout != "splat" or not root.is_dir():
+            return {}, []
+        import yaml
+
+        for path in sorted(root.glob("*.yaml")):
+            try:
+                loaded = split.splat_tail_layout(path, rom_size)
+            except (OSError, yaml.YAMLError, ValueError, TypeError, KeyError):
+                continue
+            if loaded is not None:
+                return loaded
+        return {}, []
+
+    def _tail_jump_table_bytes(self, proj, seg: split.Segment, rom: bytes, end: int, addr: int, n: int,
+                               big_endian: bool) -> int:
+        """Number of verified jump-table bytes at `addr` in `seg`'s tail (clamped to `n`), or 0 if not a jump table."""
+        at = seg.rom_start + addr - seg.vram
+        seg_vram_end = seg.vram + (seg.rom_end - seg.rom_start)
+        fmt = ">I" if big_endian else "<I"
+        w0, w1 = struct.unpack_from(">2I" if big_endian else "<2I", rom, at)
+        if w0 % 4 or w1 % 4 or not (seg.vram <= w0 < seg_vram_end and seg.vram <= w1 < seg_vram_end):
+            return 0
+        rows = self.store.all(
+            "SELECT vram, size, rom_offset, target, relocs FROM functions "
+            "WHERE project_id=? AND vram<=? AND vram+size>? AND target IS NOT NULL",
+            proj["id"], w0, w0)
+        fn = next((r for r in rows if r["rom_offset"] is not None
+                   and seg.rom_start + r["vram"] - seg.vram == r["rom_offset"]), None)
+        if fn is None:
+            return 0
+        fn_lo, fn_hi = fn["vram"], fn["vram"] + fn["size"]
+        if not (fn_lo <= w1 < fn_hi) or (w0 == fn_lo and w1 == fn_lo):
+            return 0
+        refs, has_jr = _mips_tail_refs(fn["target"], big_endian)
+        if not has_jr:
+            return 0
+        refs |= {ref_addr for _, _, ref_addr in json.loads(fn["relocs"] or "[]")}
+        run_start = addr
+        while run_start - 4 >= seg_vram_end:
+            prev_at = seg.rom_start + (run_start - 4) - seg.vram
+            w, = struct.unpack_from(fmt, rom, prev_at)
+            if w % 4 or not (fn_lo <= w < fn_hi):
+                break
+            run_start -= 4
+        if not any(run_start <= ref <= addr and ref % 4 == 0 for ref in refs):
+            return 0
+        limit = min(n, end - at)
+        valid = 0
+        while valid + 4 <= limit:
+            w, = struct.unpack_from(fmt, rom, at + valid)
+            if w % 4 or not (fn_lo <= w < fn_hi):
+                break
+            valid += 4
+        return valid
+
+    def _read_tail(self, proj, addr: int, n: int) -> tuple[bytes, str] | None:
+        """Read a verified switch jump table from the immediately preceding segment's trailing `bin` gap (#312).
+
+        Used by `read_data` when no mapped segment covers `addr`. Because an unsplit overlay's `bin` gap in ROM
+        extends past its `.rodata` into `.data`, unlabelled overlay `.bss`, and megabytes of unrelated assets, this
+        rejects declared `.bss` ranges, never skips over a closer mapped segment (like `main`), and returns bytes
+        only for a contiguous run of aligned pointers into a function of that segment that actually jumps through
+        the table.
+        """
+        if n < 0 or addr % 4:
+            return None
+        cached = self._rom_data(proj)
+        rom, segs, tails, bss_ranges = cached.rom, cached.segments, cached.tails, cached.bss_ranges
+        if any(lo <= addr < hi for lo, hi in bss_ranges):
+            return None
+        if any(s.contains(addr, 1) for s in segs):
+            return None
+        # Pick the immediately preceding mapped segment(s) in VRAM across ALL segments, not just ones with tails,
+        # so a segment with no tail (like `main`) is never skipped in favor of an earlier overlay's multi-MB bin gap.
+        preceding = [(s.vram + (s.rom_end - s.rom_start), s) for s in segs
+                     if s.vram + (s.rom_end - s.rom_start) <= addr]
+        if not preceding:
+            return None
+        nearest = max(vram_end for vram_end, _ in preceding)
+        vram_ceil = min(
+            [*(lo for lo, _ in bss_ranges if lo > addr), *(s.vram for s in segs if s.vram > addr)],
+            default=1 << 32,
+        )
+        best = []
+        for vram_end, s in preceding:
+            if vram_end != nearest:
+                continue
+            end = min(split.tail_end(s, segs, len(rom), tails), s.rom_start + vram_ceil - s.vram)
+            if end > s.rom_end and s.rom_start + addr - s.vram + 8 <= end:
+                best.append((s, end))
+        offsets = {s.rom_start + addr - s.vram for s, _ in best}
+        if len(offsets) != 1:
+            return None
+        seg, end = best[0]
+        at = offsets.pop()
+        big_endian = bool(self.cfg(proj).get("big_endian", True))
+        jtbl_len = self._tail_jump_table_bytes(proj, seg, rom, end, addr, n, big_endian)
+        if not jtbl_len:
+            return None
+        return rom[at:at + jtbl_len], seg.name
 
     def reader(self, proj, fn=None):
-        """Read helpers and constants from the caller's overlay, then unambiguous shared segments."""
-        rom, segs = self._rom(proj)
-        preferred = []
-        if fn is not None and fn["rom_offset"] is not None:
-            preferred = [s for s in segs if s.contains(fn["vram"], fn["size"]) and
-                         s.rom_start + fn["vram"] - s.vram == fn["rom_offset"]]
-
-        def read(addr: int, n: int) -> bytes | None:
-            candidates = [s for s in preferred if s.contains(addr, n)]
-            if not candidates:
-                candidates = [s for s in segs if s.contains(addr, n)]
-            offsets = {s.rom_start + addr - s.vram for s in candidates}
-            # None means unbacked memory to the linker and skips verification. Ambiguity must fail instead.
-            if fn is not None and len(offsets) > 1:
-                raise NetworkError(f"Cannot verify bytes at 0x{addr:X}: multiple ROM overlays cover this address "
-                                   "and the caller's ROM offset does not select one.")
-            if candidates:
-                at = candidates[0].rom_start + addr - candidates[0].vram
-                return rom[at:at + n]
-            return None
-        return read
+        """Read helpers and constants from the caller's overlay (and its `.rodata` bin tail, #312), then
+        unambiguous shared segments."""
+        cached = self._rom_data(proj)
+        caller = (fn["vram"], fn["size"], fn["rom_offset"]) if fn is not None else None
+        return split.rom_reader(cached.rom, cached.segments, cached.tails, caller, error=_OverlayReadError)
 
     def _function(self, name: str, project: str | None):
         """Functions can also be named by address (0x80001234), handy for agents reading assembly, and the way

@@ -415,7 +415,9 @@ class JudgeMixin:
         if cand is None:
             return False, None, "the function isn't in what it compiled to"
         d = scoring.diff(self._target_obj(fn, proj), cand)
-        return (verdict if verdict is not None else d.bytes_match), d, ""
+        if verdict is not None:
+            d = scoring.DiffResult(0 if verdict else max(1, d.score), d.max_score, d.rows, verdict)
+        return d.bytes_match, d, ""
 
     def _source_of(self, fn) -> str | None:
         """A function's best C, else its latest attempt."""

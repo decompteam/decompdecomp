@@ -98,27 +98,193 @@ class SplitResult:
     image: str = ""  # the flat image splat reads (the ROM itself, or one made from an ELF)
 
 
+def _segment_start(seg) -> int | None:
+    if isinstance(seg, list):
+        return int(seg[0]) if seg else None
+    if isinstance(seg, dict) and seg.get("start") is not None:
+        return int(seg["start"])
+    return None
+
+
+def _segment_type(seg) -> str:
+    if isinstance(seg, list):
+        return str(seg[1]) if len(seg) > 1 else ""
+    if isinstance(seg, dict):
+        return str(seg.get("type") or "")
+    return ""
+
+
+_BSS_TYPES = {"bss", ".bss", "sbss", ".sbss"}
+
+
+def _has_bss(seg: dict) -> bool:
+    if int(seg.get("bss_size") or 0) > 0:
+        return True
+    for sub in seg.get("subsegments") or ():
+        if isinstance(sub, dict) and sub.get("type") in _BSS_TYPES:
+            return True
+        if isinstance(sub, list) and len(sub) > 1 and sub[1] in _BSS_TYPES:
+            return True
+    return False
+
+
 def segments_from_config(path: Path) -> list[Segment]:
     """Code segments (ROM range + load address) from a splat config."""
     import yaml
 
     cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
     raw = cfg.get("segments", [])
-
-    def start_of(seg):
-        if isinstance(seg, list):
-            return seg[0]
-        return seg.get("start")
-
     out = []
     for i, seg in enumerate(raw):
         if not isinstance(seg, dict) or "vram" not in seg or seg.get("type") != "code":
             continue
-        nxt = next((start_of(s) for s in raw[i + 1:] if start_of(s) is not None), None)
+        nxt = next((_segment_start(s) for s in raw[i + 1:] if _segment_start(s) is not None), None)
         if nxt is None:
             continue
         out.append(Segment(seg.get("name", f"{seg['start']:X}"), int(seg["start"]), int(nxt), int(seg["vram"])))
     return out
+
+
+def splat_tail_layout(path: Path, rom_size: int) -> tuple[dict[tuple[int, int, int], int], list[tuple[int, int]]] | None:
+    """Per-segment trailing `bin` ROM ends and declared `(vram_start, vram_end)` `.bss` ranges from a splat config (#312).
+
+    Discovered overlays end at their last return and put `{type: bin, start: end}` right after them so splat does not
+    disassemble `.rodata`/`.data` as code; their `.rodata` (jump tables, float constants) still sits in that `bin`
+    gap at the same `rom_start - vram` offset. A code segment that declares `.bss` (like `main` or a PS2 program) or
+    is followed by `pad` or a `bss` segment ends at `.bss`, not `.rodata`, so its gap is not mapped. Returns `None`
+    when `path` is not a splat config with a `segments` list.
+    """
+    import yaml
+
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("segments"), list):
+        return None
+    raw = cfg["segments"]
+    starts = [_segment_start(s) for s in raw]
+    tails: dict[tuple[int, int, int], int] = {}
+    bss_ranges: list[tuple[int, int]] = []
+    for i, seg in enumerate(raw):
+        if isinstance(seg, dict) and _segment_type(seg) in _BSS_TYPES and seg.get("vram") is not None:
+            size = int(seg.get("bss_size") or seg.get("size") or 0)
+            if size > 0:
+                vram = int(seg["vram"])
+                bss_ranges.append((vram, vram + size))
+            continue
+        if not isinstance(seg, dict) or "vram" not in seg or seg.get("type") != "code":
+            continue
+        start = starts[i]
+        if start is None:
+            continue
+        nxt_idx = next((j for j in range(i + 1, len(raw)) if starts[j] is not None), None)
+        if nxt_idx is None:
+            continue
+        end = starts[nxt_idx]
+        vram = int(seg["vram"])
+        bss_size = int(seg.get("bss_size") or 0)
+        if bss_size > 0:
+            bss_vram = next(
+                (int(sub["vram"]) for sub in seg.get("subsegments") or ()
+                 if isinstance(sub, dict) and sub.get("type") in _BSS_TYPES and sub.get("vram") is not None),
+                int(seg["bss_vram"]) if seg.get("bss_vram") is not None else vram + end - start,
+            )
+            bss_ranges.append((bss_vram, bss_vram + bss_size))
+        key = (start, end, vram)
+        nxt = raw[nxt_idx]
+        nxt_vram = int(nxt["vram"]) if isinstance(nxt, dict) and nxt.get("vram") is not None else None
+        if (_has_bss(seg) or any(_segment_type(raw[j]) in _BSS_TYPES for j in range(i + 1, nxt_idx))
+                or _segment_type(nxt) != "bin" or (nxt_vram is not None and nxt_vram != vram + end - start)):
+            tails[key] = end
+            continue
+        bin_end = next((starts[j] for j in range(nxt_idx + 1, len(raw)) if starts[j] is not None), rom_size)
+        tails[key] = max(end, min(bin_end, rom_size))
+    return tails, bss_ranges
+
+
+def tail_ends_from_config(path: Path, rom_size: int) -> dict[tuple[int, int, int], int] | None:
+    """ROM end of each code segment's immediately following `bin` gap, keyed by `(rom_start, rom_end, vram)` (#312)."""
+    loaded = splat_tail_layout(path, rom_size)
+    return loaded[0] if loaded is not None else None
+
+
+def load_tail_ends(path: Path, rom_size: int) -> dict[tuple[int, int, int], int]:
+    """Per-segment ROM tail bounds from a splat config on disk, or `{}` when missing or unreadable."""
+    if not path.is_file():
+        return {}
+    import yaml
+
+    try:
+        tails = tail_ends_from_config(path, rom_size)
+    except (OSError, yaml.YAMLError, ValueError, TypeError, KeyError):
+        return {}
+    return tails or {}
+
+
+def tail_end(seg: Segment, segs: list[Segment], rom_size: int, tails: dict[tuple[int, int, int], int]) -> int:
+    """ROM end of the unmapped `bin` gap immediately after `seg` (where an overlay's `.rodata` can sit, #312).
+
+    Bounded by the next mapped segment in ROM and EOF so a tail read never crosses into another segment or past the
+    image; empty when another mapped segment spans `seg.rom_end` or `tails` has no tail for `seg` (declared `.bss`,
+    trailing `pad`, missing/unreadable config, or a non-splat layout).
+    """
+    if any(o.rom_start < seg.rom_end < o.rom_end for o in segs):
+        return seg.rom_end
+    next_start = min((o.rom_start for o in segs if o.rom_start >= seg.rom_end), default=rom_size)
+    limit = min(next_start, rom_size)
+    return max(seg.rom_end, min(tails.get((seg.rom_start, seg.rom_end, seg.vram), seg.rom_end), limit))
+
+
+def rom_reader(rom: bytes, segs: list[Segment], tails: dict[tuple[int, int, int], int],
+               caller: tuple[int, int, int | None] | None = None, *, error: type[Exception] = RomError):
+    """Build a `(addr, n, *, rodata=False, own=False)` reader over `rom` and its mapped `segs`.
+
+    `caller` is `(vram, size, rom_offset)` for a function being judged, or `None` for address-only callers.
+    When `rodata=True`, also check the caller's segment's trailing `bin` gap (`tails`). If `own=True` (data proven
+    to belong to the caller function itself, such as its switch jump table whose entries jump inside the function),
+    the caller's own tail selects over unrelated overlays mapped at the same VRAM just as `preferred` does for
+    mapped bytes. Otherwise, if another mapped segment covers any of `[addr, addr + n)` with different bytes, raise
+    `error` instead of silently hiding it. Non-rodata reads (`rodata=False`, e.g. `.data` or `.bss`) never read
+    unmapped tails so an overlay's `.bss` is not compared with unrelated ROM bytes.
+    """
+    preferred = []
+    if caller is not None and caller[2] is not None:
+        vram, size, rom_offset = caller
+        preferred = [s for s in segs if s.contains(vram, size) and s.rom_start + vram - s.vram == rom_offset]
+    preferred_tails = [(s, tail_end(s, segs, len(rom), tails)) for s in preferred]
+
+    def read(addr: int, n: int, *, rodata: bool = False, own: bool = False) -> bytes | None:
+        if n < 0:
+            return None
+        candidates = [s for s in preferred if s.contains(addr, n)]
+        if not candidates:
+            tail_hits = ([s for s, end in preferred_tails
+                          if end > s.rom_end and s.vram <= addr and s.rom_start + addr - s.vram + n <= end]
+                         if rodata and preferred_tails else [])
+            if own and tail_hits:
+                candidates = tail_hits
+            else:
+                candidates = [s for s in segs if s.contains(addr, n)]
+                if tail_hits:
+                    overlapping = [s for s in segs if s.vram < addr + n and addr < s.vram + (s.rom_end - s.rom_start)]
+                    for t in tail_hits:
+                        t_at = t.rom_start + addr - t.vram
+                        for m in overlapping:
+                            lo, hi = max(addr, m.vram), min(addr + n, m.vram + (m.rom_end - m.rom_start))
+                            m_at = m.rom_start + lo - m.vram
+                            if rom[t_at + (lo - addr):t_at + (hi - addr)] != rom[m_at:m_at + (hi - lo)]:
+                                raise error(f"Cannot verify bytes at 0x{addr:X}: multiple ROM overlays cover this "
+                                            "address and the caller's ROM offset does not select one.")
+                    if not candidates:
+                        candidates = tail_hits
+        offsets = {s.rom_start + addr - s.vram for s in candidates}
+        # None means unbacked memory to the linker and skips verification. Ambiguity must fail instead.
+        if caller is not None and len(offsets) > 1:
+            raise error(f"Cannot verify bytes at 0x{addr:X}: multiple ROM overlays cover this address "
+                        "and the caller's ROM offset does not select one.")
+        if candidates:
+            at = candidates[0].rom_start + addr - candidates[0].vram
+            return rom[at:at + n]
+        return None
+    return read
 
 
 def code_ranges(path: Path) -> list[tuple[int, int, int]]:

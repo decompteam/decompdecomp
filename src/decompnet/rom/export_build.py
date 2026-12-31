@@ -387,14 +387,12 @@ def check(name: str) -> bool:
     target = match.target_from_split(rf, table.resolve, big, B.get("gp") or 0)
     image = (ROOT / B["image"]).read_bytes()
 
-    def read(addr: int, n: int) -> bytes | None:
-        for seg in B["segments"]:
-            if seg["kind"] == "code":
-                size = (seg["end"] if seg["end"] is not None else len(image)) - seg["start"]
-                if seg["vram"] <= addr and addr + n <= seg["vram"] + size:
-                    at = seg["start"] + addr - seg["vram"]
-                    return image[at:at + n]
-        return None
+    segs = B["segments"]
+    code_segs = [split.Segment(s["name"], s["start"], min(s["end"] if s["end"] is not None else len(image), len(image)),
+                               s["vram"])
+                 for s in segs if s["kind"] == "code"]
+    tails = split.load_tail_ends(ROOT / "splat.yaml", len(image))
+    read = split.rom_reader(image, code_segs, tails, (fn["vram"], len(target.code), fn["rom"]))
 
     cfg = compiler_config(ROOT, {"compiler": compiler_for(B, fn["vram"])})
     text = (ROOT / src).read_text(encoding="utf-8")
