@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import sqlite3
 import stat
 import struct
 import threading
@@ -13,6 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from decompnet import consoles
+from decompnet.app import forkengine
 from decompnet.app.engine import RomNetwork
 from decompnet.app.forkengine import ForkEngine
 from decompnet.forks import project as fork_project
@@ -749,6 +753,148 @@ def test_linking_keeps_a_character_of_configure_py_that_isnt_utf8(tmp_path, monk
     backup.write_bytes(original)
     assert net.forks._restore_link_trial(fp)
     assert conf.read_bytes() == original
+
+
+SJIS = b"// \x83\x7d\x83\x8a\x83\x49\n"  # a Shift-JIS comment: not UTF-8
+
+
+def test_every_byte_of_a_source_file_survives_a_round_trip_and_its_text_is_ordinary_unicode():
+    everything = bytes(range(256)).replace(b"\r", b"") + SJIS + "é日本🎮".encode()
+    text = fork_project.source_text(everything)
+    assert fork_project.source_bytes(text) == everything.replace(b"\n", os.linesep.encode())
+    assert json.loads(json.dumps(text)) == text and text.encode()  # (a hash, a reply, an API request)
+    assert sqlite3.connect(":memory:").execute("SELECT ?", (text,)).fetchone()[0] == text
+
+
+@pytest.mark.parametrize("refused", [False, True], ids=["kept", "undone"])
+def test_an_edit_keeps_the_files_bytes_that_arent_utf8(tmp_path, monkeypatch, refused):
+    """An edit anywhere in a file saved every Shift-JIS comment in it as "\ufffd"s, and so did undoing it."""
+    net, slug, _proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c"])
+    _stub_fork_build(monkeypatch, fp, rep, lambda self, log=lambda *_: None: (True, "ok"))
+    path = fp.root / "src/a.c"
+    original = SJIS + path.read_bytes().replace(b"\r\n", b"\n")  # (one line end: an edit evens out mixed ones)
+    path.write_bytes(original)
+    (fp.root / "build/a.o").write_bytes(b"")  # (it built before the edit)
+    monkeypatch.setattr(fork_project.ForkProject, "diff", lambda self, u, s: SimpleNamespace(
+        unit_scores={"fn_a": 50.0 if refused and b"return 1" in (self.root / u.source).read_bytes() else 100.0}))
+    agent, _ = net.local_agent("claude-1")
+    said = net.forks.edit_file(agent, slug, "src/a.c", "return 0;", "return 1;", "m")
+    assert said.startswith("❌" if refused else "✅")
+    assert path.read_bytes() == (original if refused else original.replace(b"return 0;", b"return 1;"))
+    # and an agent can name the odd characters it was shown
+    shown = net.forks.read_file(slug, "src/a.c").splitlines()[1][7:]
+    if not refused:
+        assert net.forks.edit_file(agent, slug, "src/a.c", shown, shown + " x", "m").startswith("✅")
+        assert path.read_bytes().startswith(SJIS[:-1] + b" x\n")
+
+
+def test_a_compile_keeps_the_files_bytes_that_arent_utf8_and_the_codes_own(tmp_path, monkeypatch):
+    """The same for compile_and_diff, whose code goes through the database too (its best attempt can be put back)."""
+    net, slug, proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c"])
+    _stub_fork_build(monkeypatch, fp, rep, lambda self, log=lambda *_: None: (True, "ok"))
+    with net.store.tx() as db:
+        db.execute("INSERT INTO functions(project_id,name,size,n_insns,status,unit,meta) VALUES(?,?,16,4,'open','a','{}')",
+                   (proj["id"], "fn_a"))
+    path = fp.root / "src/a.c"
+    path.write_bytes(SJIS + path.read_bytes().replace(b"\r\n", b"\n"))
+    monkeypatch.setattr(fork_project.ForkProject, "diff", lambda self, u, s: SimpleNamespace(
+        unit_scores={"fn_a": 60.0}, match_percent=60.0, matched=False, literals=[], renamed=[], rows=[], notes=[],
+        render=lambda *a, **k: ""))
+    agent, _ = net.local_agent("claude-1")
+    net.claim_row(agent, slug, "fn_a", "easiest")
+    code = b'int fn_a(void) { return puts("' + SJIS[3:-1] + b'"); }'
+    net.compile_and_diff(agent, "fn_a", fork_project.source_text(code), slug)
+    assert path.read_bytes() == SJIS + code + b"\n"
+    best = net.store.one("SELECT best_source FROM functions WHERE name='fn_a'")["best_source"]
+    assert fork_project.source_bytes(best).strip() == code
+
+
+def test_files_get_a_source_in_a_configure_py_that_isnt_utf8(tmp_path, monkeypatch):
+    """start_files stopped with a decoding error, which nobody could act on."""
+    net, slug, _proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c"])
+    conf = fp.root / "configure.py"
+    conf.write_bytes(conf.read_bytes() + b"# caf\xe9\n")
+    original = conf.read_bytes()
+    _stub_fork_build(monkeypatch, fp, rep, lambda self, log=lambda *_: None: (False, "no"))
+    monkeypatch.setattr(ForkEngine, "_modules", lambda *a: {})
+    monkeypatch.setattr(ForkEngine, "_code_without_files", lambda *a: (["src/b.c"], []))
+    with pytest.raises((NetworkError, fork_project.ForkError), match="build identically"):
+        net.forks.start_files(slug)
+    assert conf.read_bytes() == original
+
+
+def _with_ends(path, newline: str) -> bytes:
+    """Give a file these line ends ("mixed": one line has the other one)."""
+    data = path.read_bytes().replace(b"\r\n", b"\n") + b"// one\n// two\n"
+    data = data.replace(b"\n", b"\r\n") if newline == "\r\n" else data
+    path.write_bytes(data.replace(b"\n", b"\r\n", 1) if newline == "mixed" else data)
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("system", ["\n", "\r\n"], ids=["linux", "windows"])
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "mixed"], ids=["lf", "crlf", "mixed"])
+@pytest.mark.parametrize("refused", [False, True], ids=["kept", "undone"])
+def test_an_edit_and_a_compile_keep_the_files_line_ends(tmp_path, monkeypatch, system, newline, refused):
+    """On Windows an edit of one line rewrote every line of a file git keeps with "\\n", and so did undoing it."""
+    monkeypatch.setattr(fork_project.os, "linesep", system)
+    net, slug, proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c"])
+    _stub_fork_build(monkeypatch, fp, rep, lambda self, log=lambda *_: None: (True, "ok"))
+    with net.store.tx() as db:
+        db.execute("INSERT INTO functions(project_id,name,size,n_insns,status,unit,meta) VALUES(?,?,16,4,'open','a','{}')",
+                   (proj["id"], "fn_a"))
+    path = fp.root / "src/a.c"
+    original = _with_ends(path, newline)
+    (fp.root / "build/a.o").write_bytes(b"")
+    monkeypatch.setattr(fork_project.ForkProject, "diff", lambda self, u, s: SimpleNamespace(
+        unit_scores={"fn_a": 50.0 if refused and b"return 1" in (self.root / u.source).read_bytes() else 100.0}))
+    agent, _ = net.local_agent("claude-1")
+    said = net.forks.edit_file(agent, slug, "src/a.c", "return 0;", "return 1;", "m")
+    assert said.startswith("❌" if refused else "✅")
+    edited = original.replace(b"return 0;", b"return 1;")
+    assert path.read_bytes() == (original if refused else edited.replace(b"\r\n", b"\n") if newline == "mixed" else edited)
+
+    original = _with_ends(path, newline)
+    monkeypatch.setattr(ForkEngine, "_build_unit", lambda self, proj, fp, unit: (
+        b"return 7" not in path.read_bytes(), "error"))
+    net.claim_row(agent, slug, "fn_a", "easiest")
+    said = net.forks.attempt(agent, slug, "fn_a", "int fn_a(void) { return 7; }")
+    assert "BUILD ERROR" in said["text"] and path.read_bytes() == original
+
+
+def test_files_that_arent_split_off_leave_a_projects_line_ends(tmp_path, monkeypatch):
+    monkeypatch.setattr(fork_project.os, "linesep", "\r\n")
+    net, slug, _proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c"])
+    conf = fp.root / "configure.py"
+    original = _with_ends(conf, "mixed")
+    _stub_fork_build(monkeypatch, fp, rep, lambda self, log=lambda *_: None: (False, "no"))
+    monkeypatch.setattr(ForkEngine, "_modules", lambda *a: {})
+    monkeypatch.setattr(ForkEngine, "_code_without_files", lambda *a: (["src/b.c"], []))
+    with pytest.raises((NetworkError, fork_project.ForkError), match="build identically"):
+        net.forks.start_files(slug)
+    assert conf.read_bytes() == original
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_a_renames_config_and_sources_keep_their_line_ends(tmp_path, monkeypatch, newline):
+    """The sources and the game's symbols, renamed and put back."""
+    monkeypatch.setattr(fork_project.os, "linesep", "\r\n" if newline == "\n" else "\n")
+    path = tmp_path / "config" / "v" / "symbols.txt"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(f"old = .text:0x80003100;{newline}b = .text:0x80003200;{newline}".encode())
+    before = path.read_bytes()
+    saved = consoles.get("gc").rename_symbol(SimpleNamespace(root=tmp_path), "v", "old", "new")
+    assert path.read_bytes() == before.replace(b"old", b"new")
+    for p, text in saved.items():
+        forkengine._rewrite(p, text)
+    assert path.read_bytes() == before
+
+
+def test_a_search_finds_the_odd_bytes_a_read_shows(tmp_path):
+    net, slug, _proj, fp, _rep = _make_dtk_fork(tmp_path, ["src/a.c"])
+    path = fp.root / "src/a.c"
+    path.write_bytes(SJIS + path.read_bytes())
+    shown = net.forks.read_file(slug, "src/a.c").splitlines()[1][7:]
+    assert net.forks.search(slug, re.escape(shown)).startswith("src/a.c:1: ")
 
 
 def test_link_restore_preserves_configure_py_mode(tmp_path, monkeypatch):

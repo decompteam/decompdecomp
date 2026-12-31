@@ -3,12 +3,16 @@ to 181) and the only way to see the rest was another compile; and a target row l
 (`mulss xmm0, [_D_00412340]`) didn't say which constant, so agents spent read_data calls (or compiles) finding out."""
 
 import struct
+from unittest.mock import MagicMock
 
 import pytest
 
 from decompnet import scoring
-from decompnet.app.forkengine import with_constant_values
+from decompnet.app import compile_tools
+from decompnet.app.forkengine import ForkEngine, with_constant_values
+from decompnet.app.readable import Readability
 from decompnet.arch import x86
+from decompnet.forks.objdiff import FunctionDiff
 from decompnet.network import NetworkError
 
 from .test_claims import _game
@@ -22,6 +26,46 @@ def test_a_cut_diff_says_last_diff_shows_the_rest():
     text = scoring.render_rows(_rows(200))
     assert "more rows not shown: fix these first; last_diff(function) shows every row" in text
     assert "last_diff" not in scoring.render_rows(_rows(5))
+
+
+def test_a_diff_last_diff_doesnt_keep_never_names_it():
+    """A brief's cut diff sent agents to last_diff, which had no compile of theirs, or an older one."""
+    judged = scoring.DiffResult(1, 2, _rows(200), False)
+    forked = FunctionDiff("f", 50.0, _rows(200), 800, {}, [], {})
+    for d in (judged, forked):
+        assert "last_diff" in d.render()
+        said = d.render(more_hint=False)
+        assert "more rows not shown" in said and "last_diff" not in said
+    fn = {"n_insns": 200}
+    assert "last_diff" not in compile_tools._score_diff(None, None, MagicMock(platform="pc"), MagicMock(complete=False),
+                                                        fn, forked)["text"]
+    engine = MagicMock()
+    engine.work.return_value = ({}, MagicMock(), {})
+    engine.work.return_value[1].diff.return_value = forked
+    engine.work.return_value[1].unit.return_value.source = None
+    engine._data_used.return_value = engine._class_brief.return_value = engine._struct_brief.return_value = []
+    engine._find.return_value = (None, None)
+    engine._debug_brief.return_value = engine._ltcg_brief.return_value = engine._method_brief.return_value = []
+    engine._unresolved_lines.return_value = engine.similar.return_value = engine.net.store.all.return_value = []
+    engine.net.dependency_brief.return_value = engine.net.notes_for_brief.return_value = []
+    engine.net.store.one.return_value = {"slug": "g", "name": "Game"}
+    row = {"id": 1, "project_id": 1, "name": "f", "unit": "u", "size": 800, "status": "matched", "best_source": None}
+    said = ForkEngine.brief(engine, row, None, "VIEW")
+    assert "more rows not shown" in said and "last_diff" not in said
+
+
+def test_a_refused_polish_is_kept_for_last_diff(monkeypatch):
+    net = MagicMock()
+    net._function.return_value = {"id": 7, "name": "f", "status": "matched", "unit": "a"}
+    net.store.one.return_value = None
+    net._evaluate.return_value = (object(), False, [])
+    monkeypatch.setattr(scoring, "diff", lambda *a: scoring.DiffResult(5, 10, _rows(200), False))
+    polish = MagicMock(net=net)
+    polish._matching_c.return_value = "int f;"
+    agent = MagicMock(id=3)
+    said = Readability._submit(polish, agent, "game", "f", "int f(void);")
+    assert "last_diff(function)" in said
+    net.keep_diff.assert_called_once_with(3, 7, _rows(200))
 
 
 def test_a_diff_says_what_differs_once_registers_and_order_are_set_aside():

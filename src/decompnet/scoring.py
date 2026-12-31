@@ -170,11 +170,11 @@ class DiffResult:
             return 100.0
         return max(0.0, 100.0 * (1 - self.score / self.max_score)) if self.max_score else 0.0
 
-    def render(self, context: int = 2, max_rows: int = 60) -> str:
+    def render(self, context: int = 2, max_rows: int = 60, more_hint: bool = True) -> str:
         """Compact side-by-side diff: a count of each kind of mismatch, then only mismatches with a little context.
         Long runs of missing or extra instructions are shortened (a half-written function would otherwise spend
         every row on code that isn't there yet), so each compile costs the agent little context."""
-        return render_rows(self.rows, context, max_rows)
+        return render_rows(self.rows, context, max_rows, more_hint=more_hint)
 
 
 def first_mismatch(rows: list[tuple[str, str, str]]) -> tuple[int, int, tuple[str, str, str] | None]:
@@ -291,7 +291,7 @@ def render_rows(rows: list[tuple[str, str, str]], context: int = 2, max_rows: in
     """A diff's rows as text for an agent: the differing lines with `context` lines around them, at most `max_rows`,
     long equal stretches folded, and a count of each kind of difference with what's left once registers and order
     are set aside (residue_line). Where rows are cut, it says last_diff shows them all without another compile
-    (`more_hint`)."""
+    (`more_hint`: False for a diff last_diff doesn't keep, a brief's or a trial's)."""
     counts = Counter(m for m, _, _ in rows if m != " ")
     summary = ", ".join(f"{n} {MARKERS.get(m, m)}" for m, n in counts.most_common())
     if summary and (left := residue_line(rows)):
@@ -351,6 +351,22 @@ def compact_asm(text: str) -> str:
             line = re.sub(r",\s+", ", ", line)
         out.append(line)
     return "\n".join(out)
+
+
+ASM_PAGE = 500  # lines of assembly a brief shows at once
+
+
+def asm_page(lines: list[str], name: str, start: int) -> list[str]:
+    """The assembly section of a brief: ASM_PAGE lines from `start` (counted from 0), and where they're cut, how to
+    read on. A function of 1,234 instructions was unwritable while its brief stopped at 500 (#459), and one of 3,000
+    shown whole doesn't fit a local model's context."""
+    start = max(0, start)
+    end = start + ASM_PAGE
+    page = lines[start:end]
+    if end < len(lines):
+        page.append(f"... ({len(lines) - end} more lines: get_function(\"{name}\", asm_start={end}))")
+    title = f"### Target assembly, from line {start} of {len(lines)} (counted from 0)" if start else "### Target assembly"
+    return [title, "```asm", *page, "```"]
 
 
 def diff(target: FunctionObj, candidate: FunctionObj) -> DiffResult:

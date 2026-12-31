@@ -130,9 +130,9 @@ def piece(code: bytes, thumb: bool) -> str | None:
             if op.type == capstone.arm.ARM_OP_MEM and op.mem.base == capstone.arm.ARM_REG_PC and not op.mem.index:
                 at = ((i.address + 4) & ~3 if thumb else i.address + 8) + op.mem.disp
                 pool |= {at, at + 2}
-    # without the pool's words, and the nop the compiler pads before the pool (mov r8, r8: no read of r8)
+    # without the pool's words, and the nop or zero the compiler pads before the pool (mov r8, r8: no read of r8)
     body = [i for i in ins if i.address not in pool
-            and not (thumb and int.from_bytes(i.bytes, "little") in THUMB_NOPS)]
+            and not (thumb and int.from_bytes(i.bytes, "little") in (0, *THUMB_NOPS))]
     saved, ready, ended = False, set(), False  # pushed anything; the caller's registers saved or set; returned
     for i in body:
         name, ops, always = i.mnemonic, i.op_str, i.cc in (capstone.arm.ARM_CC_AL, capstone.arm.ARM_CC_INVALID)

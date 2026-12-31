@@ -125,10 +125,10 @@ class FunctionDiff:
     def target_asm(self) -> str:
         return "\n".join(t for _, t, _ in self.rows if t)
 
-    def render(self, context: int = 2, max_rows: int = 60) -> str:
+    def render(self, context: int = 2, max_rows: int = 60, more_hint: bool = True) -> str:
         from ..scoring import render_rows
 
-        return render_rows(self.rows, context, max_rows, legend=LEGEND)
+        return render_rows(self.rows, context, max_rows, legend=LEGEND, more_hint=more_hint)
 
 
 LEGEND = "markers: |=different instruction i=operand differs <=missing (target only) >=extra (yours only)"

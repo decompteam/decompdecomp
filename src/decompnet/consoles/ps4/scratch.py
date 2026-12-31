@@ -32,7 +32,7 @@ from capstone import x86
 
 from decompnet.hostenv import NO_WINDOW
 
-from ...forks.project import ForkError, write_whole
+from ...forks.project import ForkError, newline_of, write_whole
 
 PT_LOAD = 1
 PT_SCE_RELRO = 0x61000010  # loader-mapped, file-backed read-only data (including GOT slots)
@@ -180,8 +180,8 @@ def clang_path() -> Path | None:
 
 
 def write_atomic(path: Path, text: str) -> None:
-    """Write beside the file and rename: the app and agents can act on the same project at once."""
-    write_whole(path, text)
+    """Write beside the file and rename: the app and agents can act on the same project at once. Its line ends stay."""
+    write_whole(path, text, newline=newline_of(path.read_bytes() if path.exists() else b""))
 
 
 def game_info(path: Path) -> dict:

@@ -73,7 +73,7 @@ def rig(tmp_path, monkeypatch):
         return SimpleNamespace(match_percent=percent, matched=percent == 100 and not state.literals,
             unit_scores={'work': percent, 'neighbor': 40 if state.broken and '+ 2' in text else 100},
             literals=['different data'] if state.literals and '+ 2' in text else [], rows=[],
-            render=lambda: 'synthetic diff')
+            render=lambda **_: 'synthetic diff')
 
     engine._build_unit = build
     engine._build_all = build
@@ -288,7 +288,7 @@ def test_a_previews_diff_has_the_value_of_the_constant_the_target_loads(rig, mon
     def diff(*args):
         found = real(*args)
         found.rows = [('i', 'fld dword ptr [D_00412340]', 'fld dword ptr [x]')]
-        found.render = lambda: str(found.rows)
+        found.render = lambda **_: str(found.rows)
         return found
 
     monkeypatch.setattr(rig.fp, 'diff', diff)
@@ -315,6 +315,56 @@ def test_a_draft_parked_in_an_if_is_judged_where_the_build_sees_it(rig, monkeypa
     assert result.startswith('Baseline: 80.0%') and 'Best: two' in result
     assert rig.state.builds == 4  # the file as it is, the draft placed, the recipe, the file put back
     assert rig.path.read_bytes() == before
+
+
+THEIRS = SOURCE + '/* typed in an editor */\nint neighbor(void) { return 5; }\n'
+
+
+@pytest.mark.parametrize('build', [1, 2, 3, 4], ids=['the file as it is', 'the first recipe', 'the last recipe', 'after it'])
+def test_an_editors_save_during_a_batch_is_kept_and_ends_it(rig, monkeypatch, build):
+    """The next recipe, or the file being put back, wrote over it without a word."""
+    three, four = ([{'old': '+ 1', 'new': f'+ {n}'}] for n in (3, 4))
+    batch = [{'name': 'three', 'edits': three}, {'name': 'four', 'edits': four}]
+    real, real_diff, saves = rig.engine._build_unit, rig.fp.diff, []
+
+    def save():
+        saves.append(1)
+        rig.path.write_text(THEIRS)
+
+    def built(*args):
+        result = real(*args)
+        if rig.state.builds == build and not saves:
+            save()
+        return result
+
+    def diff(*args):
+        if build == 4 and rig.state.builds == 3 and not saves:  # (the last recipe is built: nothing writes after it)
+            save()
+        return real_diff(*args)
+
+    monkeypatch.setattr(rig.engine, '_build_unit', built)
+    monkeypatch.setattr(rig.fp, 'diff', diff)
+    with pytest.raises(NetworkError, match="unit.c doesn't have the recipe in it"):
+        compile_tools.try_recipes(rig.net, rig.agent, 'test', 'work', revision(rig), batch)
+    assert saves and rig.path.read_text() == THEIRS
+    assert rig.base.read_text() == THEIRS  # (and the object is what it holds now)
+
+
+def test_an_editors_save_that_doesnt_build_is_kept_too(rig, monkeypatch):
+    real = rig.engine._build_unit
+
+    def built(*args):
+        if 'half a line' in rig.path.read_text():
+            return False, 'syntax error'
+        result = real(*args)
+        if rig.state.builds == 2:
+            rig.path.write_text('half a line')
+        return result
+
+    monkeypatch.setattr(rig.engine, '_build_unit', built)
+    with pytest.raises(NetworkError, match="doesn't have the recipe"):
+        try_one(rig)
+    assert rig.path.read_text() == 'half a line'
 
 
 @pytest.mark.parametrize('alias', ['target', 'outside', 'symlink', 'hardlink'])

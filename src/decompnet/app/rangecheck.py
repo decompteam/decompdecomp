@@ -44,8 +44,9 @@ MAX_TASK_INSNS = 256  # never star a bigger function just to test a compiler ran
 
 
 def fits_task(row) -> bool:
-    """Whether a function has a known instruction count within MAX_TASK_INSNS to auto-star for a check."""
-    return row["n_insns"] is not None and row["n_insns"] <= MAX_TASK_INSNS
+    """Whether a function has a known instruction count from MIN_INSNS (a shorter one's match tells no compiler from
+    another) to MAX_TASK_INSNS to auto-star for a check."""
+    return row["n_insns"] is not None and MIN_INSNS <= row["n_insns"] <= MAX_TASK_INSNS
 REACH = 3  # testable neighbours looked at on each side, beyond the suggested ranges
 MAX_TASKS = 4  # neighbours given to agents before a check waits for the user
 OPEN = ("checking", "waiting")  # a check's states while it can still change
@@ -373,8 +374,8 @@ class RangeChecks:
             nxt = min(choices, key=lambda x: (x[0], x[3], x[1]))[2] if choices else None
             if nxt is None:
                 c["status"] = "waiting"
-                self._save(proj, c, "waiting: the nearest unknown neighbours are too large or unsized to star for a "
-                                    "check; the user decides, or agents' next matches do")
+                self._save(proj, c, "waiting: the nearest unknown neighbours are too small, too large or unsized "
+                                    "to star for a check; the user decides, or agents' next matches do")
                 return
         self._task(proj, c, nxt, rows, at)
 

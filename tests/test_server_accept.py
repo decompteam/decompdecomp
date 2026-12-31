@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import socket
@@ -148,9 +149,71 @@ def test_server_survives_a_burst_of_client_resets():
     assert not errors
 
 
+def test_silent_connections_over_the_windows_limit_are_closed(monkeypatch):
+    """limit_concurrency counts a connection only once a request arrives, so silent ones could still fill select().
+    This runs Windows' settings on this platform's own loop: it checks the limit, not select() itself (below)."""
+    with monkeypatch.context() as windows:
+        windows.setattr(cli, "sys", SimpleNamespace(platform="win32"))
+        windows.setattr(cli, "WINDOWS_CONCURRENCY", 8)
+        config = cli.server_config(_live_app(), timeout_graceful_shutdown=0.1)
+    server = uvicorn.Server(config)
+    held: list[socket.socket] = []
+
+    with cli._listen(0) as listener:
+        address = listener.getsockname()
+        thread = threading.Thread(target=cli.run_server, args=(server, [listener]), daemon=True)
+        thread.start()
+        try:
+            for _ in range(20):
+                held.append(socket.create_connection(address, timeout=5))
+            closed = 0
+            for conn in held[8:]:  # the server closes these at once; the first 8 stay open
+                try:
+                    closed += conn.recv(1) == b""
+                except ConnectionError:
+                    closed += 1
+            assert closed == 12 and len(server.server_state.connections) == 8
+
+            for conn in held:
+                conn.close()
+            assert _live_again(address)
+        finally:
+            for conn in held:
+                conn.close()
+            server.should_exit = True
+            thread.join(timeout=10)
+
+
+def test_windows_settings_without_a_limit_close_no_connection(monkeypatch, caplog):
+    with monkeypatch.context() as windows:
+        windows.setattr(cli, "sys", SimpleNamespace(platform="win32"))
+        config = cli.server_config(_live_app(), timeout_graceful_shutdown=0.1, limit_concurrency=None)
+    server = uvicorn.Server(config)
+    with cli._listen(0) as listener:
+        thread = threading.Thread(target=cli.run_server, args=(server, [listener]), daemon=True)
+        thread.start()
+        try:
+            assert _live_again(listener.getsockname())
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+    assert not [r for r in caplog.records if r.name == "asyncio"]  # (an error as a connection opens is only logged)
+
+
+def _live_again(address: tuple[str, int]) -> bool:
+    """Whether /live answers 200 within a few seconds of the other clients leaving."""
+    for _ in range(50):
+        with contextlib.suppress(httpx.TransportError):
+            if httpx.get(f"http://127.0.0.1:{address[1]}/live", timeout=5, trust_env=False).status_code == 200:
+                return True
+        time.sleep(0.1)
+    return False
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows select() ~512-socket limit")
-def test_server_stays_alive_when_open_connections_exceed_select_limit():
-    """Windows `server_config` caps active HTTP connections so >512 concurrent requests cannot overflow select()."""
+@pytest.mark.parametrize("sent", [b"GET /hold HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", b""], ids=["requests", "silent"])
+def test_server_stays_alive_when_open_connections_exceed_select_limit(sent):
+    """Windows `server_config` caps open connections, so >512 of them, silent or not, cannot overflow select()."""
     app = _live_app()
     config = cli.server_config(app, timeout_graceful_shutdown=0.1)
     assert config.limit_concurrency == cli.WINDOWS_CONCURRENCY
@@ -178,14 +241,19 @@ def test_server_stays_alive_when_open_connections_exceed_select_limit():
 
             for _ in range(OPEN_CONNECTION_FLOOD):
                 conn = socket.create_connection(address, timeout=2)
-                conn.sendall(b"GET /hold HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
                 held.append(conn)
+                with contextlib.suppress(ConnectionError):  # one over the limit is closed as it opens
+                    conn.sendall(sent)
             time.sleep(0.2)
             assert thread.is_alive() and not errors
 
-            with httpx.Client(timeout=5, trust_env=False) as client:
-                response = client.get(f"http://127.0.0.1:{address[1]}/live")
-            assert response.status_code in (200, 503)
+            if sent:
+                with httpx.Client(timeout=5, trust_env=False) as client:
+                    response = client.get(f"http://127.0.0.1:{address[1]}/live")
+                assert response.status_code in (200, 503)
+            for conn in held:
+                conn.close()
+            assert _live_again(address)
         finally:
             for conn in held:
                 try:
@@ -298,8 +366,24 @@ def test_room_server_accepts_connections_after_resets(monkeypatch, tmp_path):
             server.should_exit = True
 
 
-def test_room_server_logs_crash_and_drops_dead_entry(monkeypatch, tmp_path, caplog):
-    """When a room server thread crashes, the error is logged and `share['servers']` drops the dead port."""
+@pytest.mark.parametrize("mode", ["address", "tunnel"])
+def test_room_server_logs_crash_and_drops_dead_entry(monkeypatch, tmp_path, caplog, mode):
+    """When a room server thread crashes, the error is logged and `share['servers']` drops the dead port. A quick
+    tunnel to the dead port is replaced too, though its own process still runs."""
+    tunnels = []
+
+    class FakeTunnel:
+        def __init__(self, port):
+            self.port, self.proc, self.url = port, None, None
+            tunnels.append(self)
+
+        def start(self, log=print):
+            self.proc, self.url = SimpleNamespace(poll=lambda: None), f"https://t{len(tunnels)}.trycloudflare.com"
+
+        def stop(self):
+            self.proc = None
+
+    monkeypatch.setattr("decompnet.app.collab.Tunnel", FakeTunnel)
     home = tmp_path / "room-crash-home"
     (home / ".decomp").mkdir(parents=True)
     net = RomNetwork(home / ".decomp" / "decomp.db", home)
@@ -336,7 +420,7 @@ def test_room_server_logs_crash_and_drops_dead_entry(monkeypatch, tmp_path, capl
 
     def start_room() -> dict:
         job = client.post("/api/collab/start", headers={"X-Decomp": "1"}, json={
-            "slug": "room-crash", "mode": "address",
+            "slug": "room-crash", "mode": mode,
             "address": f"http://127.0.0.1:{room_port}", "port": room_port,
         })
         assert job.status_code == 200, job.text
@@ -364,13 +448,18 @@ def test_room_server_logs_crash_and_drops_dead_entry(monkeypatch, tmp_path, capl
             assert "too many file descriptors in select()" in caplog.text
 
             # Because the crashed thread removed its dead entry in finally, starting again opens a fresh server.
-            client.post("/api/collab/stop", headers={"X-Decomp": "1"}, json={"slug": "room-crash"})
+            if mode == "address":
+                client.post("/api/collab/stop", headers={"X-Decomp": "1"}, json={"slug": "room-crash"})
             restarted = start_room()
             invite = restarted["result"]["link"].split("/join/")[1].split("#")[0]
             assert len(started_servers) == 2
+            served_port = started_servers[1].config.port
+            if mode == "tunnel":
+                assert [t.port for t in tunnels] == [s.config.port for s in started_servers]
+                assert tunnels[0].proc is None and restarted["result"]["link"].startswith(tunnels[1].url)
 
             with httpx.Client(timeout=5, trust_env=False) as room_client:
-                hello = room_client.get(f"http://127.0.0.1:{room_port}/collab/hello",
+                hello = room_client.get(f"http://127.0.0.1:{served_port}/collab/hello",
                                         params={"room": "room-crash", "invite": invite})
             assert hello.status_code == 200, hello.text
             assert hello.json()["room"] == "room-crash"

@@ -4910,6 +4910,8 @@ def test_a_neighbouring_file_nobody_can_tell_yet_goes_to_an_agent(tmp_path, monk
     """Where no file settles a check, the nearest file without evidence is the next agent's task (first in line, a
     note saying to try_compiler); a try_compiler that switches it confirms the check."""
     net, root, switched = _file_compiler_project(tmp_path, monkeypatch, _only_with("00401020"))
+    with net.store.tx() as db:
+        db.execute("UPDATE functions SET n_insns=20")  # long enough to be evidence
     agent = net.local_agent("claude-sonnet-5-5-1")[0]
     net.suggest(agent, "p", "7.1 built these", compiler="MSVC/7.1", ranges="0x401020-0x401030")
     (check,) = net.cfg(net.project_row("p"))["file_checks"]
@@ -4954,6 +4956,102 @@ def test_file_range_check_picks_smallest_function_and_skips_huge_ones(tmp_path, 
     (check,) = net.cfg(net.project_row("p"))["file_checks"]
     assert check["status"] == "waiting" and net.cfg(net.project_row("p"))["priority"] == []
     assert "too large" in check["said"]
+
+
+def _file_task(tmp_path, monkeypatch):
+    """A file check waiting on an agent: _func_00401010 (40 instructions) is starred, beside `other` (60) and
+    `tiny` (1) in the same file. Returns the net and what reads its settings."""
+    net, _, _ = _file_compiler_project(tmp_path, monkeypatch, _only_with("00401020"))
+    task = net._function("_func_00401010", "p")
+    with net.store.tx() as db:
+        db.execute("UPDATE functions SET n_insns=40")
+        for name, n in (("other", 60), ("tiny", 1)):
+            db.execute("INSERT INTO functions(project_id,name,size,n_insns,status,unit,meta) VALUES(?,?,?,?,?,?,?)",
+                       (task["project_id"], name, n * 3, n, "open", task["unit"], task["meta"]))
+    net.suggest(net.local_agent("claude-sonnet-5-5-1")[0], "p", "7.1 built these", compiler="MSVC/7.1",
+                ranges="0x401020-0x401030")
+    cfg = lambda: net.cfg(net.project_row("p"))  # noqa: E731
+    assert cfg()["priority"] == ["_func_00401010"]  # not the tiny one: it matches with any compiler
+    return net, cfg
+
+
+def _as_saved_before(net):
+    """The check as a version before #425's follow-up saved it: without its starred functions or given-up files."""
+    net._update_cfg("p", lambda cfg: [cfg["file_checks"][0].pop(k) for k in ("starred", "given_up")])
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_a_file_checks_task_an_agent_gives_up_on_moves_to_the_next_file(tmp_path, monkeypatch, old):
+    """#425: nothing told a file check its task was released, so the star stayed and helpers passed the function
+    round. A check saved before it kept its starred functions finds them by its notes."""
+    net, cfg = _file_task(tmp_path, monkeypatch)
+    if old:
+        _as_saved_before(net)
+    agent = net.local_agent("helper-1")[0]
+    assert net.claim_row(agent, "p")["name"] == "_func_00401010"
+    net.release(agent, "_func_00401010", "no luck", "p")
+    (check,) = cfg()["file_checks"]
+    assert cfg()["priority"] == ["_func_00401030"] and "_func_00401030" in check["said"]
+    assert check["given_up"] == ["src/auto/text_00401010.cpp"] and check["status"] == "waiting"
+
+
+def test_what_agents_say_while_a_file_check_is_weighed_stays(tmp_path, monkeypatch):
+    """Weighing builds files, and saved the check whole at its end as it was when it began: a file given up on
+    meanwhile was its task again, without the star, and a compiler that was tried was forgotten."""
+    net, cfg = _file_task(tmp_path, monkeypatch)
+    checks, said = net.filecompilers, []
+    real, unstar = checks.verdict, checks._unstar
+
+    def verdict(*args):
+        if not said:
+            said.append(1)
+            with monkeypatch.context() as meanwhile:  # (another thread's: its own recheck waits for this run)
+                meanwhile.setattr(checks, "recheck", lambda *a: 0)
+                checks.gave_up("p", "_func_00401010")
+                checks.tried("p", "src/auto/far.cpp", "MSVC/7.1")
+        return real(*args)
+
+    monkeypatch.setattr(checks, "verdict", verdict)
+    checks.recheck("p")
+    (check,) = cfg()["file_checks"]
+    assert said and check["given_up"] == ["src/auto/text_00401010.cpp"] and check["evidence"]["src/auto/far.cpp"] == "confirmed"
+    assert "src/auto/text_00401010.cpp" not in check["starred"]
+    checks.recheck("p")
+    assert cfg()["priority"] == ["_func_00401030"]
+
+    def saved_meanwhile(slug, names):  # (after gave_up read the check, before it writes)
+        unstar(slug, names)
+        net._update_cfg("p", lambda c: c["file_checks"][0]["evidence"].update({"src/auto/near.cpp": "refuted"}))
+
+    monkeypatch.setattr(checks, "_unstar", saved_meanwhile)
+    monkeypatch.setattr(checks, "recheck", lambda *a: 0)
+    checks.gave_up("p", "_func_00401030")
+    assert cfg()["file_checks"][0]["evidence"]["src/auto/near.cpp"] == "refuted"
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_a_finished_file_check_leaves_the_users_own_stars(tmp_path, monkeypatch, old):
+    """#425: a check that finished unstarred every function of its task's file, the user's stars too."""
+    net, cfg = _file_task(tmp_path, monkeypatch)
+    if old:
+        _as_saved_before(net)
+    net.set_priority("p", "other", True)
+    net.filecompilers.tried("p", "src/auto/text_00401010.cpp", "MSVC/7.1")
+    assert cfg()["file_checks"][0]["status"] == "confirmed" and cfg()["priority"] == ["other"]
+
+
+@pytest.mark.parametrize("old", [False, True])
+def test_a_file_check_whose_task_is_set_aside_stars_another(tmp_path, monkeypatch, old):
+    """#425: the check named another function as first in line without starring it; with none left in the file that
+    fits, it goes on to the next file."""
+    net, cfg = _file_task(tmp_path, monkeypatch)
+    if old:
+        _as_saved_before(net)
+    for name, following in (("_func_00401010", "other"), ("other", "_func_00401030")):
+        with net.store.tx() as db:
+            db.execute("UPDATE functions SET status='asm' WHERE name=?", (name,))
+        net.filecompilers.recheck("p")
+        assert cfg()["priority"] == [following] and following in cfg()["file_checks"][0]["said"]
 
 
 def test_a_file_check_left_checking_does_not_spin_after_a_restart(tmp_path, monkeypatch):

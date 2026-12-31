@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from starlette.testclient import TestClient
@@ -657,15 +658,17 @@ def test_a_manifest_is_replaced_whole_while_a_reader_has_it_open(tmp_path, monke
 
     (tmp_path / ".decomp.wtf.json").write_text('{"version": "v"}', encoding="utf-8")
     replace, refusals = project.os.replace, [PermissionError(), PermissionError()]
+    always = False
 
-    def busy(src, dst):
-        if refusals:
-            raise refusals.pop()
+    def busy(src, dst):  # (this file only: another test's thread, still saving, took refusals meant for it)
+        if Path(dst) == tmp_path / ".decomp.wtf.json" and (always or refusals):
+            raise PermissionError() if always else refusals.pop()
         replace(src, dst)
     monkeypatch.setattr(project.os, "replace", busy)
+    monkeypatch.setattr(project, "time", SimpleNamespace(sleep=lambda _: None))
     ForkProject(tmp_path).update_manifest(analysis=1)
     assert ForkProject(tmp_path).manifest == {"version": "v", "analysis": 1}
-    refusals.extend(PermissionError() for _ in range(9))
+    always = True
     with pytest.raises(PermissionError):
         ForkProject(tmp_path).update_manifest(analysis=2)
     assert ForkProject(tmp_path).manifest["analysis"] == 1 and not list(tmp_path.glob("*.tmp"))

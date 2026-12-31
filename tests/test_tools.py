@@ -239,8 +239,18 @@ def test_a_polishing_helper_can_release_a_reopened_function_with_only_readable_t
     assert "COMPILE ERROR" in call_offered("compile_and_diff", {"function": "func_a", "source": "int func_a(void) { return 1; }"})
     released = call_offered("release_function", {"function": "func_a", "notes": "reopened while polishing"})
     assert released.startswith("Released func_a") and "Call claim_readable for a new one." in released
-    assert "Next: claim_readable()" in call_offered("project_info", {})  # (it isn't offered claim_function)
+    net.set_claim_order("rom", "closest")
+    info = call_offered("project_info", {})
+    assert "Next: claim_readable()" in info and "claim_function" not in info  # (it isn't offered claim_function)
+    assert "claim_function" in tools.project_info(net, "rom")
+    # nor told of it in its prompt (the matching loop's guide), and one that calls it anyway gets no function to match
+    assert "claim_function" not in manager.prompt(polisher)
+    refused = tools.call(net, polish_agent, "rom", "claim_function", {})
+    assert refused.startswith("error: claim_function isn't for helpers that polish") and "claim_readable" in refused
     assert net.store.one("SELECT 1 FROM claims WHERE agent_id=?", polish_agent.id) is None
+    matcher = manager._record("rom", "claude", "claude-match-1", "m", {})
+    matcher_agent, _ = net.local_agent(matcher.agent_name)
+    assert "take a function with claim_function" in tools.call(net, matcher_agent, "rom", "claim_readable", {})
     assert "MAKE READABLE: func_b" in call_offered("claim_readable", {})
 
 

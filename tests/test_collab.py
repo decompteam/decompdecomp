@@ -331,6 +331,7 @@ def test_link_refresh_keeps_saved_progress_only_in_the_same_room(monkeypatch):
     class Net(RoomMixin):
         store = Store()
         links = {}
+        unlinked = set()
 
         def _project(self, _slug, sync=True):
             return {"id": 1, "config": json.dumps(config)}

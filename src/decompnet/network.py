@@ -403,6 +403,17 @@ def move_on_brief(fn) -> str:
             f"without a better score")
 
 
+SOURCE_SHOWN = 4000  # characters of a look-alike's C find_similar shows
+
+
+def source_shown(source: str, name: str) -> list[str]:
+    """A look-alike's C as find_similar shows it. Where it's cut it says so: C that stops in the middle of a
+    statement read as the whole function."""
+    source = source.strip()
+    cut = [f"... (cut: get_function(\"{name}\") shows all of it)"] if len(source) > SOURCE_SHOWN else []
+    return ["```c", source[:SOURCE_SHOWN], "```", *cut]
+
+
 def tried_brief(fn) -> list[str]:
     """The brief's line for an open function compiled before with no best score: the best-attempt section says
     how many compiles it had only when there is a best, so a function whose 12 compiles all failed to build said
@@ -1131,11 +1142,13 @@ class Network:
 
     def get_function(self, function: str, project: str | None = None, agent: Agent | None = None,
                      asm_start: int = 0) -> str:
-        paged = {"asm_start": asm_start} if asm_start else {}  # only the app's fork briefs are paged
-        return self._brief(self._function(function, project), agent, header="VIEW", **paged)
+        return self._brief(self._function(function, project), agent, header="VIEW", asm_start=max(0, asm_start))
 
     def _brief(self, fn, agent: Agent | None, header: str, asm_start: int = 0) -> str:
         proj = self.store.one("SELECT * FROM projects WHERE id=?", fn["project_id"])
+        asm = scoring.asm_page(scoring.compact_asm(self._asm_text(fn, proj)).splitlines(), fn["name"], asm_start)
+        if asm_start:  # a later page: only the assembly, the rest of the brief was in the first
+            return "\n".join([f"## {header}: {proj['slug']}/{fn['name']}", *asm])
         ctx = self._context(proj["id"], fn["unit"])
         claim = self.store.one("SELECT * FROM claims WHERE function_id=?", fn["id"])
         lines = [f"## {header}: {proj['slug']}/{fn['name']}",
@@ -1156,7 +1169,7 @@ class Network:
         if fn["status"] == "matched":
             lines += [f"MATCHED by {self._agent_name(fn['matched_agent_id'])} {_ago(fn['matched_at'])}:",
                       "```c", fn["matched_source"].strip(), "```"]
-        lines += ["", "### Target assembly", "```asm", scoring.compact_asm(self._asm_text(fn, proj)), "```"]
+        lines += ["", *asm]
         lines += self._extra_brief(fn, proj)
         if fn["status"] != "matched":
             if fn["best_source"]:
@@ -1409,8 +1422,7 @@ class Network:
                               "AND b.status='open' ORDER BY b.name LIMIT 6", function_id)
         if not rows:
             return ""
-        return (f"\nWaiting for this one: {', '.join(r['name'] for r in rows)}. They come first in the queue now; "
-                f"claim_function(function=\"{rows[0]['name']}\") takes one next.")
+        return (f"\nWaiting for this one: {', '.join(r['name'] for r in rows)}. They come first in the queue now.")
 
     def _record(self, fn, agent: Agent, score: int | None, source: str, ctx_version: int, matched: bool = False,
                 compiled: bool | None = None, via: str = "agent", best: bool = True):

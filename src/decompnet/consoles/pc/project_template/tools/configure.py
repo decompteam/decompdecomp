@@ -22,6 +22,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import names
@@ -191,6 +192,18 @@ def names_map_payload(info: dict, config_stat: os.stat_result) -> dict:
     return payload
 
 
+def replace_file(src, dst) -> None:
+    """os.replace, tried again for a moment: Windows refuses it while a virus scanner or a reader has `dst` open, and
+    a configure step that failed on that stopped the whole build. (The app's own is forks/project.py's: these tools
+    also run without the app.)"""
+    for wait in (0.05, 0.2, 0.5, 1.0):
+        try:
+            return os.replace(src, dst)
+        except PermissionError:  # (Python's for WinError 5 and 32)
+            time.sleep(wait)
+    os.replace(src, dst)
+
+
 def write_names_map(info: dict, config_stat: os.stat_result) -> None:
     """Write build/<version>/names_map.json atomically beside configure.facts (already gitignored and copied into
     working copies, and outside config/ so compile_tools revision hashes stay untouched)."""
@@ -198,7 +211,7 @@ def write_names_map(info: dict, config_stat: os.stat_result) -> None:
     tmp = NAMES_MAP.with_name(f"{NAMES_MAP.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(json.dumps(names_map_payload(info, config_stat), separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, NAMES_MAP)
+        replace_file(tmp, NAMES_MAP)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -289,7 +302,7 @@ def main() -> None:
                                              *[p.as_posix() for p in (FILE_COMPILERS, FILE_FLAGS) if p.exists()],
                                              *harness_files])
         n.default(["prepare"])
-    os.replace("build.ninja.tmp", "build.ninja")
+    replace_file("build.ninja.tmp", "build.ninja")
 
     objdiff = {
         "$schema": "https://raw.githubusercontent.com/encounter/objdiff/main/config.schema.json",

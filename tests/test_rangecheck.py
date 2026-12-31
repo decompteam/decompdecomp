@@ -5,7 +5,7 @@ import contextlib
 import json
 import struct
 
-from decompnet.app.rangecheck import MAX_TASK_INSNS, RangeChecks, Step, evaluate, fits_task
+from decompnet.app.rangecheck import MAX_TASK_INSNS, MIN_INSNS, RangeChecks, Step, evaluate, fits_task
 
 GCC = ("ee-gcc-2.95.3", ["-O2", "-G8"])
 CW = ("mwcps2-3.0.1", ["-O3", "-sdatathreshold", "8"])
@@ -246,6 +246,7 @@ def test_range_check_waits_without_starring_when_both_neighbours_are_too_large()
 def test_range_check_does_not_star_neighbour_with_null_n_insns():
     """An unknown instruction count (NULL) must not read as 0 and slip past MAX_TASK_INSNS."""
     assert not fits_task({"n_insns": None})
+    assert not fits_task({"n_insns": MIN_INSNS - 1}) and fits_task({"n_insns": MIN_INSNS})  # shorter proves nothing
     assert fits_task({"n_insns": MAX_TASK_INSNS})
     assert not fits_task({"n_insns": MAX_TASK_INSNS + 1})
     rows = functions(9)

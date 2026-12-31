@@ -50,6 +50,8 @@ match, and once at the end: 10 builds for eight recipes.
 A preview restores the original source bytes and rebuilds its output in `finally`,
 even for an exact match, failed compile or comparison exception. It does not update
 match status or the best attempt, commit or share a result with a room.
+A source file that an editor saves during a batch stays as it was saved: the batch
+ends there and says so.
 An unsuccessful restoration build is reported explicitly. Trial diffs are returned
 in the response; `last_diff` continues to describe the last ordinary compile.
 

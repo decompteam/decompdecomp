@@ -314,11 +314,13 @@ Helper agents continue their work. To change this behavior, go to Settings.
 
 **Where a ROM project's compiles work.** Each compile makes a small work folder for the C and the object it builds.
 The project's headers are written once for each version and read in place, rather than copied into every work folder.
+Compilers that run in WSL or the macOS Linux runner get their own copy for each compile.
 Settings → **Compile folder** (or `DECOMP_COMPILE_DIR`, which takes its place for one launch) puts these files in a
 folder you choose — a RAM disk is best, since a Deep permuter search compiles thousands of times and every write wears
 an SSD. Left empty, Linux uses `/dev/shm` (its own RAM disk) and macOS and Windows the app's own folder, `.decomp/tmp`
 beside your projects, on the disk. On Windows, compilers that run in WSL (PS2's EE-GCC and others) work in WSL's own
-`/dev/shm` instead, which is memory: there's nothing to set. A GameCube, Wii, DS, PC, Xbox or PS4 game started from
+`/dev/shm` instead, which is memory: there's nothing to set. When Windows can't open WSL's files, each of those compiles
+also writes to `.decomp/tmp` and Windows' temp folder (the log says so). A GameCube, Wii, DS, PC, Xbox or PS4 game started from
 scratch builds in a copy there too: its project folder is written only when something is kept. The temporary files of
 compilers run through wine don't go there, and forks don't use it.
 

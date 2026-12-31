@@ -522,7 +522,7 @@ def api_tool_schemas(fork: bool = False, names: list[str] | None = None) -> list
                            s(function=st("optional name or address"), strategy=st("finish | easiest | closest | hardest | random"),
                              count=it("up to 6 small functions at once"))),
         "get_function": ("Show any function by name or address.", s(function=st("name or address", True),
-                         asm_start=it("forks: read the assembly on from this instruction, where it was cut"))),
+                         asm_start=it("read the assembly on from this line (a decimal number), where it was cut"))),
         "function_brief": ("Current source-tree definition, score and revision; get_function has assembly and notes.",
                            s(function=st("function", True))),
         "compile_patch": ("Apply exact edits to a current revision through the normal judge.",

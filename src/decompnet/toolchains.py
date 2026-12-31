@@ -362,11 +362,13 @@ def changed(tid: str, manifest: dict, where: Path | None = None) -> bool:
 def _write_manifest(folder: Path, manifest: dict) -> None:
     """An install's manifest, written whole or not at all: installed() reads it while /api/state, builds and other
     installs run, and changed() adds the fingerprint to an older one during such a read. Written to a file beside
-    it, then moved over it in one step (os.replace), so a reader sees the old manifest or the new, never half."""
+    it, then moved over it in one step (replace_file), so a reader sees the old manifest or the new, never half."""
+    from .forks.project import replace_file  # (here: that module imports this one)
+
     tmp = folder / f"{MANIFEST}.{os.getpid()}.{threading.get_ident()}.tmp"
     try:
         tmp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-        os.replace(tmp, folder / MANIFEST)
+        replace_file(tmp, folder / MANIFEST)
     finally:
         tmp.unlink(missing_ok=True)
 

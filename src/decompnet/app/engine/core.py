@@ -36,6 +36,8 @@ class Core(Network):
         self._headers: dict[tuple, object] = {}  # (project id, header version, for m2c) -> its declarations
         self._asm_names: dict[int, dict] = {}  # project id -> {function id: (size, the names its assembly mentions)}
         self.links: dict = {}  # slug -> collab.Link, for projects joined from a friend's room
+        self.unlinked: set[str] = set()  # joined projects whose room couldn't be linked at start (restore_link tries again)
+        self._relinking = threading.Lock()
         self.rooms: dict = {}  # slug -> collab.Room, for projects this computer shares
         self._remote_ids: dict[str, int] = {}
         self._ops: dict[int, tuple] = {}  # project id -> (the game's layout, look-alike index)

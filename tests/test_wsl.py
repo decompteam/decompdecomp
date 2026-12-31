@@ -1,8 +1,12 @@
 """WSL compiler staging: complete tool caches, fresh installs, quoted paths, and real 32-bit compiles when installed."""
 
+import errno
+import os
 import shlex
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -214,6 +218,7 @@ def test_wsl_compile_falls_back_to_staged_dev_shm_when_unc_is_unreachable(tmp_pa
     monkeypatch.setattr(wsl, "_probe_shm", lambda: None)
     monkeypatch.setattr(wsl, "path", str)
     monkeypatch.setattr(wsl.subprocess, "run", fake_run)
+    monkeypatch.setattr(wsl, "_cancellable_script", lambda script, *_: fake_run([script]))
     monkeypatch.setattr(compiler, "_OWN", str(tmp_path))
     compiler.configure_compile_dir("")
     wsl.shm.cache_clear()
@@ -259,6 +264,7 @@ def test_wsl_compile_falls_back_when_share_still_fails_after_wake(tmp_path, monk
     monkeypatch.setattr(wsl, "_probe_shm", fake_probe)
     monkeypatch.setattr(wsl, "path", str)
     monkeypatch.setattr(wsl.subprocess, "run", fake_run)
+    monkeypatch.setattr(wsl, "_cancellable_script", lambda script, *_: fake_run([script]))
     monkeypatch.setattr(compiler, "_OWN", str(tmp_path))
     compiler.configure_compile_dir("")
     wsl.shm.cache_clear()
@@ -293,13 +299,120 @@ def test_everything_a_wsl_compile_writes_is_in_its_work_folder_in_memory(tmp_pat
     work = script.parent
     assert work.parent == tmp_path and not work.exists()
     command = shlex.join(["env", f"TMPDIR={work}", "cc", f"{work}/func.c"])  # (a Windows path is quoted)
-    assert body == f"cd {shlex.quote(str(work))} || exit 1\nexec {command}\n"
+    assert body == f"cd {shlex.quote(str(work))} || exit {wsl.SETUP_FAILED}\nexec {command}\n"
 
 
 def test_a_builds_script_stays_out_of_the_users_project(tmp_path, monkeypatch):
     scripts = []
     monkeypatch.setattr(wsl, "path", str)
-    monkeypatch.setattr(wsl.subprocess, "run", lambda args, **_: scripts.append((Path(args[-1]).parent, Path(args[-1]).read_text()))
-                        or subprocess.CompletedProcess(args, 0, b"", b""))
+    monkeypatch.setattr(wsl, "_cancellable_script", lambda script, *_: scripts.append((Path(script).parent, Path(script).read_text()))
+                        or subprocess.CompletedProcess([script], 0, b"", b""))
     wsl.run(["true"], tmp_path, 10, outputs=["func.o"])
     assert scripts[0][0] != tmp_path and "/dev/shm/decompnet-" in scripts[0][1] and "/tmp/decompnet-" not in scripts[0][1]
+
+
+@pytest.fixture
+def local_wsl(tmp_path, monkeypatch):
+    """A stand-in wsl.exe that runs the scripts here, with real processes; the "share" is a folder of its own."""
+    if sys.platform == "win32":
+        pytest.skip("the stand-in runs the scripts in this system's own sh")
+    programs = tmp_path / "bin"
+    programs.mkdir()
+    (programs / "wsl").write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    if shutil.which("setsid") is None:  # (macOS has none)
+        (programs / "setsid").write_text(f"#!{sys.executable}\nimport os, sys\nos.setsid()\nos.execvp(sys.argv[1], sys.argv[1:])\n")
+    for program in programs.iterdir():
+        program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{programs}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("DECOMP_WSL", str(programs / "wsl"))
+    share = tmp_path / "shm"
+    share.mkdir()
+    monkeypatch.setattr(wsl, "_probe_shm", lambda: str(share))
+    wsl.shm.cache_clear()
+    yield share
+    wsl.shm.cache_clear()
+
+
+@pytest.mark.parametrize("check", [None, lambda: None])
+def test_a_staged_run_stopped_at_its_time_limit_leaves_nothing_in_wsls_memory(local_wsl, tmp_path, check):
+    work, stage, pids = tmp_path / "work", local_wsl / "stage", tmp_path / "pids"
+    work.mkdir()
+    (work / "func.c").write_text("int x;\n")
+    program = f"sleep 60 & echo $$ $! > {shlex.quote(str(pids))}; wait"
+    with pytest.raises(subprocess.TimeoutExpired):
+        wsl.run(["sh", "-c", program], work, 2, outputs=["func.o"], stage=str(stage), check_cancel=check)
+    assert not stage.exists()
+    running = pids.read_text().split()
+    assert len(running) == 2  # the compiler and the program it started, both stopped
+    deadline = time.monotonic() + 5
+    while (left := subprocess.run(["ps", "-o", "stat=", "-p", ",".join(running)], capture_output=True, text=True).stdout
+           .replace("Z", "").strip()) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not left
+
+
+def test_wsls_missing_memory_is_looked_at_again_later(monkeypatch):
+    """One slow start of WSL kept every compile on the disk until the app was restarted."""
+    answers = [None, "share", "share"]
+    monkeypatch.setattr(wsl, "_probe_shm", lambda: answers.pop(0))
+    wsl.shm.cache_clear()
+    try:
+        assert wsl.shm() is None and wsl.shm() is None  # not at every compile: they all wait for the look
+        monkeypatch.setattr(wsl, "_LOOK_AGAIN", 0)
+        assert wsl.shm() == "share" and wsl.shm() == "share" and len(answers) == 1
+        monkeypatch.setattr(wsl, "_LOOK_AGAIN", 300)
+        wsl.disable_shm(wsl._shm_gen)
+        assert wsl.shm() is None
+        monkeypatch.setattr(wsl, "_LOOK_AGAIN", 0)
+        assert wsl.shm() == "share"
+    finally:
+        wsl.shm.cache_clear()
+
+
+def test_wsls_full_memory_is_an_error_and_not_a_missing_share(local_wsl, monkeypatch):
+    from decompnet import compiler
+
+    def full(files, target):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(compiler, "_write_headers", full)
+    with pytest.raises(OSError, match="No space left"):
+        compile_source(CompilerConfig(cmd=["true"], wsl=True), "", "int x;")
+    assert wsl.shm() == str(local_wsl) and not list(local_wsl.iterdir())
+
+
+def test_wsls_own_failure_is_not_blamed_on_the_c(local_wsl, monkeypatch, tmp_path):
+    from decompnet import compiler
+
+    monkeypatch.setattr(wsl, "_probe_shm", lambda: None)  # staged
+    monkeypatch.setattr(compiler, "_OWN", str(tmp_path))
+    monkeypatch.setattr(wsl, "stage_dir", lambda: str(local_wsl / "stage"))
+    refused = compile_source(CompilerConfig(cmd=["sh", "-c", "echo bad C; exit 1"], wsl=True), "", "int x;")
+    assert not refused.ok and refused.log == "bad C\n"
+    assert compile_source(CompilerConfig(cmd=["sh", "-c", "echo ok > func.o"], wsl=True), "", "int x;").obj == b"ok\n"
+    assert not list(local_wsl.iterdir())
+    (local_wsl / "file").touch()
+    monkeypatch.setattr(wsl, "stage_dir", lambda: str(local_wsl / "file/stage"))
+    with pytest.raises(OSError, match="WSL couldn't set up the compile"):
+        compile_source(CompilerConfig(cmd=["true"], wsl=True), "", "int x;")
+
+
+@pytest.mark.parametrize("stops", [1, 9])
+def test_a_compile_wsl_stopped_under_is_done_once_more(local_wsl, monkeypatch, stops):
+    """`wsl --shutdown` empties /dev/shm, the work folder of a compile that was about to run with it."""
+    from decompnet import compiler
+
+    run, runs = compiler._exec, []
+
+    def stopping(cfg, work, *args, **kwargs):
+        runs.append(work)
+        if len(runs) <= stops:
+            shutil.rmtree(work)
+        return run(cfg, work, *args, **kwargs)
+    monkeypatch.setattr(compiler, "_exec", stopping)
+    cfg = CompilerConfig(cmd=["sh", "-c", "echo ok > func.o"], wsl=True)
+    if stops == 1:
+        assert compile_source(cfg, "", "int x;").obj == b"ok\n"
+    else:
+        with pytest.raises(OSError):
+            compile_source(cfg, "", "int x;")
+    assert len(runs) == 2 and not list(local_wsl.iterdir())

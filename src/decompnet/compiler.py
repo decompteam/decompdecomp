@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import contextvars
+import errno
 import hashlib
 import logging
 import os
@@ -580,6 +581,8 @@ def _setup_wsl_compile(cfg: CompilerConfig, files: dict[str, bytes]) -> tuple[Ex
             stack, work, bind = _setup_compile(cfg, files, parent)
             return stack, work, bind, False
         except OSError as e:
+            if e.errno == errno.ENOSPC:
+                raise  # the share works and WSL's memory is full: a copy staged in it would fail the same way
             err = e
             refreshed = wsl.refresh_shm(seen_gen)
             refreshed_gen = wsl._shm_gen
@@ -588,6 +591,8 @@ def _setup_wsl_compile(cfg: CompilerConfig, files: dict[str, bytes]) -> tuple[Ex
                     stack, work, bind = _setup_compile(cfg, files, refreshed)
                     return stack, work, bind, False
                 except OSError as e2:
+                    if e2.errno == errno.ENOSPC:
+                        raise
                     err = e2
                     wsl.disable_shm(refreshed_gen)
     _warn_wsl_once(str(err) if err is not None else "neither \\\\wsl.localhost\\ nor \\\\wsl$\\ could be opened")
@@ -613,29 +618,43 @@ def compile_source(cfg: CompilerConfig, context_header: str, source: str, truste
         except SourceRejected as e:
             return CompileResult(False, None, f"rejected: {e}")
     files = _read_headers(cfg, context_header)
-    mode = _sandbox_mode(cfg)
-    staged = False
-    if mode == "wsl":
-        stack, work, bind, staged = _setup_wsl_compile(cfg, files)
-    else:
-        parent = chosen_compile_dir()
-        try:
-            stack, work, bind = _setup_compile(cfg, files, parent)
-        except OSError as e:
-            if parent in (None, own := _own_dir()):
-                raise  # nowhere else to go: a real error
-            _warn_once(parent, str(e) or e.__class__.__name__, own)
-            stack, work, bind = _setup_compile(cfg, files, own)
+    if _sandbox_mode(cfg) == "wsl":
+        return _compile_wsl(cfg, files, source)
+    parent = chosen_compile_dir()
+    try:
+        stack, work, bind = _setup_compile(cfg, files, parent)
+    except OSError as e:
+        if parent in (None, own := _own_dir()):
+            raise  # nowhere else to go: a real error
+        _warn_once(parent, str(e) or e.__class__.__name__, own)
+        stack, work, bind = _setup_compile(cfg, files, own)
     with stack:
-        root = wsl.stage_dir() if staged else _root(cfg, work)
-        result = _compile_as(cfg, work, root, source, "c", bind, staged=staged)
-        # C++ for what doesn't compile as C (a class's method, new, templates): C stays C, so what matched as C
-        # still compiles exactly as it did (GTA San Andreas is C++; 1,222 of its functions matched as C)
-        if not result.ok and cfg.cplusplus and not result.log.startswith("compiler timed out"):
-            cpp = _compile_as(cfg, work, root, source, "cpp", bind, staged=staged)
-            if cpp.ok or _CPP.search(source):
-                return cpp
-        return result
+        return _compile_c_or_cpp(cfg, work, _root(cfg, work), source, bind)
+
+
+def _compile_wsl(cfg: CompilerConfig, files: dict[str, bytes], source: str) -> CompileResult:
+    """compile_source's compile in WSL, done once more when WSL stopped in the middle of it, which empties its /dev/shm
+    and the work folder with it (#504)."""
+    for again in (True, False):
+        stack, work, bind, staged = _setup_wsl_compile(cfg, files)
+        with stack:
+            try:
+                return _compile_c_or_cpp(cfg, work, wsl.stage_dir() if staged else _root(cfg, work), source, bind, staged)
+            except OSError:
+                if not again or os.path.isdir(work):
+                    raise
+
+
+def _compile_c_or_cpp(cfg: CompilerConfig, work: Path, root: str, source: str, bind: Path | None,
+                      staged: bool = False) -> CompileResult:
+    result = _compile_as(cfg, work, root, source, "c", bind, staged=staged)
+    # C++ for what doesn't compile as C (a class's method, new, templates): C stays C, so what matched as C
+    # still compiles exactly as it did (a PS2 C++ game had 1,222 functions match as C)
+    if not result.ok and cfg.cplusplus and not result.log.startswith("compiler timed out"):
+        cpp = _compile_as(cfg, work, root, source, "cpp", bind, staged=staged)
+        if cpp.ok or _CPP.search(source):
+            return cpp
+    return result
 
 
 _CPP = re.compile(r"::|\bclass\b|\btemplate\b|\bnew\b|\bdelete\b|\bvirtual\b|\boperator\b|\bnamespace\b|\bthis\b")
@@ -667,6 +686,8 @@ def _compile_as(cfg: CompilerConfig, work: Path, root: str, source: str, ext: st
     except subprocess.TimeoutExpired:
         return CompileResult(False, None, f"compiler timed out after {cfg.timeout}s")
     log = re.sub(r"(?<!\.)" + re.escape(root + "/"), "", proc.stdout + proc.stderr)  # (../ stays when root is .)
+    if proc.returncode == wsl.SETUP_FAILED and _sandbox_mode(cfg) == "wsl":
+        raise OSError(f"WSL couldn't set up the compile: {log[-400:].strip()}")  # not the C's fault
     obj = work / "func.o"
     if proc.returncode != 0 or not obj.exists():
         return CompileResult(False, None, log[-4000:] or f"compiler exited with {proc.returncode}")

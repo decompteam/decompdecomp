@@ -536,6 +536,9 @@ class Manager:
             for column in ("account_id", "account_name"):
                 if column not in columns:
                     db.execute(f"ALTER TABLE helper_sessions ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        # No id is given out twice while the app runs: SQLite reuses a removed helper's, and the page, which keeps the
+        # log by id, showed the old helper's lines under the new one's name and hid its first ones (review of #423).
+        self._last_id = net.store.one("SELECT COALESCE(MAX(id), 0) AS n FROM helpers")["n"]
         self._restore()
         self.refresh_detected()
 
@@ -641,9 +644,11 @@ class Manager:
                            (kind, s.model, label, json.dumps(kept), s.id))
             return s
         with self.net.store.tx() as db:
-            rid = db.execute("INSERT INTO helpers(project, kind, model, name, label, options, state, started_at) "
-                             "VALUES(?,?,?,?,?,?,?,?)", (slug, kind, str(options.get("model") or ""), name, label,
-                                                         json.dumps(kept), "starting", time.time())).lastrowid
+            rid = db.execute("INSERT INTO helpers(id, project, kind, model, name, label, options, state, started_at) "
+                             "VALUES(?,?,?,?,?,?,?,?,?)", (self._last_id + 1, slug, kind,
+                                                           str(options.get("model") or ""), name, label,
+                                                           json.dumps(kept), "starting", time.time())).lastrowid
+        self._last_id = rid
         s = self.sessions[str(rid)] = Session(str(rid), kind, label, slug, name, dict(options))
         return s
 
@@ -707,7 +712,7 @@ class Manager:
         s.state, s.why, s.todo, s.until, s.stopped_by, s.error = "starting", "", "", None, "", ""
         s.signed_out = s.throttled = s.limited = s.auth_failed = False
         s.started_at = time.time()
-        s.thread = threading.Thread(target=self._run, args=(s,), daemon=True, name=f"agent-{s.agent_name}")
+        s.thread = threading.Thread(target=self._work, args=(s,), daemon=True, name=f"agent-{s.agent_name}")
         try:
             self._save(s)
             s.thread.start()
@@ -852,9 +857,11 @@ class Manager:
     def remove(self, sid: str) -> None:
         """Stop a helper and forget its record (its matches stay credited to its name)."""
         self.stop(sid)
-        with self.net.store.tx() as db:
-            db.execute("DELETE FROM helpers WHERE id=?", (sid,))
-        with self._lock:  # (start and remove_paused go through them under it)
+        with self._lock:  # both at once: a helper started in between was forgotten while it worked (review of #423)
+            if (s := self.sessions.get(sid)) is not None and s.state in LIVE:
+                self.stop(sid)  # started again since the stop above
+            with self.net.store.tx() as db:
+                db.execute("DELETE FROM helpers WHERE id=?", (sid,))
             self.sessions.pop(sid, None)
 
     def restart_paused(self, slug: str) -> tuple[int, list[str]]:
@@ -1121,6 +1128,12 @@ class Manager:
 
     def _room_away(self, s: Session) -> bool:
         """In a room whose host is away (or that hasn't let us in yet): wait, don't fail."""
+        if s.slug in self.net.unlinked and not self.net.restore_link(s.slug):  # (it failed at the app's start too)
+            why = "this project couldn't be linked to its room (the app's log says why); trying again"
+            if s.state != "waiting" or s.why != why:
+                self._set(s, "waiting", why)
+            s.stop.wait(ROOM_RETRY)
+            return True
         link = self.net.links.get(s.slug)
         if link is None or (not link.error and time.time() - link.last_ok <= ROOM_STALE):
             return False
@@ -1134,6 +1147,21 @@ class Manager:
             pass
         s.stop.wait(ROOM_RETRY)
         return True
+
+    def _work(self, s: Session) -> None:
+        """A helper's thread. An error _run doesn't handle (the database refusing a write) pauses the helper: left in a
+        live state with no thread, it could neither work nor be started again (review of #428)."""
+        try:
+            self._run(s)
+        except Exception as e:
+            log.exception("helper %s ended with an error", s.agent_name)
+            s.error = f"{type(e).__name__}: {e}"
+            with self._lock:  # (stop() changes the state under it too, after setting s.stop: then it's stop()'s to say)
+                if s.state in LIVE and not s.stop.is_set():
+                    with suppress(Exception):  # (what stopped _run can stop the save too: it's paused all the same)
+                        self._pause(s, f"it ended with an error: {s.error}")
+            with suppress(Exception):
+                self._release(s)
 
     def _run(self, s: Session) -> None:
         agent, token = self.net.local_agent(s.agent_name)
@@ -1184,6 +1212,9 @@ class Manager:
                 break
             except Exception as e:  # keep the runner alive; show what happened
                 log.exception("helper %s failed", s.agent_name)
+                proc, s.proc = s.proc, None
+                if proc is not None and proc.poll() is None:
+                    _terminate(proc)  # it worked on beside the next session, where Stop couldn't reach it
                 s.error = f"{type(e).__name__}: {e}"
                 s.push("error", s.error)
                 ok = False
@@ -1307,8 +1338,9 @@ class Manager:
         if guides:
             # the know-how every session reads first, given up front (saves each session its first tool calls)
             ov = self.net.overview(s.slug)  # (only its platform's parts: tools.for_platform)
-            text += "\nKnow-how you'd otherwise read with guide() (more topics: guide()):\n\n" + tools.up_front(
-                ov.get("platform") or "", ov.get("kind") or "", ov["compiler"]["toolchain"])
+            if (know := tools.up_front(ov.get("platform") or "", ov.get("kind") or "", ov["compiler"]["toolchain"],
+                                       s.options.get("task") or "")):  # (none: polishing, and no guide for its compiler)
+                text += f"\nKnow-how you'd otherwise read with guide() (more topics: guide()):\n\n{know}"
         else:
             from types import SimpleNamespace
 

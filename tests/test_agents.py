@@ -8,7 +8,9 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1021,6 +1023,146 @@ def test_a_helper_whose_start_cannot_be_saved_is_paused_not_left_starting(tmp_pa
     assert m.sessions[sid].state == "starting"
 
 
+def _dies(m, monkeypatch, before=lambda s: None):
+    """The helper's loop ends with an error _run doesn't handle, `before` running first."""
+    def run(s):
+        before(s)
+        raise OSError("disk I/O error")
+    monkeypatch.setattr(m, "_run", run)
+
+
+def test_a_helper_whose_thread_ends_with_an_error_is_paused_not_left_live(tmp_path, quiet, monkeypatch):
+    """The database refusing a write in _run ended the helper's thread and left it "starting" or "working", which
+    counts as live: it did nothing, and starting it again did nothing either (review of #428)."""
+    net = _game(tmp_path)
+    m = agents.Manager(net, tmp_path, URL)
+    _dies(m, monkeypatch)
+    (sid,) = m.start("claude", "game", 1, {"model": "a"})
+    s = m.sessions[sid]
+    s.thread.join(10)
+    assert s.state == "paused" and "disk I/O error" in s.why
+    assert net.store.one("SELECT state FROM helpers WHERE id=?", sid)["state"] == "paused"
+    monkeypatch.setattr(m, "_run", lambda s: None)
+    assert m.restart_paused("game") == (1, [])
+
+
+def test_a_helper_you_stop_stays_stopped_when_its_thread_ends_with_an_error(tmp_path, quiet, monkeypatch):
+    """stop() asks the thread to end before it changes the state: an error in between doesn't make it "paused"."""
+    net = _game(tmp_path)
+    m = agents.Manager(net, tmp_path, URL)
+    ended = threading.Event()
+    _dies(m, monkeypatch, before=lambda s: (s.stop.wait(10), ended.set()))
+    (sid,) = m.start("claude", "game", 1, {"model": "a"})
+    s = m.sessions[sid]
+    s.stop.set()  # stop()'s first step
+    assert ended.wait(10)
+    s.thread.join(10)
+    assert s.state != "paused"
+    m.stop(sid)
+    assert (s.state, s.why) == ("stopped", "stopped by you")
+    assert net.store.one("SELECT state FROM helpers WHERE id=?", sid)["state"] == "stopped"
+
+
+def test_a_session_that_fails_halfway_ends_its_agents_process(tmp_path, monkeypatch):
+    """A save refused while the agent worked started the next session beside it, and Stop only reached the new one
+    (review of #428)."""
+    _no_agent_settings(monkeypatch)
+    monkeypatch.setattr(agents.Manager, "_prepare", lambda self, slug: None)
+    m = agents.Manager(_game(tmp_path), tmp_path, URL)
+    procs = []
+
+    def run_cli(s, token, workdir):
+        s.proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+        procs.append(s.proc)
+        raise OSError("disk I/O error")
+
+    monkeypatch.setattr(m, "_run_cli", run_cli)
+    (sid,) = m.start("claude", "game", 1, {"model": "a"})
+    try:
+        deadline = time.time() + 10
+        while not procs and time.time() < deadline:
+            time.sleep(0.01)
+        procs[0].wait(timeout=10)
+        assert m.sessions[sid].proc is not procs[0]
+    finally:
+        m.stop(sid)
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+
+
+def test_a_helper_whose_room_cant_be_linked_is_saved_once_not_at_every_try(tmp_path, monkeypatch):
+    m = agents.Manager(_game(tmp_path), tmp_path, URL)
+    m.net.unlinked.add("game")
+    monkeypatch.setattr(m.net, "restore_link", lambda slug: False)
+    s, saved = SimpleNamespace(slug="game", state="working", why="", stop=threading.Event()), []
+    s.stop.set()  # (no wait between tries)
+
+    def keep(s, state, why):
+        s.state, s.why = state, why
+        saved.append(state)
+
+    monkeypatch.setattr(m, "_set", keep)
+    assert m._room_away(s) and m._room_away(s) and saved == ["waiting"]
+
+
+def test_a_removed_helpers_id_is_not_given_to_the_next_one(tmp_path, quiet):
+    """SQLite gives a removed row's id out again, and the page keeps the log by id: it showed the removed helper's
+    lines under the new one's name and hid its first ones (review of #423)."""
+    net = _game(tmp_path)
+    m = agents.Manager(net, tmp_path, URL)
+    (first,) = m.start("claude", "game", 1, {"model": "a"})
+    m.remove(first)
+    (second,) = m.start("claude", "game", 1, {"model": "b"})
+    assert second != first
+    later = agents.Manager(net, tmp_path, URL)  # nor the id of one from before the app started
+    later.remove(second)
+    assert later.start("claude", "game", 1, {"model": "c"}) != [second]
+
+
+@pytest.mark.parametrize("model", ["a", "b"], ids=["the same one", "another"])
+def test_a_helper_started_while_one_is_removed_is_not_lost(tmp_path, quiet, monkeypatch, model):
+    """A start between the record's deletion and the list's change was forgotten while it worked: no page showed it
+    and Stop all missed it (review of #423)."""
+    m = agents.Manager(_game(tmp_path), tmp_path, URL)
+    (sid,) = m.start("claude", "game", 1, {"model": "a"})
+    m.stop(sid)
+    m.sessions[sid].thread.join(10)
+    monkeypatch.setattr(m, "stop", lambda sid: None)  # stopped already: the next write is the deletion
+    started, tx = [], m.net.store.tx
+    page = threading.Thread(target=lambda: started.extend(m.start("claude", "game", 1, {"model": model})))
+
+    @contextmanager
+    def then_start():
+        with tx() as db:
+            yield db
+        if page.ident is None:
+            page.start()
+            page.join(0.5)  # as far as it gets before the deletion's caller goes on
+
+    monkeypatch.setattr(m.net.store, "tx", then_start)
+    m.remove(sid)
+    page.join(10)
+    assert started and list(m.sessions) == started
+
+
+def test_a_helper_started_again_while_it_is_removed_is_stopped(tmp_path, quiet, monkeypatch):
+    """Started again after remove()'s stop, it would work on with no record (review of #423)."""
+    m = agents.Manager(_game(tmp_path), tmp_path, URL)
+    (sid,) = m.start("claude", "game", 1, {"model": "a"})
+    s, stop, again = m.sessions[sid], m.stop, [sid]
+
+    def stop_then_start(sid):
+        stop(sid)
+        if again:
+            s.thread.join(10)
+            m.restart(again.pop())
+
+    monkeypatch.setattr(m, "stop", stop_then_start)
+    m.remove(sid)
+    assert not m.sessions and s.stop.is_set() and s.state == "stopped"
+
+
 def test_an_api_helper_starts_again_with_its_endpoints_key(tmp_path, quiet):
     """An API helper's key is never in its record: started again by hand, it gets it from its saved endpoint, and one
     whose endpoint is gone says so."""
@@ -1825,6 +1967,9 @@ def test_tight_contexts_omit_up_front_guides_without_cutting_instructions_or_kno
     for preserved in ("KEEP-SHARED-KNOWLEDGE-END", long_instructions, "claim_function"):
         assert preserved in full_prompt and preserved in compact_prompt
     assert "closest" in compact_prompt.lower()
+    # a polishing helper isn't offered claim_function, and neither its prompt nor project_info names it
+    polisher = m._record("pc", "api", "api-polish-1", "polish #1", {"task": "readable"})
+    assert "claim_function" not in m.prompt(polisher) + net.forks.info("pc")
 
     real = httpx.Client
 

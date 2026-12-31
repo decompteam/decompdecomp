@@ -383,6 +383,23 @@ def test_a_room_that_cannot_be_restored_leaves_the_next_one_linked(tmp_path, mon
     net.restore_links()
     assert set(net.links) == {"room-b"}
 
+    # its helpers wait, without claiming here, and link it once the database answers (each try with no call to the host)
+    manager = agents.Manager(net, tmp_path, "http://127.0.0.1:1/mcp")
+    helper = manager._record("room-a", "claude", "claude-1", "m", {})
+    waits = []
+    monkeypatch.setattr(helper.stop, "wait", waits.append)  # (a Stop ends it)
+    monkeypatch.setattr(collab.Link, "sync", lambda self: waits.append("asked"))
+    assert manager._room_away(helper) and helper.state == "waiting" and waits == [agents.ROOM_RETRY]
+    monkeypatch.setattr(collab.Link, "__init__", real)
+    assert manager._room_away(helper) and set(net.links) == {"room-a", "room-b"}  # (linked: now it asks the host)
+    assert waits == [agents.ROOM_RETRY, "asked", agents.ROOM_RETRY]
+
+    # a room left meanwhile stays left
+    del net.links["room-a"]
+    net.unlinked.add("room-a")
+    net.unlink("room-a")
+    assert not manager._room_away(helper) and "room-a" not in net.links
+
 
 @pytest.mark.parametrize("locked", [False, True], ids=["opens", "locked-database"])
 def test_a_room_at_a_fixed_address_opens_at_start_without_a_folder_sync(tmp_path, monkeypatch, locked):
@@ -419,7 +436,8 @@ def test_a_room_at_a_fixed_address_opens_at_start_without_a_folder_sync(tmp_path
     monkeypatch.setattr(agents.Manager, "resume", lambda self: None)
     # (no port is opened)
     monkeypatch.setattr(uvicorn, "Server", lambda config: types.SimpleNamespace(started=True, should_exit=True))
-    monkeypatch.setattr("decompnet.app.cli.run_server", lambda server: threading.Event().wait(5))
+    done = threading.Event()
+    monkeypatch.setattr("decompnet.app.cli.run_server", lambda server: done.wait(5))
     if locked:
         monkeypatch.setattr(collab.Room, "open_invite", locked_invite)
     manager = None
@@ -428,6 +446,7 @@ def test_a_room_at_a_fixed_address_opens_at_start_without_a_folder_sync(tmp_path
         assert synced == []
         assert set(net.rooms) == (set() if locked else {"hosted"})
     finally:
+        done.set()
         if manager is not None:
             manager.shutdown()
 

@@ -234,11 +234,12 @@ def for_platform(text: str, platform: str | None) -> str:
     return _ONLY.sub(block, text)
 
 
-def up_front(platform: str | None, kind: str, toolchain: str) -> str:
+def up_front(platform: str | None, kind: str, toolchain: str, task: str = "") -> str:
     """The know-how a helper gets before its first claim, for its project's platform: the loop's guide (a fork's
-    and objdiff's, or ROM projects' workflow) and its console's compiler guide."""
+    and objdiff's, or ROM projects' workflow) and its console's compiler guide. A polishing helper (`task` "readable")
+    gets the compiler's alone: the loop's is matching's, and starts with claim_function, which it isn't offered."""
     guide = consoles.get(platform).up_front_guide(toolchain)
-    topics = ["fork", "objdiff"] if kind == "fork" else ["workflow"]
+    topics = [] if task == "readable" else ["fork", "objdiff"] if kind == "fork" else ["workflow"]
     topics += [guide] if guide else []
     return "\n\n".join(guide_text(t, platform) for t in topics)
 
@@ -249,7 +250,7 @@ def _fork(net: RomNetwork, slug: str, what: str) -> str:
     return slug
 
 
-def project_info(net: RomNetwork, slug: str) -> str:
+def project_info(net: RomNetwork, slug: str, agent: Agent | None = None) -> str:
     wish = net.instructions(slug)
     text = _project_info(net, slug)
     open_ = net.overview(slug).get("suggestions") or []
@@ -260,7 +261,7 @@ def project_info(net: RomNetwork, slug: str) -> str:
             + (f"; {s['check']}" if s["check"] else "") + "]" for s in open_)
     if not net.fork_slug(slug) and (known := net.knowledge.for_prompt(slug)):
         text += "\n" + known + "\n"
-    if (order := net.claim_order(slug)):
+    if (order := net.claim_order(slug)) and _helper_task(net, slug, agent) != "readable":  # (claim_readable has its own)
         text += (f"\nThe project's owner chose the order helpers take functions in: {CLAIM_ORDERS[order]}. "
                  "claim_function without a function follows it; name a function to get that one.\n")
     return text + (f"\nThe user's instructions for this project (they come first):\n{wish}" if wish else "")
@@ -317,7 +318,7 @@ def _add_note(net: RomNetwork, agent: Agent, slug: str, text: str, function: str
 
 
 HANDLERS: dict[str, Callable[..., str]] = {
-    "project_info": lambda net, agent, slug: project_info(net, slug),
+    "project_info": lambda net, agent, slug: project_info(net, slug, agent),
     "claim_function": lambda net, agent, slug, function="", strategy="", count=1:
         _claim(net, agent, slug, function, strategy, count),
     "get_function": lambda net, agent, slug, function, asm_start=0:
@@ -493,6 +494,10 @@ def _named(net: RomNetwork, agent: Agent, slug: str, args: dict) -> dict:
 
 def _unoffered(net: RomNetwork, slug: str, name: str) -> str:
     """Why an old prompt or a cached tool list calling `name` is answered instead of run."""
+    if name in project_tools(net, slug, include_disabled=True):  # the project has it: it's for helpers of the other kind
+        return (f"{name} is for helpers that polish matched code: take a function with claim_function"
+                if name in POLISH_ONLY else
+                f"{name} isn't for helpers that polish matched code: claim_readable gives you the next function")
     console = consoles.of(net.cfg(net._project(slug)))
     where = f"{console.name} projects" if console.name else "this project"
     subject = "its console"
@@ -507,7 +512,7 @@ def _unoffered(net: RomNetwork, slug: str, name: str) -> str:
 
 def _invoke(net: RomNetwork, agent: Agent, slug: str, name: str, args: dict) -> str:
     """Every helper sees pulled changes before acting; only tools that write work need a second synchronization."""
-    if name not in project_tools(net, slug, include_disabled=True):
+    if name not in project_tools(net, slug, agent, include_disabled=True):  # (with the agent: only its own task's)
         raise NetworkError(_unoffered(net, slug, name))
     from .tool_policy import record
     record(net, agent, slug, name)  # (a tool turned off in Agents & models is refused here, with its own message)
@@ -528,7 +533,7 @@ def call(net: RomNetwork, agent: Agent, slug: str, name: str, args: dict) -> str
         return _invoke(net, agent, slug, name, args)
     except NetworkError as e:
         return f"error: {e}"
-    except TypeError as e:
+    except (TypeError, ValueError) as e:  # (asm_start="0x1F4" is no number: it ended the helper's session)
         return f"error: bad arguments for {name}: {e}"
 
 
@@ -589,8 +594,8 @@ def build_mcp(net: RomNetwork, agent_of: Callable[[Context], tuple[Agent, str]])
 
         Args:
             function: name or address
-            asm_start: forks only: assembly comes 500 instructions at a time; where it's cut ("more
-                instructions"), pass the number shown there to read on
+            asm_start: assembly comes 500 lines at a time; where it's cut ("more lines"), pass the number
+                shown there to read on
         """
         return await run(ctx, "get_function", function=function, asm_start=asm_start)
 

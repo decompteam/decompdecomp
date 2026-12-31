@@ -427,8 +427,11 @@ def test_a_function_ending_in_a_call_is_not_judged_by_the_padding_or_constants_a
     assert arm.asm_reason(halves(0xB500, 0x4801, 0xF000, 0xF800) + words(0x02000000), thumb=True) is None
     # push {lr}; ldr r0, [pc]; bl g; .word 0x02000000
     assert arm.asm_reason(words(0xE92D4000, 0xE59F0000, 0xEBFFFFFE, 0x02000000), thumb=False) is None
+    # the same padded with a zero: push {lr}; ldr r0, [pc, #8]; movs r1, #1; bl g; 0; .word 0x02000000
+    assert arm.asm_reason(halves(0xB500, 0x4802, 0x2101, 0xF000, 0xF800, 0) + words(0x02000000), thumb=True) is None
     # the same with no call at its end: it does run on
     assert "never returns" in arm.asm_reason(halves(0xB500, 0x2001, 0x46C0), thumb=True)  # push {lr}; movs r0, #1; nop
+    assert "never returns" in arm.asm_reason(halves(0xB500, 0x2001, 0), thumb=True)
     assert "never returns" in arm.asm_reason(halves(0x46C0), thumb=True)
 
 

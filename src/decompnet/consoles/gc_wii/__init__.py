@@ -165,7 +165,7 @@ class GameCube(Console):
         """dtk's symbols.txt (the game's, and each module's): `old = .section:0x...` becomes `new = ...`."""
         import re
 
-        from ...forks.project import ForkError
+        from ...forks.project import ForkError, write_source
 
         saved = {}
         for path in sorted((fp.root / "config" / version).rglob("symbols.txt")):
@@ -175,7 +175,7 @@ class GameCube(Console):
             changed = re.sub(rf"^{re.escape(old)}(?=\s*=)", new, text, flags=re.M)
             if changed != text:
                 saved[path] = text
-                path.write_text(changed, encoding="utf-8")
+                write_source(path, changed)
         if not saved:
             raise ForkError(f"{old} isn't one of the game's symbols")
         return saved

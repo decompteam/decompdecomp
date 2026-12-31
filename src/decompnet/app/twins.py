@@ -35,10 +35,11 @@ log = logging.getLogger("decompdecomp")
 IDENT = re.compile(r"^[A-Za-z_]\w*$")
 _MACHINE = {"EM_PPC": ("ppc", "big"), "EM_PPC64": ("ppc64", "big"), "EM_MIPS": ("mips", None), "EM_ARM": ("arm", "little"),
             "EM_X86_64": ("x86_64", "little")}
-_CACHE_VERSION = 7  # of twins.json: 2 added why code is hand-written assembly, 3 ARM's BIOS call stubs, 4 ARM's
+_CACHE_VERSION = 8  # of twins.json: 2 added why code is hand-written assembly, 3 ARM's BIOS call stubs, 4 ARM's
 # system instructions, 5 COFF objects (PC) and the C names of their symbols,
-# 6 Thumb's padding nop no longer a read of r8, 7 padding or constants after a final call no longer the function's end
-# What arm.piece said, before 6 and 7, of whole functions that were set aside for it
+# 6 Thumb's padding nop no longer a read of r8, 7 padding or constants after a final call no longer the function's end,
+# 8 nor zeros as that padding
+# What arm.piece said, before 6 to 8, of whole functions that were set aside for it
 STALE = ("reads r8 before saving it", "never returns")
 # A twin's code that didn't match isn't tried again for this long while neither function's code changes (the
 # same source gives the same result): every agent start's pass would otherwise redo hundreds of compiles (Mario
