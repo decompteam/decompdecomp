@@ -40,3 +40,9 @@ def test_the_guide_tool_reads_the_projects_platform():
     assert "split_file(path, at, new_name, data)" not in tools.guide_text("fork", "pc")  # (GameCube's, with data)
     assert "split_file(path, at, new_name, data)" in tools.guide_text("fork")  # no project: all of it
     assert "lwc1" not in tools.guide_text("cpp", "pc") and "lwc1" in tools.guide_text("cpp", "n64")
+
+
+def test_no_guide_sends_an_agent_to_decompdecomps_own_docs():
+    """An agent reads its project's files and guide(topic), nothing of decompdecomp's own (#393)."""
+    for topic in [*tools.GUIDES, *tools._console_guides()]:
+        assert "docs/" not in tools.guide_text(topic), topic
