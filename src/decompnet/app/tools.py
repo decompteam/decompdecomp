@@ -402,15 +402,16 @@ SAYS_NEXT = frozenset({"project_info", "compile_and_diff", "release_function", "
 
 
 def _rom_joins() -> bool:
-    """Whether the ROM engine can join functions. #192 adds EditMixin.join_functions, which is enough on its own;
-    an engine whose handler has another name sets RomNetwork.joins_functions."""
+    """Whether the ROM engine can join functions. None can yet (ROADMAP.md, "Pieces of functions on ROM projects and
+    GameCube/Wii"): an EditMixin.join_functions is enough on its own, and an engine whose handler has another name
+    sets RomNetwork.joins_functions."""
     return bool(getattr(RomNetwork, "joins_functions", False)) or callable(getattr(RomNetwork, "join_functions", None))
 
 
 def _supports(console, name: str, fork: bool) -> bool:
     """Whether `console` can do `name` in this kind of project. A tool no console lacks keeps its place."""
     if name == "join_functions":
-        # Project mode's joins are the console's (Console.join_functions); a ROM's are the engine's (#192).
+        # Project mode's joins are the console's (Console.join_functions); a ROM's are the engine's (_rom_joins).
         return console.joins_functions if fork else _rom_joins()
     if name == "report_boundary":
         return console.reports_boundaries if fork else arch.BOUNDARIES in console.features
@@ -500,7 +501,7 @@ def _unoffered(net: RomNetwork, slug: str, name: str) -> str:
            "get_class": "can't read C++ classes yet", "guess_struct": "can't read struct layouts yet",
            "compiler_map": "can't read a compiler map yet"}.get(name)
     if name == "join_functions" and not net.fork_slug(slug):
-        subject, why = "the ROM engine", "can't join functions yet"  # ROM joins are the engine's (#192), not a console's
+        subject, why = "the ROM engine", "can't join functions yet"  # ROM joins are the engine's, not a console's
     return (f"{name} isn't offered in {where}: " + (f"{subject} {why}" if why else "use the tools you were given")
             + " (ROADMAP.md says what's planned).")
 

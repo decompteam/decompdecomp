@@ -1358,7 +1358,7 @@ class Manager:
         text = templates['initial_rom'].format(title=ov["title"], count=count, budget=network.stall_budget_text(),
                                         compiler_guide=guide)
         offered = offers(False, console)
-        # (a ROM prompt may already name a join its engine offers, as #192's does: don't say it twice)
+        # (a ROM prompt may already name a join its engine offers, once one does: don't say it twice)
         extra = [block for tool, block in (("join_functions", tools.ROM_JOIN),
                                            ("guess_struct", tools.WORK_STRUCTS),
                                            ("report_boundary", tools.WORK_BOUNDARY))
