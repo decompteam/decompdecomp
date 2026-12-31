@@ -217,7 +217,7 @@ A console works in one of two modes:
 
 ### Adding a compiler to a console
 
-Example: PC has Visual C++ 6.0 to 2010, and you want Visual C++ 2012 (11.0).
+Example: PC had Visual C++ 6.0 to 2010, and you wanted Visual C++ 2012 (11.0).
 
 1. **Pin it** in `src/decompnet/toolchains.toml`. A new part of a pack (`msvc2005`, or a pack of its own, as
    2012-2013 would be) with its `url`, its `sha256` (`sha256sum` of the archive) and `into = "11.0"`. An archive
@@ -235,8 +235,8 @@ Example: PC has Visual C++ 6.0 to 2010, and you want Visual C++ 2012 (11.0).
    skip there.
 3. **How it runs on Linux.** Windows compilers run through wibo (a pinned tool); check that the new `cl.exe` runs
    there. One wibo can't run goes in a pack marked `wine = true`, run through the user's wine (`wine.py`): the pack
-   decides, not the version number, so a 2012-2013 pack can be either (the app tells the build which packs in
-   `$DECOMPNET_WINE_PACKS`; a project's `configure.py` run by hand sends 2015 and newer to wine). wibo stops at the
+   decides, not the version number (the app tells the build which packs in
+   `$DECOMPNET_WINE_PACKS`; a project's `configure.py` run by hand sends 2012 and newer to wine). wibo stops at the
    first Windows function it doesn't have and names it (2010's compiler needed `msvcp100.dll` beside it; 2010's
    linker stops at `EnumSystemLocalesEx` when it links /GL objects). A Linux compiler needs nothing; a 32-bit one may need
    `requires = ["runtime-i386"]`.

@@ -91,9 +91,9 @@ Where to start on a gap:
 - **Windows PC**: autopilot's Ghidra drafts compile, but rarely match beyond the tiny shapes exact drafts cover:
   Ghidra drafts a delinked object without its callees' prototypes, so a method call loses `this` and a callee's
   arguments are guessed (a draft fed the project's headers, through a Ghidra script that applies them, is the next
-  step). Games built with Visual C++ 6.0 to 2010 and 2017 can match; 2015's and 2019 and newer's build with 2017's,
-  2012-2013's with 2010's, a 64-bit game with 2017's 64-bit compiler or, for any other build, your own x64 copy: Newer
-  Windows games, below, is the plan for the packs' own compilers. A class’s constructors are one real name
+  step). Games built with Visual C++ 6.0 to 2019 can match; 2022's and newer build with 2019's, a 64-bit game with the
+  64-bit compiler of 2015, 2017 or 2019 or, for any other build, your own x64 copy: Newer Windows games, below, says
+  what's left. A class’s constructors are one real name
   (`CFoo::CFoo`), so of two at two addresses (a copy constructor) only one can be written as a constructor:
   names.py would need the mangled signature in "names". A game's own DLLs come along when its folder or .exe is
   given by path; a dropped .exe comes alone (a browser doesn't hand over the folder), a project made before can't take
@@ -200,6 +200,13 @@ Where to start on a gap:
   directory, and choose the account when starting helpers. Restarts retain the assignment. Finished sessions keep
   their account identity and recorded usage across projects, including after a helper or account is removed.
   Remaining subscription allowance and automatic account switching are separate work.
+
+- **Windows PC games of 6.0's Processor Pack and of 2012 to 2019 build with their own Visual C++.** Each built with the
+  nearest compiler the packs had, which makes other code: 2% of a 2012 or 2013 game's functions came out the same, about
+  half of a Processor Pack or 2015 one's (#303, docs/VISUAL-CPP.md). `msvc` now has 6.0 SP5 with the Processor Pack; a
+  new pack, `msvc2012`, 2012 (its release candidate, whose code is the same) and 2013; `msvc2015`, 2015 Update 3, 2017
+  15.5 and 2019 16.11 beside 2017 15.9, with 64-bit compilers of 2015 and 2019 too. A build the packs don't have takes the
+  compiler whose code is nearest, not whose number is (`ALIKE`): 6.0's service packs never take the Processor Pack.
 
 - **Games built with Visual C++ 2017 (and 2015, 2019 and newer, with it).** The import's block for 2017 and newer is
   gone: 2017's Rich builds lead to the pack's `14.16` (build 27027 is its very own; another 2017 update's builds with
@@ -797,17 +804,15 @@ functions as C. What's left:
 Only agbcc's free tools are needed; the BIOS, Nintendo's SDK and the cartridge logo never are (the demo's logo is
 blank).
 
-### Newer Windows games (Visual C++ 2012, 2013, 2015 and 2019+; 64-bit)
+### Newer Windows games (Visual C++ 2022 and newer; 64-bit)
 
-PC projects build with Visual C++ 6.0 to 2010 and 2017 (phases B and C are done, and 2017's games: Recently done). The
-import already tells a newer game apart (its build, /GL, 64-bit, DRM); what's left, one phase at a time. Visual C++ 2017's
-compilers are installed (`msvc2015`, Recently done), build 2015's and newer's games (the nearest the packs have), and can
-be chosen per file. A game built with a Visual C++ no pack has (2012, 2013, 2019, 2022, or another build of a packed
-version) builds with your own copy of it when you have one: the `visualcpp` kit (`kits/`), set up in Setup from your Visual
+PC projects build with Visual C++ 6.0 to 2019 (Recently done). The import already tells a newer game apart (its build,
+/GL, 64-bit, DRM); what's left, one phase at a time. A game built with a Visual C++ no pack has (2022, or another build of
+a packed version) builds with your own copy of it when you have one: the `visualcpp` kit (`kits/`), set up in Setup from your Visual
 Studio's VC folder, matched to the game's Rich header by build (2015 and newer through wine); without one it builds
-with the nearest pack's compiler, which little of matches until decompdecomp has that version. A new version also joins
-a pack (2015's Update 3 is to join `msvc2015`, beside 2017) or comes in one of its own (`msvc2019`...: a `[msvcYYYY]` entry
-naming its SDK in `headers`), and goes into `RICH_BUILDS`, so its games build with their own compiler instead of the nearest.
+with the nearest pack's compiler, which only part of matches until decompdecomp has that version. A new version joins
+a pack or comes in one of its own (a `[msvcYYYY]` entry naming its SDK in `headers`), and goes into `RICH_BUILDS`, so its
+games build with their own compiler instead of the nearest.
 
 - **What 2005-2010 still lacks.** The newer exception-handling tables (`__CxxFrameHandler3`) need the stub rules
   tested again (a game rebuilt with 2010 tools: 6,583 stubs found; a 2005 game built without C++ exceptions: none).
@@ -815,13 +820,12 @@ naming its SDK in `headers`), and goes into `RICH_BUILDS`, so its games build wi
   may need RTM (decomp.me's `msvc8.0`). wibo runs these compilers' linkers too, except 2010's with /LTCG
   (`EnumSystemLocalesEx`), which goes through wine. On a Windows computer the pack is untested: there the compilers need
   their C runtime (msvcr80, msvcr90 through side-by-side manifests, msvcr100), which wibo has built in.
-- **D, 2012-2013, then 2015, then 2019 and newer.** The same, per generation: SSE2 float code by default from 2012,
-  and one toolset for 2015's updates (Update 3 brought the new SSA optimizer). Until then 2015's games build with
-  2017's 14.16, 2019 and newer's too, 2012-2013's with 2010 SP1. A game linking the C runtime from DLLs builds with
-  /MD from 2015 on; older games doing so (msvcrt.dll, msvcr71...) don't yet. /MD is the whole project's, from the
-  program: a DLL of the game's built the other way (/MT where the program has /MD, or the reverse) builds as the
-  program does, and its calls into the C runtime may not match; the import says which. Giving each program its
-  own needs per-file flags that a file keeps through split_file.
+- **D, 2022 and newer.** No public repository of them is known; until then their games build with 2019's 14.29.
+  2015's first release and Updates 1 and 2 build with Update 3, whose optimizer was new: how alike they are isn't
+  known. A game linking the C runtime from DLLs builds with /MD from 2015 on; older games doing so (msvcrt.dll, msvcr71...)
+  don't yet. /MD is the whole project's, from the program: a DLL of the game's built the other way (/MT where the program has
+  /MD, or the reverse) builds as the program does, and its calls into the C runtime may not match; the import says which. Giving
+  each program its own needs per-file flags that a file keeps through split_file.
 - **E, whole-program optimisation.** A 32-bit PC game built with /GL no longer is refused: it starts in harness mode
   (forks/ltcg.py, as Xbox games do), and each unit builds through its driver and /LTCG by Visual C++'s own linker
   once the driver defines `HarnessEntry`, plain until then. The import asks the user whether the game used /GL
@@ -830,10 +834,10 @@ naming its SDK in `headers`), and goes into `RICH_BUILDS`, so its games build wi
   conventions are 32-bit x86's), so one built mostly with /GL is still refused, and in one with only some /GL files
   those files' functions can't match; 2010's linker runs through wine, whose lack is still found at the first
   harness build rather than at import.
-- **Visual C++ 2017 on Windows, and /Zi under wine.** On a Windows computer the 2017 pack is untested. Under wine,
+- **Visual C++ 2012 and newer on Windows, and /Zi under wine.** On a Windows computer their packs are untested. Under wine,
   /Zi with /FS fails (C1902: no mspdbsrv), which no project's build uses.
-- **F, 64-bit games, what's left** (64-bit games start: Recently done). Each Visual Studio version's own 64-bit
-  compiler, with its pack (2017's builds every 64-bit game until then); your own Visual C++ copies (the `visualcpp` kit)
+- **F, 64-bit games, what's left** (64-bit games start: Recently done). The 64-bit compilers of 2005 to 2013 and of 2022
+  (the nearest of 2015's, 2017's and 2019's builds their games until then); your own Visual C++ copies (the `visualcpp` kit)
   are now read for both their 32-bit and 64-bit compilers, including an x64-only copy, with distinct ids and
   target-filtered choices (user-supplied Wine compilers get the build environment even without a downloaded pack).
   Visual C++ 2019 and newer write a 64-bit C++ function's exception data in another form (`__CxxFrameHandler4`'s,

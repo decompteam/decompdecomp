@@ -20,20 +20,21 @@ import reads it and picks a compiler:
    without one can't build it, and a 32-bit game likewise takes its 32-bit compiler. Many Visual Studio 2005 editions
    and default installs left the x64 compilers out: Setup says when a copy has no 64-bit compiler, and installing
    that Visual C++ again with its x64 compilers gives it one.
-3. Otherwise, the closest build of the same version. Every 2017 update builds with 14.16 (15.9), the one 2017 build
-   decompdecomp has.
+3. Otherwise, the build whose code is nearest ("How alike the builds are" below), which for most is the closest build
+   of the same version. 6.0's service packs build with 6.0, never with the Processor Pack; 2017's 15.3 to 15.7 with
+   15.5 (14.12), 15.8 with 15.9 (14.16); 2019's 16.0 to 16.6 with 2017's 15.9, whose code is nearer theirs than the
+   last 2019's (14.29).
 4. A game built with a version decompdecomp doesn't have yet builds with the nearest version it has, by year, and
-   the import says so: 2012 and 2013 with 2010 SP1, 2015 and 2019 or newer with 2017. Its functions match only where
-   the two compilers make the same code, which "How alike the builds are" below measures: very little of a 2012 or
-   2013 game, about half of a 2015 one. Its own version, once decompdecomp has it, matches the rest. A 64-bit game
-   builds with 2017's 64-bit compiler (14.16-x64), the only one decompdecomp has, unless step 2 finds your own copy.
+   the import says so: 2022 and 2026 with 2019. Its functions match only where the two compilers make the same code. Its
+   own version, once decompdecomp has it, matches the rest. A 64-bit game builds with a 64-bit compiler: 2015's, 2017's
+   15.9 or 2019's, or for 2005 to 2013 the nearest of those (2015's), unless step 2 finds your own copy.
 
 On Linux and macOS, a copy of your own runs through wine when its `cl.exe` is Visual C++ 2015 or newer, or is itself
 a 64-bit program (`bin/amd64`, `bin/Hostx64/...`); older 32-bit ones run under wibo. When a game, or one of its DLLs,
 builds with a copy wine runs, the import says how to get wine before Ghidra runs, and makes wine's prefix before the
 first build.
 
-A 32-bit game is never given 2017's 64-bit compiler (14.16-x64): the import, a project's Settings and `try_compiler`
+A 32-bit game is never given a 64-bit compiler (14.16-x64): the import, a project's Settings and `try_compiler`
 offer a game only the compilers for its processor. In a project's Settings you can choose another compiler for a
 file, and agents can try one with `try_compiler`.
 
@@ -46,13 +47,15 @@ but changed the compiler behind it, so the Rich header can't tell them apart:
 
 Visual C++ 6.0's service packs are the other way around. `cl.exe` says 12.00.8804 for SP4, SP5, the Processor Pack and
 SP6, but the programs they build say which one it was: 8799 is SP4, 8966 SP5, 9044 SP5 with the Processor Pack, and
-9782 SP6. SP3 is a build of its own: its programs say 8447.
+9782 SP6. SP3 is a build of its own: its programs say 8447. The Processor Pack's `c2.dll` says 13.00.9044, .NET 2002's
+version, and decompdecomp knows a copy of it by that.
 
 ## The builds decompdecomp has
 
 | VS | Visual C++ | `cl.exe` build | Released | Pack |
 | :-- | :-- | :-- | :-- | :-- |
 | 6.0 | 6.0 (also used by SP1 and SP2) | 12.00.8168 | 1998 | `msvc` |
+| 6.0SP5PP | 6.0 SP5 with the Processor Pack | 12.00.8804 (9044 in the Rich header) | 2000 | `msvc` |
 | 7.0 | Visual Studio .NET 2002 | 13.00.9466 | 2002 | `msvc` |
 | 7.1 | Visual Studio .NET 2003 | 13.10.3077 | 2003 | `msvc` |
 | 8.0 | 2005 | 14.00.50727.42 | 2005 | `msvc2005` |
@@ -61,16 +64,26 @@ SP6, but the programs they build say which one it was: 8799 is SP4, 8966 SP5, 90
 | 9.0SP1 | 2008 SP1 | 15.00.30729.01 | 2008 | `msvc2005` |
 | 10.0 | 2010 | 16.00.30319.01 | 2010 | `msvc2005` |
 | 10.0SP1 | 2010 SP1 | 16.00.40219.01 | 2011 | `msvc2005` |
+| 11.0 | 2012, its release candidate | 17.00.50522.1 | 2012 | `msvc2012` |
+| 12.0 | 2013 Update 5 | 18.00.40629.0 | 2015 | `msvc2012` |
+| 14.0 | 2015 Update 3, 32-bit | 19.00.24245.0 | 2016 | `msvc2015` |
+| 14.0-x64 | 2015 Update 3, 64-bit | 19.00.24245.0 | 2016 | `msvc2015` |
+| 14.12 | 2017 15.5, 32-bit | 19.12.25831.0 | 2017 | `msvc2015` |
 | 14.16 | 2017 15.9, 32-bit | 19.16.27027.1 | 2019 | `msvc2015` |
 | 14.16-x64 | 2017 15.9, 64-bit | 19.16.27027.1 | 2019 | `msvc2015` |
+| 14.29 | 2019 16.11, 32-bit | 19.29.30133.0 | 2021 | `msvc2015` |
+| 14.29-x64 | 2019 16.11, 64-bit | 19.29.30133.0 | 2021 | `msvc2015` |
+
+2012 is its release candidate because no archive of the finished one was found that can be pinned and unpacked. It makes
+nearly the same code (99.6%).
 
 `src/decompnet/toolchains.toml` pins where each one comes from, with its checksum.
 
 The packs up to 2010 run through wibo on Linux and macOS, and so do the linkers of .NET 2002 to 2008 for games built
-with `/GL`; 2010's linker needs wine for such a game. wibo can't run Visual C++ 2017, so its pack runs through
-wine there, which you install yourself; installing the pack says how. Windows runs every pack natively. The 2017 pack
-also brings the Windows 10 SDK it was used with (10.0.17763). The pack's id is `msvc2015` because 2015 is to join it,
-as each pack is named after the first version it holds.
+with `/GL`; 2010's linker needs wine for such a game. wibo can't run Visual C++ 2012 and newer, so their packs run through
+wine there, which you install yourself; installing a pack says how. Windows runs every pack natively. `msvc2012` also
+brings the Windows 8.1 SDK, and `msvc2015` the Windows 10 SDK (10.0.17763). Each pack is named after the first version
+it holds.
 
 ## Where the code changes
 
@@ -111,30 +124,24 @@ the C another way and get the game's bytes from another build.
 | 2010 SP1 and 2012 | 2% |
 | 2010 SP1 and 2013 | 2% |
 | 2012's release candidate and 2012 (RTM or Update 4) | 99.6% |
+| 2013 Update 4 and Update 5 | 100% |
+| 2015 Update 3's builds 24210, 24245 and 24247 | 99.9% |
 | 2012 and 2013 | 33% |
 | 2013 and 2013 Update 5 | 97% |
 | 2013 Update 5 and 2015 Update 3 | 60% |
 | 2015 Update 3 and 2017 15.9 (14.16) | 50%; 44% in 64-bit code |
 | 2017 15.3 (14.11), 15.5 (14.12), 15.6 (14.13) or 15.7 (14.14), and 15.9 | 53%, 66%, 67%, 73% |
+| 2017 15.5 (14.12), and 15.3, 15.6 or 15.7 | 72%, 98%, 90% |
 | 2017 15.8 (14.15) and 15.9 | 100% |
 | 2017 15.9 and 2019's first (14.20) or last (14.29) | 90%, 70% |
+| 2017 15.9 and 2019's 14.20, 14.24, 14.26 or 14.28 | 90%, 85%, 84%, 75% |
+| 2019's last (14.29) and its 14.20, 14.24, 14.26 or 14.28 | 74%, 77%, 78%, 88% |
+| 2019's last (14.29) and 2022's 14.30 or 14.44 | 81%, 73% |
 | 2017 15.9 and 2022's 14.30 or 14.44 | 62%, 57% |
 
 SSE2 alone doesn't explain 2012: built with `/arch:IA32`, without SSE2, it still shares only 10% with 2010 SP1.
 
 ## Builds that would help next
-
-A game built with one of these matches poorly with the builds decompdecomp has ("How alike the builds are"). Each has a
-public repository, and the compilers in them carry Microsoft's signature.
-
-| Visual C++ | `cl.exe` build | Why it helps | Source |
-| :-- | :-- | :-- | :-- |
-| 6.0 SP5 with the Processor Pack | 12.00.8804 (9044 in the Rich header) | Its own code generator. | OmniBlade/decomp.me (`msvc6.5pp`) |
-| 2012 release candidate | 17.00.50522 | It makes nearly the same code as the finished 2012, so it does for every 2012 game. | archaic-msvc/msvc1100 |
-| 2013 Update 5 | 18.00.40629 | It makes the same code as Update 4, and nearly the same as the first 2013. | ojdkbuild/tools_toolchain_vs2013e |
-| 2015 Update 3 | 19.00.24245 | The new optimizer. How alike 2015's earlier updates are isn't known. | RapidCpp/toolchain, or SincoMao/AptioVBuildEnv (`EWDK1703`, 19.00.24210) |
-| 2017 15.5 | 19.12.25831 | Closer than 15.9 to every update from 15.3 to 15.7. | ojdkbuild/tools_toolchain_vs2017bt |
-| 2019 16.11 | 19.29.30133 | The last 2019. | ojdkbuild/tools_toolchain_vs2019bt_16113 |
 
 No public repository is known for 2022 (14.30 to 14.44) or 2026 (14.50). Your own copy builds those games. If you know
 one, please [open an issue](https://github.com/decompteam/decompdecomp/issues).

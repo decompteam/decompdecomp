@@ -203,15 +203,15 @@ const settle = async () => { for (let i = 0; i < SETTLE_TICKS; i++) await tick()
     }),
     // the Visual C++ pack a dropped program asks for, from its Rich header or linker version: [head as hex, pack, what
     // the drop says]. tests/test_gui.py asks scratch.describe about the same bytes
-    pcPack: (S.st = { ...(S.st || {}), consoles: SERVER_CONSOLES }, [
+    pcPack: (S.st = { ...(S.st || {}), consoles: SERVER_CONSOLES, toolchains: [{ id: "msvc2012", license: "proprietary" }] }, [
              [[0xab, 40219, 503], [0xaa, 40219, 171], [0x30, 9044, 121], [0x9d, 40219, 1]],
              [[0x0a, 8047, 169], [0x0b, 8966, 148], [0x0b, 8447, 38], [0x13, 8034, 23]],
              [[0x5d, 3077, 40], [0x5f, 3077, 300], [0x78, 50727, 1]],  // 2003's code, linked by 2005's linker
              [[0x6d, 50727, 30], [0x0b, 8168, 10]],  // no linker entry: the version that built the most files
              [], [[0x01, 0, 5]],
              [[0x105, 27027, 300], [0x102, 27027, 1]],  // 2017's own build
-             [[0x105, 24210, 300], [0x102, 24210, 1]],  // 2015's: the nearest pack, 2017's
-             [[0xe1, 40629, 300], [0xde, 40629, 1]],  // 2013's: still 2010's
+             [[0x105, 24210, 300], [0x102, 24210, 1]],  // 2015's
+             [[0xe1, 40629, 300], [0xde, 40629, 1]],  // 2013's
              [], [[0x105, 30137, 300], [0x102, 30137, 1]]].map((rich, k) => {
       const h = pcProgram(rich, { 4: [9, 0], 9: [14, 16] }[k] || [6, 0]);
       const info = identifyHead(h, { name: "game.exe", size: 0x400 });
@@ -485,6 +485,7 @@ const settle = async () => { for (let i = 0; i < SETTLE_TICKS; i++) await tick()
       const toolchains = [
         { id: "msvc", license: "proprietary", installed: false },
         { id: "msvc2005", license: "proprietary", installed: false },
+        { id: "msvc2012", license: "proprietary", installed: false },
         { id: "msvc2015", license: "proprietary", installed: false },
       ];
       const asFile = (h) => ({ name: "game.exe", size: h.length, slice: () => ({ arrayBuffer: async () => h.buffer }) });
@@ -497,7 +498,7 @@ const settle = async () => { for (let i = 0; i < SETTLE_TICKS; i++) await tick()
       };
       const h32 = pcProgram([[0xd2, 50727, 30], [0xcc, 50727, 1]], [11, 0]);
       const h64 = pcProgram([[0xd2, 50727, 30], [0xcc, 50727, 1]], [11, 0], true);
-      // 32-bit 2012 program, without own_versions: auto asks for msvc2005, explicit pick switches packs cleanly
+      // 32-bit 2012 program, without own_versions: auto asks for msvc2012, explicit pick switches packs cleanly
       await dropWith(h32, { x86: [], x64: [] });
       const autoMissing = state();
       pickOption(own32.id);

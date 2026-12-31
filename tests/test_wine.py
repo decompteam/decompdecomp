@@ -2,6 +2,7 @@
 
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import time
@@ -22,25 +23,35 @@ def tc_root(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_the_2017_pack_is_pinned_and_runs_through_wine():
-    """Your verified downloads, each version a folder with Bin and Include (msvc2005's layout), the Windows 10 SDK's
+def test_the_packs_wine_runs_are_pinned():
+    """Verified downloads, each version a folder with Bin and Include (msvc2005's layout), the Windows 10 SDK's
     headers a toolchain of their own the pack names (shared by packs that use that SDK, one copy on disk), and the
     64-bit compiler with the host's program database DLLs beside it."""
     tc = toolchains.get("msvc2015")
     assert tc.wine and tc.proprietary and tc.kind == "compiler-pack" and tc.platform == "PC"
     assert all(len(p["sha256"]) == 64 for p in tc.parts)
-    assert [p["into"] for p in tc.parts] == ["14.16", "14.16-x64"]
+    assert [p["into"] for p in tc.parts] == ["14.0", "14.0-x64", "14.12", "14.16", "14.16-x64", "14.29", "14.29-x64"]
     assert tc.headers == tc.requires == ["winsdk-10.0.17763"]
     for part in tc.parts:
-        assert part["keep"]["VC/Tools/MSVC/14.16.27023/include"] == "Include" and "sdk10" not in part["url"]
+        assert {"Bin", "Include"} <= set(part["keep"].values()) and "sdk10" not in part["url"]
+        if part["into"].endswith("-x64"):
+            assert {f"Bin/{dll}" for dll in ("mspdb140.dll", "mspdbcore.dll", "msobj140.dll")} <= set(part["keep"].values())
     sdk = toolchains.get("winsdk-10.0.17763")
     assert sdk.proprietary and sdk.platform == "PC" and [len(p["sha256"]) for p in sdk.parts] == [64]
     assert "sdk10_17763" in sdk.parts[0]["url"] and set(sdk.parts[0]["keep"].values()) == {"Include"}
     assert list(sdk.parts[0]["keep"]) == [f"Include/10.0.17763.0/{d}" for d in ("shared", "um", "ucrt")]
-    x64 = tc.parts[1]["keep"]
-    assert x64["VC/Tools/MSVC/14.16.27023/bin/Hostx86/x64"] == "Bin"
-    assert {f"Bin/{dll}" for dll in ("mspdb140.dll", "mspdbcore.dll", "msobj140.dll")} <= set(x64.values())
-    assert not any(t.wine for tid, t in toolchains.registry().items() if tid != "msvc2015")  # (the rest: wibo)
+    older = toolchains.get("msvc2012")
+    assert [p["into"] for p in older.parts] == ["11.0", "12.0"] and older.headers == ["winsdk-8.1"]
+    assert {tid for tid, t in toolchains.registry().items() if t.wine} == {"msvc2012", "msvc2015"}  # (the rest: wibo)
+
+
+def test_each_visual_cpp_of_2012_and_newer_and_the_processor_pack_is_a_commit_on_github():
+    """A release's file can be replaced or deleted; a commit's archive is that commit's."""
+    parts = [p for pack in ("msvc2012", "msvc2015", "winsdk-8.1") for p in toolchains.get(pack).parts]
+    parts += [p for p in toolchains.get("msvc").parts if p["into"] == "6.0SP5PP"]
+    for part in parts:
+        assert re.fullmatch(r"https://github\.com/[\w.-]+/[\w.-]+/archive/[0-9a-f]{40}\.tar\.gz", part["url"]), part["url"]
+        assert re.fullmatch(r"[0-9a-f]{64}", part["sha256"])
 
 
 def test_without_wine_the_pack_says_how_to_get_it_before_downloading(tc_root, monkeypatch):

@@ -637,6 +637,12 @@
           "target": "x86"
         },
         {
+          "id": "MSVC/6.0SP5PP",
+          "name": "Visual C++ 6.0 SP5 Processor Pack",
+          "built": "",
+          "target": "x86"
+        },
+        {
           "id": "MSVC/7.0",
           "name": "Visual C++ .NET 2002 (7.0)",
           "built": "",
@@ -685,6 +691,36 @@
           "target": "x86"
         },
         {
+          "id": "MSVC/11.0",
+          "name": "Visual C++ 2012 (11.0)",
+          "built": "",
+          "target": "x86"
+        },
+        {
+          "id": "MSVC/12.0",
+          "name": "Visual C++ 2013 (12.0)",
+          "built": "",
+          "target": "x86"
+        },
+        {
+          "id": "MSVC/14.0",
+          "name": "Visual C++ 2015 (14.0)",
+          "built": "",
+          "target": "x86"
+        },
+        {
+          "id": "MSVC/14.0-x64",
+          "name": "Visual C++ 2015 (14.0, 64-bit)",
+          "built": "",
+          "target": "x64"
+        },
+        {
+          "id": "MSVC/14.12",
+          "name": "Visual C++ 2017 (14.12)",
+          "built": "",
+          "target": "x86"
+        },
+        {
           "id": "MSVC/14.16",
           "name": "Visual C++ 2017 (14.16)",
           "built": "",
@@ -693,6 +729,18 @@
         {
           "id": "MSVC/14.16-x64",
           "name": "Visual C++ 2017 (14.16, 64-bit)",
+          "built": "",
+          "target": "x64"
+        },
+        {
+          "id": "MSVC/14.29",
+          "name": "Visual C++ 2019 (14.29)",
+          "built": "",
+          "target": "x86"
+        },
+        {
+          "id": "MSVC/14.29-x64",
+          "name": "Visual C++ 2019 (14.29, 64-bit)",
           "built": "",
           "target": "x64"
         }

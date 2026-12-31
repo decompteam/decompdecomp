@@ -48,7 +48,7 @@ def test_decorated_names():
     assert scratch_pe.decorate("func_00401000", "__thiscall", 4, 2) == "@func_00401000@12"  # this, unused edx, one int
 
 
-@pytest.mark.parametrize("version", ["6.0", "7.0", "7.1"])
+@pytest.mark.parametrize("version", ["6.0", "6.0SP5PP", "7.0", "7.1"])
 @pytest.mark.skipif(toolchains.installed("msvc") is None
                     or (sys.platform != "win32" and toolchains.installed("wibo") is None),
                     reason="needs Visual C++ 6.0-7.1 (msvc, proprietary), and wibo off Windows")
@@ -218,9 +218,9 @@ def test_a_32_bit_games_project_is_offered_32_bit_compilers_only(tmp_path, monke
 
 def test_which_compilers_run_through_wine_is_each_packs_own(tmp_path):
     """wibo or wine is the pack's say (toolchains.toml `wine`, which the app's builds get as $DECOMPNET_WINE_PACKS:
-    wine.build_env), not a version number: a pack of 2012 and 2013 may run under either. Without it (configure.py run
-    by hand), 2015 and newer use wine. In the environment, never an argument: an older project's configure.py, run by
-    its stored setup before its tools are brought up to date, refused --wine-pack (unrecognized arguments)."""
+    wine.build_env), not a version number. Without it (configure.py run by hand), 2012 and newer use wine. In the
+    environment, never an argument: an older project's configure.py, run by its stored setup before its tools are
+    brought up to date, refused --wine-pack (unrecognized arguments)."""
     root = tmp_path / "project"
     shutil.copytree(Path(scratch_pe.__file__).with_name("project_template") / "tools", root / "tools")
     for unit, version in (("a", "11.0"), ("b", "12.0"), ("c", "14.16")):
@@ -254,7 +254,7 @@ def test_which_compilers_run_through_wine_is_each_packs_own(tmp_path):
         assert set(runners([by_wine]).values()) == {"none"}
         return
     assert runners([by_wine]) == {"a": "wibo", "b": "wine", "c": "wine"}
-    assert runners(None) == {"a": "wibo", "b": "wibo", "c": "wine"}
+    assert runners(None) == {"a": "wine", "b": "wine", "c": "wine"}
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows runs every Visual C++ itself")
@@ -519,9 +519,11 @@ int func_00401010(int n) { Guard g(&D_00405000); may_throw(n); return n + 1; }
 int func_00401040(int n) { try { may_throw(n); } catch (int e) { return e; } return 0; }
 int *func_00401080(int n) { static int s = n * D_00405000; return &s; }
 """
-EH_COMPILERS = [("msvc", "6.0"), ("msvc", "7.0"), ("msvc", "7.1"), ("msvc2005", "8.0"), ("msvc2005", "8.0SP1"),
+EH_COMPILERS = [("msvc", "6.0"), ("msvc", "6.0SP5PP"), ("msvc", "7.0"), ("msvc", "7.1"), ("msvc2005", "8.0"), ("msvc2005", "8.0SP1"),
                 ("msvc2005", "9.0"), ("msvc2005", "9.0SP1"), ("msvc2005", "10.0"), ("msvc2005", "10.0SP1"),
-                ("msvc2015", "14.16"), ("msvc2015", "14.16-x64")]
+                ("msvc2012", "11.0"), ("msvc2012", "12.0"), ("msvc2015", "14.0"), ("msvc2015", "14.0-x64"),
+                ("msvc2015", "14.12"), ("msvc2015", "14.16"), ("msvc2015", "14.16-x64"), ("msvc2015", "14.29"),
+                ("msvc2015", "14.29-x64")]
 
 
 @pytest.mark.parametrize(("pack", "version"), EH_COMPILERS)
@@ -537,9 +539,9 @@ def test_each_visual_cpp_has_only_the_function_itself_renamed(tmp_path, own_wine
     wide = version.endswith("-x64")
     if sys.platform == "win32":
         runs, env = [], None
-    elif pack == "msvc2015":
-        if not _wine_ready():
-            pytest.skip("needs wine for Visual C++ 2017")
+    elif toolchains.get(pack).wine:
+        if wine.problem():
+            pytest.skip(f"needs wine for Visual C++ {version}")
         runs, env = [wine.find()], wine.environment(wine.prepare(log=lambda *_: None))
     elif toolchains.installed("wibo") is None:
         pytest.skip("needs wibo")
@@ -1501,18 +1503,19 @@ def test_reanalyse_keeps_a_tools_change_when_an_unrelated_source_fails_to_compil
                               log=lambda *_: None)
 
 
-NEWER = ["8.0SP1", "9.0", "9.0SP1", "10.0", "10.0SP1"]  # the msvc2005 pack
+NEWER = ["6.0SP5PP", "8.0SP1", "9.0", "9.0SP1", "10.0", "10.0SP1"]  # the msvc pack's, and msvc2005's
 
 
 @pytest.mark.parametrize("version", NEWER)
 @needs_tools
-@pytest.mark.skipif(toolchains.installed("msvc2005") is None,
-                    reason="needs Visual C++ 2005, 2008 and 2010 (msvc2005, proprietary)")
 def test_a_game_of_2005_to_2010_builds_with_its_own_visual_cpp_and_matches(tmp_path, version):
-    """Newer Windows games, phase C: Demo Quest built by each Visual C++ of 2005-2010 imports with that very build
-    (its Rich header names it), the project compiles with it (/EHsc, its name for /GX), and agents' C matches."""
+    """Newer Windows games, phase C: Demo Quest built by each Visual C++ of 2005-2010, or by 6.0's Processor Pack,
+    imports with that very build (its Rich header names it), the project compiles with it (/EHsc, from 2005 on its
+    name for /GX), and agents' C matches."""
     from decompnet.app.engine import RomNetwork
 
+    if toolchains.installed(pack := scratch_pe.compiler_pack(version)) is None:
+        pytest.skip(f"needs Visual C++ {version} ({pack}, proprietary)")
     build = DEMO / "build" / version
     subprocess.run([sys.executable, str(DEMO / "build.py"), version], check=True, capture_output=True)
     net = RomNetwork(tmp_path / "app.db", tmp_path)
@@ -1524,7 +1527,7 @@ def test_a_game_of_2005_to_2010_builds_with_its_own_visual_cpp_and_matches(tmp_p
     assert f"\nCompiler: {shown}. Change " in readme
     assert any(f": {shown}" in line and "closest" not in line for line in said), said
     configure = (Path(net.project_row(slug)["root"]) / "tools" / "configure.py").read_text()
-    assert f'MSVC_VERSION = "{version}"' in configure and '"/EHsc"]' in configure
+    assert f'MSVC_VERSION = "{version}"' in configure and ('"/GX"]' if version.startswith("6") else '"/EHsc"]') in configure
     syms = _map(build / "symbols.map")
     agent, _ = net.local_agent("pc-agent")
     sub = _by_address(build / "symbols.map")
@@ -1621,10 +1624,10 @@ def test_agents_divide_a_file_and_give_it_its_own_compiler(pc):
     assert net.recheck(slug, log=lambda *_: None) == "nothing new"
 
 
-def _wine_ready() -> bool:
+def _wine_ready(pack: str = "msvc2015") -> bool:
     from decompnet import wine
 
-    return toolchains.installed("msvc2015") is not None and wine.problem() is None
+    return toolchains.installed(pack) is not None and wine.problem() is None
 
 
 @pytest.fixture
@@ -1757,27 +1760,30 @@ def test_a_2017_games_files_build_with_visual_studio_2017s_release_defaults(tmp_
     assert b"_Init_thread_header" in obj  # /Zc:threadSafeInit
 
 
-@pytest.mark.skipif(not _wine_ready() or toolchains.installed("objdiff-cli") is None or not ghidra.available(),
-                    reason="needs Visual C++ 2017 (msvc2015, proprietary), wine off Windows, Ghidra and objdiff")
-def test_a_game_of_2017_imports_with_its_own_visual_cpp_and_all_of_it_matches(tmp_path, own_wine_prefix):
-    """Games built with Visual C++ 2017: Demo Quest compiled and linked by 2017 (build.py 14.16) imports with 14.16,
+@pytest.mark.skipif(toolchains.installed("objdiff-cli") is None or not ghidra.available(),
+                    reason="needs Ghidra and objdiff")
+@pytest.mark.parametrize("version", ["11.0", "12.0", "14.0", "14.12", "14.16", "14.29"])
+def test_a_game_of_2012_to_2019_imports_with_its_own_visual_cpp_and_all_of_it_matches(tmp_path, own_wine_prefix, version):
+    """Games built with Visual C++ 2012 to 2019: Demo Quest compiled and linked by each (build.py 14.16) imports with
     its very build, every function found (mix_score too, inlined everywhere and first in .text: nothing calls it), and
     rebuilds byte for byte. Split where game.c starts (2017 inlines what one file defines into its callers, as the
     original's two files didn't), every function but the hand-written _ftol matches from the demo's own C, each
     keeping its row through the split, and the program rebuilds from that C."""
     from decompnet.app.engine import RomNetwork
 
-    build = DEMO / "build" / "14.16"
-    subprocess.run([sys.executable, str(DEMO / "build.py"), "14.16"], check=True, capture_output=True)
+    if not _wine_ready(pack := scratch_pe.compiler_pack(version)):
+        pytest.skip(f"needs Visual C++ {version} ({pack}, proprietary) and, off Windows, wine")
+    build, shown = DEMO / "build" / version, consoles.compiler_name(f"MSVC/{version}")
+    subprocess.run([sys.executable, str(DEMO / "build.py"), version], check=True, capture_output=True)
     net = RomNetwork(tmp_path / "app.db", tmp_path)
     said = []
     slug = net.import_rom(build / "demoquest.exe", confirmed=True, log=said.append)
-    assert any(line.endswith(": Visual C++ 2017 (14.16)") and "closest" not in line for line in said), said
-    assert "it can match: decompdecomp builds with Visual C++ 2017 (14.16)" in said
+    assert any(line.endswith(f": {shown}") and "closest" not in line for line in said), said
+    assert f"it can match: decompdecomp builds with {shown}" in said
     proj = net.project_row(slug)
     root = Path(proj["root"])
     configure = (root / "tools" / "configure.py").read_text()
-    assert 'MSVC_VERSION = "14.16"' in configure and '"/EHsc"]' in configure
+    assert f'MSVC_VERSION = "{version}"' in configure and '"/EHsc"]' in configure
     syms = {s: a for s, a in _map(build / "symbols.map").items() if not s.startswith("$")}  # (2017's $LN labels)
     code = {a: re.sub(r"^[_@]|@\d+$", "", s) for s, a in syms.items() if 0x401000 <= a < 0x402000}
     rows = {r["name"]: r["id"] for r in net.store.all("SELECT name, id FROM functions WHERE project_id=?", proj["id"])}
@@ -1806,11 +1812,11 @@ def test_a_game_of_2017_imports_with_its_own_visual_cpp_and_all_of_it_matches(tm
 X64_BUILD = DEMO / "build" / "14.16-x64"
 
 
-def _x64_demo() -> Path:
+def _x64_demo(build: Path = X64_BUILD) -> Path:
     """Demo Quest built as a 64-bit game (build.py 14.16-x64), once."""
-    if not (X64_BUILD / "demoquest.exe").exists():
-        subprocess.run([sys.executable, str(DEMO / "build.py"), "14.16-x64"], check=True, capture_output=True)
-    return X64_BUILD / "demoquest.exe"
+    if not (build / "demoquest.exe").exists():
+        subprocess.run([sys.executable, str(DEMO / "build.py"), build.name], check=True, capture_output=True)
+    return build / "demoquest.exe"
 
 
 def _x64_code(path: Path = X64_BUILD / "symbols.map") -> dict[int, str]:
@@ -1818,37 +1824,39 @@ def _x64_code(path: Path = X64_BUILD / "symbols.map") -> dict[int, str]:
     return {a: s for s, a in _map(path).items() if not s.startswith(("$", "?")) and 0x140001000 <= a < 0x140002000}
 
 
-@pytest.mark.skipif(not _wine_ready(), reason="needs Visual C++ 2017 (msvc2015, proprietary) and, off Windows, wine")
-def test_a_64_bit_game_imports_with_2017s_64_bit_compiler_and_all_of_it_matches(tmp_path):
-    """64-bit games: Demo Quest compiled and linked by Visual C++ 2017's 64-bit compiler (build.py 14.16-x64) imports
+@pytest.mark.parametrize("version", ["14.0-x64", "14.16-x64", "14.29-x64"])
+@pytest.mark.skipif(not _wine_ready(), reason="needs Visual C++ 2015 to 2019 (msvc2015, proprietary) and, off Windows, wine")
+def test_a_64_bit_game_imports_with_its_own_64_bit_compiler_and_all_of_it_matches(tmp_path, version):
+    """64-bit games: Demo Quest compiled and linked by a 64-bit Visual C++ of the packs (build.py 14.16-x64) imports
     with it, every function found with its exact extent (.pdata has only the two that call others; the rest come from
     the code between them), named func_<address> with x64's 9-digit addresses, and rebuilds byte for byte. Split
     where game.c starts, every function matches from the demo's own C, and the program rebuilds from that C."""
     from decompnet.app.engine import RomNetwork
 
-    exe = _x64_demo()
+    build, shown = X64_BUILD.with_name(version), consoles.compiler_name(f"MSVC/{version}")
+    exe = _x64_demo(build)
     net = RomNetwork(tmp_path / "app.db", tmp_path)
     said = []
     slug = net.import_rom(exe, confirmed=True, log=said.append)
-    assert any(line.startswith("the program: 64-bit (x64), built with Visual C++ 2017") for line in said), said
-    assert "it can match: decompdecomp builds with Visual C++ 2017 (14.16, 64-bit)" in said
+    assert any(line.startswith(f"the program: 64-bit (x64), built with {shown.partition(' (')[0]}") for line in said), said
+    assert f"it can match: decompdecomp builds with {shown}" in said
     proj = net.project_row(slug)
     root = Path(proj["root"])
-    assert 'MSVC_VERSION = "14.16-x64"' in (root / "tools" / "configure.py").read_text()
+    assert f'MSVC_VERSION = "{version}"' in (root / "tools" / "configure.py").read_text()
     assert json.loads((root / "config" / "demoquest" / "functions.json").read_text())["machine"] == "x64"
     assert "x64 has one calling convention" in (root / "include" / "common.h").read_text()
     sources = [s.read_text() for s in (root / "src" / "auto").glob("*.cpp")]  # (found from .pdata)
     assert sources and all("listed in its .pdata" in s and "Ghidra" not in s for s in sources), sources[:2]
     assert "(.pdata)" in (root / "README.md").read_text()
-    code = _x64_code()
-    sizes = _x64_sizes()
+    code = _x64_code(build / "symbols.map")
+    sizes = _x64_sizes(build)
     rows = {r["name"]: (r["id"], r["size"]) for r in net.store.all("SELECT name, id, size FROM functions WHERE "
                                                                   "project_id=?", proj["id"])}
     assert sorted(rows) == sorted(f"func_{a:08X}" for a in code) and len(rows) == 18  # (no _ftol: no x86)
     assert {name: size for name, (_, size) in rows.items()} == {f"func_{a:08X}": sizes[s] for a, s in code.items()}
     assert net.overview(slug)["rebuild"]["identical"]
     agent, _ = net.local_agent("pc-agent")
-    sub = _by_address64()
+    sub = _by_address64(build)
     header = (GAME.parent / "game.h").read_text().split("#define NULL ((void *)0)", 1)[1].rsplit("#endif", 1)[0]
     header += "extern s32 g_settings[6];\nextern const char *g_level_names[4];\ns32 level_name_length(s32 level);\n"
     assert net.forks.edit_file(agent, slug, "include/common.h", "", sub(header), "the game's types").startswith("✅")
@@ -1866,22 +1874,22 @@ def test_a_64_bit_game_imports_with_2017s_64_bit_compiler_and_all_of_it_matches(
     assert len(json.loads((root / "build" / "demoquest" / "rebuild.json").read_text())["c"]) == 18
 
 
-def _x64_sizes() -> dict[str, int]:
+def _x64_sizes(build: Path = X64_BUILD) -> dict[str, int]:
     """Each of the 64-bit demo's functions' size, as its compiler made it: its section in the objects."""
     rebuild = _template_tool("rebuild")
     out = {}
     for obj in ("pcmain.obj", "game.obj"):
-        sections, symbols = rebuild.read_coff((X64_BUILD / obj).read_bytes())
+        sections, symbols = rebuild.read_coff((build / obj).read_bytes())
         for k, sec in enumerate(sections):
             if sec["name"] == ".text$mn":
                 out[next(s[0] for s in symbols if s and s[2] == k + 1 and s[3] & rebuild.FUNCTION)] = sec["size"]
     return out
 
 
-def _by_address64():
+def _by_address64(build: Path = X64_BUILD):
     """The demo's C, written with the 64-bit project's names (func_140001000, D_140003000)."""
     rename = {s: (f"func_{a:08X}" if a < 0x140002000 else f"D_{a:08X}")
-              for s, a in _map(X64_BUILD / "symbols.map").items()
+              for s, a in _map(build / "symbols.map").items()
               if not s.startswith(("$", "?", "_", "__")) and a >= 0x140001000}
     pattern = re.compile(r"\b(" + "|".join(sorted(rename, key=len, reverse=True)) + r")\b")
     return lambda text: pattern.sub(lambda m: rename[m.group(1)], text)
@@ -1944,7 +1952,7 @@ def test_the_import_names_the_visual_cpp_build_from_the_rich_header():
     # 2005's RTM and SP1 are both build 50727: SP1 builds it
     assert scratch_pe.describe(_windows_program(rich=[(0x6E, 50727, 120)])).pack_version == "8.0SP1"
     vs2012 = scratch_pe.describe(_windows_program(rich=[(0xCF, 60610, 300), (0xCC, 60610, 1)]))
-    assert vs2012.pack_version == "10.0SP1" and "no Visual C++ 2012 yet" in vs2012.cannot_match()[0]
+    assert vs2012.pack_version == "11.0" and vs2012.cannot_match() == []
     # a 2019 program with middleware built by 2015: the build that linked it compiled the game's own code
     vs2019 = scratch_pe.describe(_windows_program(rich=[(0x109, 30137, 658), (0x104, 24234, 556), (0x105, 24215, 395),
                                                         (0x102, 30137, 1)]))
@@ -1957,57 +1965,55 @@ def test_the_import_names_the_visual_cpp_build_from_the_rich_header():
     assert (moved.version, moved.build) == ("6.0", 8168)
 
 
-def test_a_game_builds_with_its_own_visual_cpp_or_the_nearest_the_packs_have_and_says_so():
-    """2017 games build with 2017's 14.16 (its very build, 27027, or another 2017 update's closest). A version the packs
-    don't have yet builds with the nearest one by year, never the 64-bit compiler: 2015 with 2017's (its own toolset's
-    successor), 2019 and newer with 2017's, saying their code differs; 2012 and 2013 stay on 2010 SP1."""
-    def game(product, build, linker=0x102):
-        return scratch_pe.describe(_windows_program(rich=[(product, build, 300), (linker, build, 1)]))
+@pytest.mark.parametrize("product, build, compiler, exact, same", [
+    (0x0B, 9044, "6.0SP5PP", True, False),  # the Processor Pack, and the other 6.0s: never each other's
+    (0x0B, 8168, "6.0", True, False), (0x0B, 8447, "6.0", False, True), (0x0B, 8799, "6.0", False, True),
+    (0x0B, 8966, "6.0", False, True), (0x0B, 9782, "6.0", False, True),
+    (0xCF, 50522, "11.0", True, False), (0xCF, 50727, "11.0", False, True), (0xCF, 61030, "11.0", False, True),
+    (0xE1, 40629, "12.0", True, False), (0xE1, 31101, "12.0", False, True), (0xE1, 21005, "12.0", False, False),
+    (0x105, 24245, "14.0", True, False), (0x105, 24210, "14.0", False, True), (0x105, 23506, "14.0", False, False),
+    (0x105, 25831, "14.12", True, False), (0x105, 25547, "14.12", False, False), (0x105, 26128, "14.12", False, False),
+    (0x105, 26428, "14.12", False, False), (0x105, 26433, "14.12", False, False),  # (nearer 14.16 by number)
+    (0x105, 26726, "14.16", False, True), (0x105, 27027, "14.16", True, False),
+    (0x105, 27508, "14.16", False, False), (0x105, 28808, "14.16", False, False),  # 2019's first updates
+    (0x105, 29333, "14.29", False, False), (0x105, 30133, "14.29", True, False), (0x105, 30159, "14.29", False, False)])
+def test_a_game_builds_with_its_own_visual_cpp_or_the_one_whose_code_is_nearest(product, build, compiler, exact, same):
+    """docs/VISUAL-CPP.md, "How alike the builds are": the nearest build by number is sometimes the wrong compiler."""
+    built = scratch_pe.describe(_windows_program(rich=[(product, build, 300)]))
+    assert (built.pack_version, built.exact, built.cannot_match()) == (compiler, exact, [])
+    assert bool(built.alike and built.alike[1]) == same
 
-    vs2017 = game(0x105, 27027)
-    assert vs2017.compiler == "Visual C++ 2017 (14.1, build 27027)"
-    assert (vs2017.pack_version, vs2017.exact, vs2017.blockers(), vs2017.cannot_match()) == ("14.16", True, [], [])
-    update7 = game(0x105, 26428)  # 2017 version 15.7
-    assert (update7.version, update7.pack_version, update7.exact, update7.cannot_match()) == \
-        ("14.1", "14.16", False, [])
-    vs2015 = game(0x105, 24210)
-    assert (vs2015.version, vs2015.pack_version, vs2015.exact, vs2015.cannot_match()) == ("14.0", "14.16", False, [])
-    # 2012 and 2013 are nearer 2010 than 2017: once 2017 is a pack, they must not fall back to 6.0
-    for product, build, year in ((0xCF, 60610, "2012"), (0xE1, 40629, "2013")):
-        older = game(product, build, linker=0xCC if year == "2012" else 0xDE)
-        assert (older.pack_version, older.exact, older.blockers()) == ("10.0SP1", False, [])
-        assert f"no Visual C++ {year} yet" in older.cannot_match()[0] and "2010 SP1" in older.cannot_match()[0]
-        assert f"set up your own Visual C++ {year} copy with its 32-bit compiler in Setup" in older.cannot_match()[0]
-    for build, year in ((30137, "2019"), (31937, "2022")):
-        newer = game(0x105, build)
-        assert (newer.pack_version, newer.exact, newer.blockers()) == ("14.16", False, [])
-        assert f"Visual C++ {year}" in newer.cannot_match()[0] and "newer than" in newer.cannot_match()[0]
-        assert "ROADMAP.md" in newer.cannot_match()[0]
-        assert f"set up your own Visual C++ {year} copy with its 32-bit compiler in Setup" in newer.cannot_match()[0]
+
+def test_a_game_of_a_version_no_pack_has_builds_with_the_nearest_and_says_so():
+    newer = scratch_pe.describe(_windows_program(rich=[(0x105, 31937, 300), (0x102, 31937, 1)]))
+    assert (newer.pack_version, newer.exact, newer.blockers()) == ("14.29", False, [])
+    why = newer.cannot_match()[0]
+    assert "Visual C++ 2022" in why and "newer than" in why and "ROADMAP.md" in why
+    assert "set up your own Visual C++ 2022 copy with its 32-bit compiler in Setup" in why
     assert all(not v.endswith("-x64") for v in scratch_pe.RICH_BUILDS.values())
 
 
 def test_a_64_bit_game_builds_with_the_64_bit_compiler_the_packs_have_and_says_so():
-    """An x64 program builds with an x64 compiler: 2017's 64-bit one, the packs' only one, its very build for a 2017
-    game, the nearest for 2015 (without a word: the same toolset's previous version), 2019 and newer (newer than any
-    64-bit one decompdecomp has), and 2010 or 2012, whose 32-bit compilers the packs have but not their 64-bit ones."""
+    """An x64 program builds with an x64 compiler: its own version's (2015, 2017 or 2019), else the nearest: 2022 and
+    newer (newer than any 64-bit one decompdecomp has), and 2010 or 2012, whose 32-bit compilers the packs have but
+    not their 64-bit ones. All in one pack, which the page is told (pack_x64)."""
     def game(product, build, linker=0x102):
         return scratch_pe.describe(_windows_program(machine=0x8664, rich=[(product, build, 300), (linker, build, 1)]))
 
-    vs2017 = game(0x105, 27027)
-    assert (vs2017.machine, vs2017.pack_version, vs2017.exact, vs2017.blockers(), vs2017.cannot_match()) == (
-        "64-bit (x64)", "14.16-x64", True, [], [])
-    vs2015 = game(0x105, 24210)
-    assert (vs2015.pack_version, vs2015.exact, vs2015.cannot_match()) == ("14.16-x64", False, [])
-    vs2019 = game(0x105, 30137)
-    assert vs2019.pack_version == "14.16-x64"
-    assert "newer than any 64-bit compiler decompdecomp" in vs2019.cannot_match()[0]
-    assert "Visual C++ 2017 (14.1, build 27027), 64-bit" in vs2019.cannot_match()[0]
+    for build, compiler, exact in ((24245, "14.0-x64", True), (24210, "14.0-x64", False), (25831, "14.16-x64", False),
+                                   (27027, "14.16-x64", True), (27508, "14.29-x64", False), (30133, "14.29-x64", True)):
+        built = game(0x105, build)
+        assert (built.machine, built.pack_version, built.exact, built.blockers(), built.cannot_match()) == (
+            "64-bit (x64)", compiler, exact, [], [])
+    vs2022 = game(0x105, 31937)
+    assert vs2022.pack_version == "14.29-x64"
+    assert "newer than any 64-bit compiler decompdecomp" in vs2022.cannot_match()[0]
+    assert "Visual C++ 2019 (14.2, build 30133), 64-bit" in vs2022.cannot_match()[0]
     vs2010 = game(0xAB, 40219, linker=0x9D)
-    assert vs2010.pack_version == "14.16-x64" and not vs2010.exact
+    assert vs2010.pack_version == "14.0-x64" and not vs2010.exact
     assert "no 64-bit Visual C++ 2010 yet" in vs2010.cannot_match()[0]
     # (#278: the user's own copy with its 64-bit compiler builds either, with the nearest build of it they have)
-    for older_or_newer, year in ((vs2010, "2010"), (vs2019, "2019")):
+    for older_or_newer, year in ((vs2010, "2010"), (vs2022, "2022")):
         assert f"set up your own Visual C++ {year} copy with its 64-bit compiler in Setup" in \
             older_or_newer.cannot_match()[0]
     unknown = scratch_pe.describe(_windows_program(machine=0x8664, linker=(1, 0)))  # (no Rich header, no MS linker)
@@ -2015,7 +2021,9 @@ def test_a_64_bit_game_builds_with_the_64_bit_compiler_the_packs_have_and_says_s
     # the files the Rich header counts build with the 64-bit compiler too (try_compiler's list of the program's)
     assert [row[0] for row in scratch_pe.program_compilers(_windows_program(
         machine=0x8664, rich=[(0x105, 27027, 300), (0x105, 24210, 20), (0x102, 27027, 1)]))] == [
-        "MSVC/14.16-x64", "MSVC/14.16-x64"]
+        "MSVC/14.16-x64", "MSVC/14.0-x64"]
+    assert {scratch_pe.compiler_pack(v) for v in scratch_pe.RICH_BUILDS_X64.values()} == {
+        consoles.get("pc").describe()["pack_x64"]}
 
 
 def test_the_import_says_when_it_builds_with_another_visual_cpp_than_the_games(tmp_path):
@@ -2026,8 +2034,13 @@ def test_the_import_says_when_it_builds_with_another_visual_cpp_than_the_games(t
         "14.16", "it was built with Visual C++ 2017 (14.1, build 27027)", [])
     game.write_bytes(_windows_program(rich=[(0x105, 24210, 300), (0x102, 24210, 1)]))
     info = scratch_pe.game_info(game)
-    assert info["compiler"] == "14.16" and info["compiler_why"] == (
-        "it was built with Visual C++ 2015 Update 3 (14.0, build 24210); the closest the compiler packs have is")
+    assert info["compiler"] == "14.0" and info["exact"] and info["compiler_why"] == (
+        "it was built with Visual C++ 2015 Update 3 (14.0, build 24210), and the compiler packs' Visual C++ 2015 (14.0) "
+        "makes the same code")
+    game.write_bytes(_windows_program(rich=[(0x105, 23506, 300), (0x102, 23506, 1)]))
+    info = scratch_pe.game_info(game)
+    assert info["compiler"] == "14.0" and not info["exact"] and info["compiler_why"] == (
+        "it was built with Visual C++ 2015 Update 1 (14.0, build 23506); the closest the compiler packs have is")
 
 
 def test_without_a_rich_header_the_linker_version_names_the_toolset():
@@ -2041,9 +2054,11 @@ def test_without_a_rich_header_the_linker_version_names_the_toolset():
     assert built((9, 0)).pack_version == "9.0SP1"  # the newest build of its version: the most games had it
     assert (built((7, 10)).version, built((7, 0)).version, built((10, 10)).version) == ("7.1", "7.0", "10.0")
     assert built((7, 10)).cannot_match() == [] and built((14, 29)).blockers() == []
-    # 2017's linker (14.10 to 14.16) names 2017: the pack's 14.16, its newest build; 2019's (14.2x), the nearest
+    # 6.0's names no build: never the Processor Pack, nor for 5.0, whose nearest is 6.0
+    assert built((6, 0)).pack_version == built((5, 0)).pack_version == "6.0"
+    # 2017's linker (14.10 to 14.16) names 2017: the pack's 14.16, its newest build
     assert (built((14, 16)).version, built((14, 16)).pack_version, built((14, 16)).exact) == ("14.1", "14.16", False)
-    assert built((14, 29)).pack_version == "14.16" and "2019" in built((14, 29)).cannot_match()[0]
+    assert built((14, 29)).pack_version == "14.29" and built((14, 29)).cannot_match() == []
     unknown = built((1, 0))  # not a Microsoft linker's version
     assert unknown.version is None and unknown.pack_version == "6.0" and unknown.blockers() == []
 
@@ -2287,7 +2302,7 @@ def test_a_2017_game_without_its_sdk_or_wine_says_so_before_ghidra_runs(tmp_path
     (tmp_path / "toolchains" / "msvc2015" / toolchains.MANIFEST).write_text("{}")
     game = tmp_path / "game.exe"
     game.write_bytes(_windows_program(rich=[(0x105, 27027, 300), (0x102, 27027, 1)], linker=(14, 16)))
-    with pytest.raises(ForkError, match="Visual C\\+\\+ 2017 \\(14.16\\), which comes in Microsoft Visual C\\+\\+ 2017 \\(14.16\\)"):
+    with pytest.raises(ForkError, match="Visual C\\+\\+ 2017 \\(14.16\\), which comes in Microsoft Visual C\\+\\+ 2015 "):
         scratch_pe.create(tmp_path / "project", game, log=lambda *_: None)
     (tmp_path / "toolchains" / "winsdk-10.0.17763").mkdir()
     (tmp_path / "toolchains" / "winsdk-10.0.17763" / toolchains.MANIFEST).write_text("{}")
@@ -2545,7 +2560,7 @@ def test_a_program_for_another_processor_is_the_pcs_and_told_why_it_cant_start(t
     game.write_bytes(_windows_program(machine=0x8664, rich=[(0xCF, 60610, 1204), (0xCC, 50727, 1)]))
     x64 = scratch_pe.describe(game.read_bytes())
     assert "64-bit (x64), built with Visual C++ 2012 Update 3 (11.0, build 60610)" in x64.summary()
-    assert x64.blockers() == [] and x64.pack_version == "14.16-x64"
+    assert x64.blockers() == [] and x64.pack_version == "14.0-x64"
     game.write_bytes(_windows_program(rich=[(0x0B, 8966, 148)]))
     info = scratch_pe.game_info(game)
     assert info["compiler"] == "6.0" and info["cannot_match"] == []
@@ -5804,13 +5819,30 @@ def _own_copies(tmp_path, monkeypatch, *builds):
         toolchains.install("visualcpp", folder=copy, accept_license=True, log=lambda *_: None)
 
 
+def test_a_copy_of_the_processor_pack_is_6_0s_and_never_the_nearest_to_another_6_0(tmp_path, monkeypatch):
+    """#303: its c2.dll says 13.0.9044, .NET 2002's version, so a copy was named .NET 2002 and offered to its games.
+    Its games' Rich headers say 6.0, build 9044. It isn't the nearest copy for any other game: half its code differs."""
+    from decompnet.consoles.pc import clflags
+
+    _own_copies(tmp_path, monkeypatch, "13.0.9044.0")
+    (copy,) = kits.compilers(("visualcpp",))
+    assert scratch_pe.rich_version(copy.build) == ("6.0", 9044) and "6.0 SP5 Processor Pack" in copy.name
+    assert clflags.version_key(f"MSVC/{copy.version}") == (6, 0, 0)
+    for rich in ([(0x0B, 8966, 300)], [(0x0B, 9044, 300)], [(0x1C, 9466, 300)]):
+        assert scratch_pe.describe(_windows_program(rich=rich)).own is None
+    assert consoles.get("pc").describe()["own_versions"]["x86"] == []  # (the page asks for the pack)
+    # an SP6 copy is the very build's, ahead of the pack's 6.0 that makes the same code
+    _own_copies(tmp_path / "sp6", monkeypatch, "12.0.9782.0")
+    assert scratch_pe.describe(_windows_program(rich=[(0x0B, 9782, 300)])).pack_version == "own-12.0.9782"
+
+
 def test_a_game_of_a_build_no_pack_has_builds_with_the_users_own_visual_cpp(tmp_path, monkeypatch):
     rich_2008 = [(0x84, 30411, 300), (0x91, 30411, 1)]  # a 2008 hotfix build: the packs have SP1 (30729) and RTM
-    rich_2019 = [(0x109, 30137, 658), (0x104, 24234, 556), (0x105, 24215, 395), (0x102, 30137, 1)]
+    rich_2022 = [(0x109, 31937, 658), (0x104, 24234, 556), (0x105, 24215, 395), (0x102, 31937, 1)]
     plain = scratch_pe.describe(_windows_program(rich=rich_2008))
     assert plain.own is None and plain.pack_version == "9.0SP1"  # (no copy: today's)
-    assert "newer than any decompdecomp has" in " ".join(scratch_pe.describe(_windows_program(rich=rich_2019)).cannot_match())
-    _own_copies(tmp_path, monkeypatch, "15.0.30411.1", "15.0.21022.8", "19.29.30137.0")
+    assert "newer than any decompdecomp has" in " ".join(scratch_pe.describe(_windows_program(rich=rich_2022)).cannot_match())
+    _own_copies(tmp_path, monkeypatch, "15.0.30411.1", "15.0.21022.8", "19.33.31937.0")
     exact = scratch_pe.describe(_windows_program(rich=rich_2008))
     assert exact.own.version == "own-15.0.30411" and exact.pack_version == "own-15.0.30411"
     # its own build is the very one: the pack's nearest isn't used, and the game says so
@@ -5823,17 +5855,17 @@ def test_a_game_of_a_build_no_pack_has_builds_with_the_users_own_visual_cpp(tmp_
     assert scratch_pe.game_info(game)["exact"]
     game.write_bytes(_windows_program(rich=[(0x84, 30500, 300), (0x91, 30500, 1)]))
     assert not scratch_pe.game_info(game)["exact"]
-    # the newest 2019 build no pack has: in scope with a copy of its version, or with 2017's as the nearest
-    new = scratch_pe.describe(_windows_program(rich=rich_2019))
+    # a 2022 build no pack has: in scope with a copy of its version, or with 2019's as the nearest
+    new = scratch_pe.describe(_windows_program(rich=rich_2022))
     assert not new.blockers() and "2012 to 2015" not in " ".join(new.cannot_match())
-    assert new.pack_version == "own-19.29.30137" and new.own.runner == "wine"
+    assert new.pack_version == "own-19.33.31937" and new.own.runner == "wine"
     # another build of the same version: the nearest copy, never another version's
     near = scratch_pe.describe(_windows_program(rich=[(0x84, 30500, 300), (0x91, 30500, 1)]))
     assert near.own.version == "own-15.0.30411"
     assert scratch_pe.describe(_windows_program(rich=[(0x0B, 8047, 100)])).own is None  # (no 6.0 copy)
     # the console lists the copies' compilers, so a file can be switched to one (try_compiler)
     ids = {c.id for c in consoles.get("pc").compilers}
-    assert {"MSVC/own-15.0.30411", "MSVC/own-15.0.21022", "MSVC/own-19.29.30137", "MSVC/9.0"} <= ids
+    assert {"MSVC/own-15.0.30411", "MSVC/own-15.0.21022", "MSVC/own-19.33.31937", "MSVC/9.0"} <= ids
 
 
 def test_the_import_names_a_copy_of_the_users_own_as_it_names_the_games_compiler(tmp_path, monkeypatch):
@@ -6517,10 +6549,10 @@ def test_locate_prefers_an_x86_toolset_over_a_newer_x64_only_one(tmp_path, monke
     monkeypatch.setenv("DECOMPNET_TOOLCHAINS", str(tmp_path / "toolchains"))
     root = tmp_path / "VS"
     make_vc(root, "19.38.33130.0", "Tools/MSVC/14.38.33130.0/bin/Hostx64/x64")  # newer, x64-only (sorts first)
-    make_vc(root, "19.29.30133.0", "Tools/MSVC/14.29.30133.0/bin/Hostx86/x86")  # older, has the x86 compiler
+    make_vc(root, "19.29.30137.0", "Tools/MSVC/14.29.30133.0/bin/Hostx86/x86")  # older, has the x86 compiler
     toolchains.install("visualcpp", folder=root, accept_license=True, log=lambda *_: None)
-    own = scratch_pe.own_copy("14.2", 30133, "x86")
-    assert own is not None and own.version == "own-19.29.30133"  # the x86 copy, not None (the x64-only hid it before)
+    own = scratch_pe.own_copy("14.2", 30137, "x86")
+    assert own is not None and own.version == "own-19.29.30137"  # the x86 copy, not None (the x64-only hid it before)
 
 
 def test_build_env_survives_an_unreadable_own_copy(tmp_path, monkeypatch):
@@ -6635,22 +6667,27 @@ def test_a_pack_compiler_is_named_by_its_product_and_version():
     console's entry (the Xbox's for 7.0 and 7.1), so two names for one id would show a different one by screen."""
     from decompnet.consoles.pc import MSVC_VERSIONS
 
-    names = {"MSVC/6.0": "Visual C++ 6.0", "MSVC/7.0": "Visual C++ .NET 2002 (7.0)",
+    names = {"MSVC/6.0": "Visual C++ 6.0", "MSVC/6.0SP5PP": "Visual C++ 6.0 SP5 Processor Pack",
+             "MSVC/7.0": "Visual C++ .NET 2002 (7.0)",
              "MSVC/7.1": "Visual C++ .NET 2003 (7.1)", "MSVC/8.0": "Visual C++ 2005 (8.0)",
              "MSVC/8.0SP1": "Visual C++ 2005 SP1 (8.0)", "MSVC/9.0": "Visual C++ 2008 (9.0)",
              "MSVC/9.0SP1": "Visual C++ 2008 SP1 (9.0)", "MSVC/10.0": "Visual C++ 2010 (10.0)",
-             "MSVC/10.0SP1": "Visual C++ 2010 SP1 (10.0)", "MSVC/14.16": "Visual C++ 2017 (14.16)",
-             "MSVC/14.16-x64": "Visual C++ 2017 (14.16, 64-bit)"}
+             "MSVC/10.0SP1": "Visual C++ 2010 SP1 (10.0)", "MSVC/11.0": "Visual C++ 2012 (11.0)",
+             "MSVC/12.0": "Visual C++ 2013 (12.0)", "MSVC/14.0": "Visual C++ 2015 (14.0)",
+             "MSVC/14.0-x64": "Visual C++ 2015 (14.0, 64-bit)", "MSVC/14.12": "Visual C++ 2017 (14.12)",
+             "MSVC/14.16": "Visual C++ 2017 (14.16)", "MSVC/14.16-x64": "Visual C++ 2017 (14.16, 64-bit)",
+             "MSVC/14.29": "Visual C++ 2019 (14.29)", "MSVC/14.29-x64": "Visual C++ 2019 (14.29, 64-bit)"}
     assert list(names) == MSVC_VERSIONS
     assert {cid: consoles.compiler_name(cid) for cid in names} == names
     for console in ("pc", "xbox"):
         listed = {c.id: c.name for c in consoles.get(console).compilers if c.id in names}
         assert listed and listed == {cid: names[cid] for cid in listed}, console
     described = dict(consoles.get("pc").packs)
-    for cid, name in names.items():  # (what its pack is called names it so too: "2008 (9.0)", its SP1 or not)
+    for cid, name in names.items():  # (what its pack is called names it so too: "2008 (9.0)", its SP or not)
         pack = scratch_pe.compiler_pack(cid.removeprefix("MSVC/"))
-        short = name.removeprefix("Visual C++ ").replace(" SP1", "").replace(", 64-bit", "")
-        assert short in toolchains.get(pack).name and short in described[pack], cid
+        product, _, version = name.removeprefix("Visual C++ ").replace(", 64-bit", "").partition(" (")
+        for part in (product.partition(" SP")[0], version.rstrip(")")):
+            assert part in toolchains.get(pack).name and part in described[pack], cid
 
 
 def test_an_agent_can_suggest_a_compiler_by_its_id_its_name_or_its_version(tmp_path, monkeypatch):

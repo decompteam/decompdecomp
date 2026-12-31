@@ -1,9 +1,8 @@
-"""Windows PC games: 32-bit x86 and 64-bit x64 programs (.exe) built with Microsoft Visual C++ 6.0 to 2010 and 2017 (2015's and
-newer's with 2017's, the nearest), PROJECT mode. Only the game is a Windows program: decompdecomp runs on Linux and
-macOS, and so do the compilers (through wibo; Visual C++ 2017's, which wibo can't run, through wine: wine.py).
-Visual C++ 2017 (its 32-bit and 64-bit compilers) can also be chosen for a source file in Settings; its 64-bit
-compiler builds a 64-bit x64 game the packs' build matches or nearly (they have no other 64-bit one; an own x64 copy
-builds the rest), whose functions come from its .pdata, not Ghidra's guesses (scratch._analyse_x64). The user's own
+"""Windows PC games: 32-bit x86 and 64-bit x64 programs (.exe) built with Microsoft Visual C++ 6.0 to 2019 (newer
+ones' with 2019's, the nearest), PROJECT mode. Only the game is a Windows program: decompdecomp runs on Linux and
+macOS, and so do the compilers (through wibo; Visual C++ 2012's and newer, which wibo can't run, through wine: wine.py).
+Each can also be chosen for a source file in Settings; the 64-bit compilers of 2015, 2017 and 2019 build a 64-bit
+x64 game (an own x64 copy builds one of another version), whose functions come from its .pdata, not Ghidra's guesses (scratch._analyse_x64). The user's own
 Visual C++ copies
 (kits/visualcpp.py, any number, any version from 2.0 on) build a game whose compiler build the packs don't have:
 its Rich header's build picks the copy (scratch.own_copy) before the nearest pack's, and the project stores
@@ -53,9 +52,11 @@ from ...kits.visualcpp import missing_copy_name, pack_name
 from ...network import NetworkError
 from .. import BETA, PROJECT, REBUILD_CHECK, Compiler, Console
 
-MSVC_VERSIONS = ["MSVC/6.0", "MSVC/7.0", "MSVC/7.1",  # the `msvc` pack
+MSVC_VERSIONS = ["MSVC/6.0", "MSVC/6.0SP5PP", "MSVC/7.0", "MSVC/7.1",  # the `msvc` pack
                  "MSVC/8.0", "MSVC/8.0SP1", "MSVC/9.0", "MSVC/9.0SP1", "MSVC/10.0", "MSVC/10.0SP1",  # `msvc2005`
-                 "MSVC/14.16", "MSVC/14.16-x64"]  # `msvc2015`: its 32-bit compiler and its 64-bit one
+                 "MSVC/11.0", "MSVC/12.0",  # `msvc2012`
+                 "MSVC/14.0", "MSVC/14.0-x64", "MSVC/14.12", "MSVC/14.16", "MSVC/14.16-x64",  # `msvc2015`
+                 "MSVC/14.29", "MSVC/14.29-x64"]
 X64_SUFFIX = "-x64"  # a 64-bit compiler's version: the rest are 32-bit x86's (Compiler.target)
 # what a project made before Function ID's names were kept is told, once (on_start, ANALYSIS 8)
 REIMPORT_FOR_LIBRARY = ("Reimport to name and set aside library code (Settings, Reimport): decompdecomp now names the "
@@ -77,11 +78,14 @@ class WindowsPC(Console):
     layout = "Ghidra + objdiff"
     compilers = tuple(Compiler(v, pack_name(v), target="x64" if v.endswith(X64_SUFFIX) else "x86")
                       for v in MSVC_VERSIONS)
-    packs = (("msvc", "Visual C++ 6.0, .NET 2002 (7.0) and .NET 2003 (7.1), the compilers of PC games (proprietary)"),
+    packs = (("msvc", "Visual C++ 6.0 (and SP5 with the Processor Pack), .NET 2002 (7.0) and .NET 2003 (7.1), the "
+                      "compilers of PC games (proprietary)"),
              ("msvc2005", "Visual C++ 2005 (8.0), 2008 (9.0) and 2010 (10.0), the compilers of newer PC games "
                           "(proprietary, 600 MB)"),
-             ("msvc2015", "Visual C++ 2017 (14.16), 32- and 64-bit, with its Windows 10 SDK (proprietary, 220 MB; "
-                          "runs through wine on Linux and macOS, which you install)"),
+             ("msvc2012", "Visual C++ 2012 (11.0) and 2013 (12.0), with the Windows 8.1 SDK (proprietary, 700 MB; runs "
+                          "through wine on Linux and macOS, which you install)"),
+             ("msvc2015", "Visual C++ 2015 (14.0), 2017 (14.12, 14.16) and 2019 (14.29), 32- and 64-bit, with the "
+                          "Windows 10 SDK (proprietary, 2.4 GB; runs through wine on Linux and macOS, which you install)"),
              ("ghidra", "finds a PC game's functions, and drafts for platforms m2c can't read (540 MB, needs Java 21+)"))
     kits = ("visualcpp",)  # the user's own Visual C++ copies: games built with a build the packs don't have
     guides = ("x86", "cpp")
@@ -139,17 +143,18 @@ class WindowsPC(Console):
     def describe(self) -> dict:
         """With the pack each Visual C++ version's games build with (by what the Rich header or the linker names; "":
         none), and where 2015 and newer's builds start, for the drop zone (home.js pcVersion/pcPack): no numbers of
-        its own. A 64-bit game's pack is `pack_x64`, whichever version built it (the packs have one 64-bit compiler).
+        its own. A 64-bit game's pack is `pack_x64`, whichever version built it (one pack has every 64-bit compiler).
         `own_versions`: the versions, for each processor, the user has a copy of; a game of one builds with that copy
         and no pack, unless the packs have its exact build (`pack_builds`; scratch.own_copy)."""
         from ... import kits
-        from ...kits.visualcpp import VC14_BUILDS, VISUAL_STUDIO, rich_version
+        from ...kits.visualcpp import PROCESSOR_PACK, VC14_BUILDS, VISUAL_STUDIO, rich_version
         from .scratch import MSVC_DEFAULT, RICH_BUILDS, RICH_BUILDS_X64, X64_DEFAULT, X86, Build, compiler_pack
 
         base = super().describe()
         compilers = [c if c["pack"] is not None else {**c, "pack": compiler_pack(c["id"].removeprefix("MSVC/"))}
                      for c in base["compilers"]]
-        own = [(c.version.endswith(X64_SUFFIX), rich_version(c.build)[0]) for c in kits.compilers(self.kits) if c.build]
+        own = [(c.version.endswith(X64_SUFFIX), rich_version(c.build)[0]) for c in kits.compilers(self.kits)
+               if c.build and rich_version(c.build) != PROCESSOR_PACK]  # (own_copy never picks it)
         return {**base, "compilers": compilers, "vc14_builds": [list(b) for b in VC14_BUILDS],
                 "pack_by_version": {"": compiler_pack(MSVC_DEFAULT),
                                     **{v: compiler_pack(Build(X86, v, None).pack_version) for v in VISUAL_STUDIO}},

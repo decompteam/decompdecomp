@@ -49,7 +49,7 @@ parser.add_argument("--own", default=[], action="append",
 parser.add_argument("--facts", action="store_true", help="only bring build/VERSION/configure.facts up to date (the "
                                                          "build runs this, see facts())")
 args = parser.parse_args()
-WINE_FROM = 14  # without $DECOMPNET_WINE_PACKS: the first Visual C++ wibo can't run (2015 and newer), which wine runs
+WINE_FROM = 11  # without $DECOMPNET_WINE_PACKS: the first Visual C++ of a pack wibo can't run (2012), which wine runs
 # the --msvc folders whose compilers run through wine, not wibo (decompdecomp sets it from its toolchains' `wine`, as
 # it sets $DECOMPNET_WINE: an environment variable, not an argument, so no configure.py is given one it doesn't know)
 WINE_PACKS = "DECOMPNET_WINE_PACKS"

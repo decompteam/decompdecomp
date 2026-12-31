@@ -11,7 +11,7 @@ How each version boundary is known. `ran`: cl.exe of every Visual C++ the packs 
 8.0, 8.0 SP1, 9.0, 9.0 SP1, 10.0, 10.0 SP1) compiled a small C file with /O2 and the flag: a version that said
 "ignoring unknown option" (D4002, D9002) doesn't take it, one that built it or said it's deprecated (D9035) does
 (tests/test_pc_clflags.py runs this again where the packs are installed). `ran=False`: newer than 2010 (the
-packs' 2017 needs wine, the user's own copies are theirs), from Microsoft's documentation of each release; cl.exe
+packs' newer ones need wine, the user's own copies are theirs), from Microsoft's documentation of each release; cl.exe
 only warns of a flag it doesn't know, so a wrong guess there costs a variant that builds as the file's own.
 What the runs showed, beyond the documentation: 6.0 knows neither /GS nor /Zc (it reads /Zc:... as /Z options and
 stops), 7.0 and 7.1 have /GS but no /GS-, /Gy- and /Zc:...- come with 2005, /vd2 too (6.0-7.1 build it as /vd1),
@@ -31,6 +31,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from ...kits.visualcpp import PROCESSOR_PACK, rich_version
 from ...network import NetworkError
 from .. import compiler_name
 
@@ -43,6 +44,8 @@ def version_key(compiler: str) -> tuple[int, int, int]:
     name = compiler.removeprefix("MSVC/")
     if own := re.match(r"own-(\d+)\.(\d+)\.(\d+)", name):  # cl.exe's own version: 12.00 is 6.0, 13.10 7.1, 19.29 14.29
         major, minor, build = (int(g) for g in own.groups())
+        if rich_version(".".join(own.groups())) == PROCESSOR_PACK:  # (6.0's cl.exe, a c2.dll that says 13.0)
+            return 6, 0, 0
         if major >= 19:
             return 14, minor, 0
         if major == 13:

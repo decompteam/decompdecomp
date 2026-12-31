@@ -139,7 +139,7 @@ def test_pc_and_xbox_check_named_flags_against_the_files_compiler(tmp_path):
 # ---------------------------------------------------------------------------------------- what each cl.exe takes
 
 C_FILE = "int g[4];\nint f(int i) { return g[i & 3] * 3 + i; }\n"
-PACKS = {"msvc": ("6.0", "7.0", "7.1"), "msvc2005": ("8.0", "8.0SP1", "9.0", "9.0SP1", "10.0", "10.0SP1")}
+PACKS = {"msvc": ("6.0", "6.0SP5PP", "7.0", "7.1"), "msvc2005": ("8.0", "8.0SP1", "9.0", "9.0SP1", "10.0", "10.0SP1")}
 INSTALLED = [(pack, v) for pack, versions in PACKS.items() if toolchains.installed(pack) for v in versions
              if (toolchains.path(pack) / v / "Bin").is_dir()]
 HAS_WIBO = sys.platform == "win32" or toolchains.installed("wibo") is not None
