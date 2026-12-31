@@ -50,11 +50,12 @@ VC14_BUILDS = ((35503, "14.5"), (30401, "14.3"), (27508, "14.2"), (25017, "14.1"
 VISUAL_STUDIO = {"2.0": "2.0", "4.0": "4.0", "4.1": "4.1", "4.2": "4.2", "5.0": "5.0", "6.0": "6.0", "7.0": ".NET 2002", "7.1": ".NET 2003", "8.0": "2005", "9.0": "2008", "10.0": "2010",
                  "11.0": "2012", "12.0": "2013", "14.0": "2015", "14.1": "2017", "14.2": "2019", "14.3": "2022",
                  "14.4": "2022", "14.5": "2026"}
+PROCESSOR_PACK = ("6.0", 9044)  # 6.0 SP5 with another code generator: only the games that name it were built with it
 # the release each common build is (comp_id.txt), so the import says "2008 SP1": each update generates other code.
 # A key is what a game's Rich header says: the version and the build number. Where two releases say the same (2005's
 # RTM and SP1 are both build 50727), a third number tells a copy's c2.dll apart, its revision: 762 is SP1's, and a
 # hotfix of SP1 has a later one (product_name takes that revision and any later one)
-RELEASES = {("6.0", 8447): "SP3", ("6.0", 8799): "SP4", ("6.0", 8966): "SP5", ("6.0", 9044): "SP5 Processor Pack",
+RELEASES = {("6.0", 8447): "SP3", ("6.0", 8799): "SP4", ("6.0", 8966): "SP5", PROCESSOR_PACK: "SP5 Processor Pack",
             ("6.0", 9782): "SP6", ("7.1", 6030): "SP1", ("8.0", 50727, 762): "SP1", ("9.0", 30729): "SP1",
             ("10.0", 40219): "SP1", ("11.0", 51106): "Update 1", ("11.0", 60315): "Update 2",
             ("11.0", 60610): "Update 3", ("11.0", 61030): "Update 4", ("12.0", 30501): "Update 2",
@@ -112,10 +113,13 @@ def _host_is_64bit(bin_: Path) -> bool:
 def rich_version(build: str) -> tuple[str, int]:
     """The Rich header's version and build number of a compiler's c2.dll file version, which is cl.exe's (Visual C++
     6.0's is 12.0.8168, .NET 2003's 13.10.3077, 2008's 15.0.30729, 2017's 19.16.27023): ("6.0", 8168), ("7.1", 3077),
-    ("9.0", 30729), ("14.1", 27023), 2015 and newer by their build as the Rich header's are (VC14_BUILDS)."""
+    ("9.0", 30729), ("14.1", 27023), 2015 and newer by their build as the Rich header's are (VC14_BUILDS). 6.0's
+    Processor Pack has a c2.dll that says 13.0.9044, yet its games' Rich headers say 6.0."""
     major, minor, number = (int(part) for part in build.split(".")[:3])
     if major >= 19:
         return next(v for first, v in VC14_BUILDS if number >= first), number
+    if (major, minor, number) == (13, 0, PROCESSOR_PACK[1]):
+        return PROCESSOR_PACK
     if major == 13:
         return ("7.1" if minor else "7.0"), number
     if major == 9:  # Visual C++ 2.x (32-bit); 1.x (cl 8, 16-bit) has none
@@ -157,8 +161,8 @@ def missing_copy_name(compiler_id: str) -> str | None:
     return copy_name(m[1], bool(m[3])) if m and int(m[2]) >= FIRST else None
 
 
-# the packs' versions that VISUAL_STUDIO has under another key: 2017's last toolset is 14.16, a Rich header's 14.1
-PACK_VERSIONS = {"14.16": "14.1"}
+# the packs' versions that VISUAL_STUDIO has under another key: 2017's toolsets are 14.12 and 14.16, a Rich header's 14.1
+PACK_VERSIONS = {"14.12": "14.1", "14.16": "14.1", "14.29": "14.2"}
 
 
 def pack_name(compiler_id: str) -> str:
@@ -169,7 +173,7 @@ def pack_name(compiler_id: str) -> str:
     version = compiler_id.removeprefix("MSVC/")
     base, _, service_pack = version.removesuffix("-x64").partition("SP")
     known = PACK_VERSIONS.get(base, base)
-    name = product_name(known, None) + (f" SP{service_pack}" if service_pack else "")
+    name = product_name(known, None) + (f" SP{service_pack.replace('PP', ' Processor Pack')}" if service_pack else "")
     detail = [base] if VISUAL_STUDIO[known] != base else []  # (6.0 is its product's name already)
     if version.endswith("-x64"):
         detail.append("64-bit")
@@ -181,7 +185,7 @@ class VisualCpp(Kit):
     name = "Microsoft Visual C++ (your own copy)"
     platform = "PC"
     description = ("A Visual C++ of your own for games the downloadable ones don't build exactly: any version from 2.0 "
-                   "to 2022. Give the folder of its compiler (MSVC20, MSDEV, VC98, VC, or VC/Tools/MSVC/<version>) or of Visual "
+                   "to 2026. Give the folder of its compiler (MSVC20, MSDEV, VC98, VC, or VC/Tools/MSVC/<version>) or of Visual "
                    "Studio; add as many copies as you have.")
     files = ("bin/cl.exe", "bin/c2.dll")
 

@@ -203,7 +203,7 @@ the game.
 | **PlayStation 4** | Beta | ✓ decrypted x86-64 Orbis ELF (Linux x86-64, including WSL 2) | Public Clang 5.0.2 (verify per game) | — | ✓ |
 | **PSP** | Beta | ✓ UMD image (ISO, CSO, CHD) with its other modules, or ELF/PRX, unencrypted or decrypted | CodeWarrior for PSP 3.0.1 · PSP SDK GCC 3.3.3 · SN pspsnc | ✓ export | ✓ |
 | **GameCube · Wii** | Beta | ✓ disc (ISO, RVZ, WBFS…) or DOL | CodeWarrior GC 1.0 – Wii 1.7 | ✓ dtk-template | ✓ |
-| **Windows PC** | Beta | ✓ program (32-bit x86 or 64-bit x64 .exe, or a .dll) | Visual C++ 6.0 · .NET 2002 (7.0) · .NET 2003 (7.1) · 2005 (8.0) · 2008 (9.0) · 2010 (10.0) · 2017 (14.16) (wine; 64-bit games too, with its 64-bit compiler); any other, from your own copy (Setup), for 32-bit and 64-bit games | — | ✓ |
+| **Windows PC** | Beta | ✓ program (32-bit x86 or 64-bit x64 .exe, or a .dll) | Visual C++ 6.0 · .NET 2002 (7.0) · .NET 2003 (7.1) · 2005 (8.0) · 2008 (9.0) · 2010 (10.0) · 2012 (11.0) · 2013 (12.0) · 2015 (14.0) · 2017 (14.12, 14.16) · 2019 (14.29) (2012 and newer: wine; 64-bit games too, with 2015's, 2017's and 2019's 64-bit compilers); any other, from your own copy (Setup), for 32-bit and 64-bit games | — | ✓ |
 | **Nintendo DS** | Beta | ✓ ROM (.nds) | CodeWarrior for DS 1.2 – DSi 1.6 (24 versions), one per source file | ✓ ds-decomp | ✓ |
 | **Game Boy Advance** | Beta | ✓ ROM (.gba) | agbcc (built from source on macOS) | ✓ luvdis export | ✓ |
 | **Xbox** | Beta | ✓ default.xbe, .xiso or Redump .iso (as a Windows program; Ghidra finds the functions) | Visual C++ .NET 2002 (7.0) · .NET 2003 (7.1) (the XDK's); your own XDK's for early games, and to set its library code aside | ✓ (`ninja rebuild` writes your default.xbe back) | |
@@ -231,19 +231,18 @@ different build, which is planned.
 - **Windows PC** passes every step on the homemade demo game. It is tested on few real games. Its import says what a
   program is from its headers: the Visual C++ version and build that made it, whether it's 64-bit, how much of it was
   built with whole-program optimisation (/GL), and the DRM or packer it's wrapped in. Games built with Visual C++ 6.0 to
-  2010 and 2017 can match, each with the build of its compiler the program names, or the closest the packs have (2017's
-  15.9 for any 2017 update; 2005 to 2010, and 2017, come in packs of their own). A game built with a Visual C++
+  2019 can match, each with the build of its compiler the program names, or the one the packs have whose code is nearest
+  (2005 to 2010, 2012 and 2013, and 2015 to 2019 come in packs of their own). A game built with a Visual C++
   decompdecomp doesn't have yet builds with your own copy of it, when you set one up in Setup, else with the nearest
-  decompdecomp has, and the import says so: 2015's with 2017's (much of its code is the same), 2019 and newer with
-  2017's (what their compilers generate differently can't match until they come), 2012 and 2013 with 2010's (little
-  matches). 64-bit games start too, and build with Visual C++ 2017's 64-bit compiler, the only 64-bit one decompdecomp
-  has (a game built with another says so, unless your own x64 copy has it: your own copies build 64-bit games too):
+  decompdecomp has, and the import says so: 2022 and newer with 2019's (what their compilers generate differently can't
+  match until they come). 64-bit games start too, and build with the 64-bit compiler of Visual C++ 2015, 2017 or 2019 (a
+  game built with another says so, unless your own x64 copy has it: your own copies build 64-bit games too):
   their functions come from the program's
   own table (.pdata), not a guess. Programs for other processors (ARM), 64-bit games built mostly with /GL and
   protected ones aren't started, and the import says why; 32-bit games built with /GL start in harness mode (each unit
   gets a driver skeleton in `harness/`, and once its `HarnessEntry` is written the unit compiles with /GL and links
   with /LTCG, as Xbox LTCG games do; until then it builds plain). One built mostly with /GL is refused, with why, if
-  you say it wasn't. Visual C++ 2017 (32- and 64-bit) runs through wine on Linux and macOS, which you
+  you say it wasn't. Visual C++ 2012 and newer run through wine on Linux and macOS, which you
   install, and so does the linker of a 2010 game built with /GL. decompdecomp never removes or gets around DRM. A game
   that keeps code in DLLs of its own comes with them when you give its path (the game's folder, or its .exe; a dropped
   file comes alone): each DLL is a program of the project,
@@ -269,8 +268,8 @@ classes and methods, and decompdecomp changes the C++ names back to the names of
 C. Public decomps use the language of their project.
 
 **Proprietary compilers** (IDO, CodeWarrior, Visual C++) install only after you accept them. Heavy tools operate
-with a memory limit. Visual C++ 2017, and 2010's linker for games built with /GL, need wine on Linux and macOS
-(installing 2017 says how to get wine).
+with a memory limit. Visual C++ 2012 and newer, and 2010's linker for games built with /GL, need wine on Linux and
+macOS (installing their packs says how to get wine).
 
 ## The export
 
@@ -475,6 +474,6 @@ commit.
 [decomp-permuter](https://github.com/simonlindholm/decomp-permuter) rewrites near misses.
 The [decompals](https://github.com/decompals) and other period compilers build the code.
 [wibo](https://github.com/decompals/wibo) runs Visual C++ 6.0 to 2010 on Linux/macOS
-[wine](https://www.winehq.org/) runs Visual C++ 2017 (32- and 64-bit), and 2010's linker for games built with /GL.
+[wine](https://www.winehq.org/) runs Visual C++ 2012 to 2019, and 2010's linker for games built with /GL.
 Thank you to the decomp community for these tools.
 decompdecomp is not related to these projects.

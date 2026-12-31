@@ -25,7 +25,7 @@ does the delinking itself:
 
 The project (tools/configure.py, tools/delink.py) cuts the functions out of the user's copy into COFF objects at
 build time, one per source file (src/auto/text_<address>.cpp, about 4 KiB of functions each), and compiles src/ with
-MSVC through wibo (Visual C++ 2017 through wine). A program built without relocations (most games before 2005) has
+MSVC through wibo (Visual C++ 2012 and newer through wine). A program built without relocations (most games before 2005) has
 every address fixed, which is what this reads. `ninja rebuild` (tools/rebuild.py) puts the whole .exe back together
 from the project, each function at its address from its C where that compiles to the game's code, else from the
 delinked objects, the rest your copy's, and compares it with the user's copy: the project's rebuild check (check_code)
@@ -60,7 +60,7 @@ from decompnet.hostenv import NO_WINDOW
 from ... import kits, toolchains, wine
 from ...arch import x86 as x86_arch
 from ...forks.project import FORBIDDEN_PARTS, NOT_SEARCHED, ForkError, ForkProject, mark_ninja_stale, write_whole
-from ...kits.visualcpp import VC14_BUILDS, VISUAL_STUDIO, product_name, rich_version
+from ...kits.visualcpp import PROCESSOR_PACK, VC14_BUILDS, VISUAL_STUDIO, pack_name, product_name, rich_version
 from .. import compiler_name
 from . import debuginfo
 
@@ -98,14 +98,26 @@ RICH_COMPILERS = (
 # From each compiler's own banner (cl.exe). These are 32-bit x86 compilers: a 64-bit game's are RICH_BUILDS_X64
 RICH_BUILDS = {("6.0", 8168): "6.0", ("7.0", 9466): "7.0", ("7.1", 3077): "7.1", ("8.0", 50727): "8.0SP1",
                ("9.0", 21022): "9.0", ("9.0", 30729): "9.0SP1", ("10.0", 30319): "10.0", ("10.0", 40219): "10.0SP1",
-               ("14.1", 27027): "14.16"}
-# a 64-bit game builds with a 64-bit compiler: 2017's (14.16-x64) is the packs' only one, so a game built with 2015,
-# 2019 or newer (or 2005 to 2013, whose 64-bit compilers few games used) builds with it, the nearest, saying so
-RICH_BUILDS_X64 = {("14.1", 27027): "14.16-x64"}
+               PROCESSOR_PACK: "6.0SP5PP", ("11.0", 50522): "11.0", ("12.0", 40629): "12.0", ("14.0", 24245): "14.0",
+               ("14.1", 25831): "14.12", ("14.1", 27027): "14.16", ("14.2", 30133): "14.29"}
+# Builds the packs don't have that the nearest build number would send to the wrong compiler, or that a compiler of
+# the packs makes the same code as: (version, builds, that compiler, whether its code is the same: 99% or more of the
+# functions, docs/VISUAL-CPP.md, "How alike the builds are"). Not in RICH_BUILDS: a copy of the user's own of the very
+# build still comes first. Measured with the 32-bit compilers only
+ALIKE = (("6.0", range(1 << 16), "6.0", True),  # RTM's libraries and SP3 to SP6; never the Processor Pack
+         ("11.0", range(50727, 1 << 16), "11.0", True),  # 2012 and its updates: the pack has its release candidate
+         ("12.0", (31101,), "12.0", True),  # 2013 Update 4
+         ("14.0", range(24210, 24248), "14.0", True),  # 2015 Update 3
+         ("14.1", range(26428, 26726), "14.12", False),  # 2017 15.7 (14.14)
+         ("14.1", range(26726, 27023), "14.16", True),  # 2017 15.8 (14.15)
+         ("14.2", range(27508, 29110), "14.16", False))  # 2019 16.0 to 16.6 (14.20 to 14.26): nearer 2017's last
+# a 64-bit game builds with a 64-bit compiler: a game built with 2005 to 2013 (whose 64-bit compilers few games used)
+# or 2022 and newer builds with the nearest, saying so
+RICH_BUILDS_X64 = {("14.0", 24245): "14.0-x64", ("14.1", 27027): "14.16-x64", ("14.2", 30133): "14.29-x64"}
 X64_DEFAULT = "14.16-x64"  # a 64-bit program that doesn't say which Visual C++ built it
-# toolchains.toml's packs, each named after its first version: 6.0-7.1, 2005-2010, and 2017 (msvc2015: 2015 is to
-# join it); each version in a folder of its pack
-MSVC_PACKS = ("msvc", "msvc2005", "msvc2015")
+# toolchains.toml's packs, each named after its first version: 6.0-7.1, 2005-2010, 2012-2013 and 2015-2019; each
+# version in a folder of its pack
+MSVC_PACKS = ("msvc", "msvc2005", "msvc2012", "msvc2015")
 FIRST_YEAR = 1998  # Visual C++ 6.0's, whose name (VISUAL_STUDIO) has no year
 KIT = "visualcpp"  # the kit PC games take: the user's own Visual C++ copies
 LINKER_VERSION_AT = 2  # in the optional header: the linker's major and minor version, a byte each
@@ -490,20 +502,34 @@ class Build:
     @property
     def stand_in(self) -> tuple[str, int] | None:
         """The packs' Visual C++ (a key of `builds`) that builds a game whose version they don't have: the nearest by
-        year (2015's with 2017's, 2013's with 2010 SP1; a 64-bit game's, 2017's 64-bit one); None: they have its
-        version, or it names none."""
+        year (2022's with 2019's; a 64-bit game of 2013, with 2015's 64-bit one); None: they have its version, or it
+        names none."""
         if self.version is None or any(version == self.version for version, _ in self.builds):
             return None
         return _nearest(self.version, self.builds)
 
     @property
+    def alike(self) -> tuple[str, bool] | None:
+        """ALIKE's compiler for a build the packs don't have, and whether it makes the same code."""
+        if self.x64 or self.exact:
+            return None
+        return next(((name, same) for version, builds, name, same in ALIKE
+                     if version == self.version and self.build in builds), None)
+
+    @property
     def pack_version(self) -> str:
-        """The compiler packs' Visual C++ to build with: the program's own build, or the closest build of its version
-        (the newest, when only its linker's version names it), or the nearest version the packs have (stand_in). The
-        user's own copy of the build, when the packs have none of it. A 64-bit program builds with a 64-bit compiler."""
+        """The compiler packs' Visual C++ to build with: the program's own build, or the one known to make its code
+        (alike), or the closest build of its version (the newest, when only its linker's version names it), or the
+        nearest version the packs have (stand_in). The user's own copy of the build, when the packs have none of it.
+        A 64-bit program builds with a 64-bit compiler."""
         if self.own is not None:
             return self.own.version
-        same = [(build, name) for (version, build), name in self.builds.items() if version == self.version]
+        if self.exact:
+            return self.builds[self.version, self.build]
+        if self.alike:
+            return self.alike[0]
+        same = [(build, name) for (version, build), name in self.builds.items()
+                if version == self.version and (version, build) != PROCESSOR_PACK]
         if same:
             return min(same, key=lambda b: abs(b[0] - self.build) if self.build else -b[0])[1]
         return self.builds[self.stand_in] if self.stand_in else X64_DEFAULT if self.x64 else MSVC_DEFAULT
@@ -560,10 +586,8 @@ class Build:
     def cannot_match(self, ltcg: bool | None = None) -> list[str]:
         """Why a program decompdecomp does start can't match (all of it, or some): none, it can."""
         out = []
-        # before 6.0 only the user's own copy builds it (no pack has one: its own word); 2015 builds with 2017's
-        # without a word here: the same toolset's next version, much of its code the same (the import's log names
-        # the compiler it builds with all the same); the user's own copy builds its own build exactly, so none of
-        # this is news then
+        # before 6.0 only the user's own copy builds it (no pack has one: its own word); the user's own copy builds
+        # its own build exactly, so none of this is news then
         if self.version is not None and self.own is None and _version_key(self.version) < (6, 0):
             out.append(f"it was built with {self.compiler}, which the compiler packs don't have: nothing matches until "
                        f"you set up your own Visual C++ {self.version} copy in Setup (the Visual C++ kit)")
@@ -617,22 +641,24 @@ def _year(version: str) -> int:
 
 def _nearest(version: str, builds: dict = RICH_BUILDS) -> tuple[str, int]:
     """The key of `builds` (RICH_BUILDS: the packs' 32-bit compilers) nearest a Visual C++ by year (a tie: the newer),
-    its newest build."""
-    return min(builds, key=lambda vb: (abs(_year(vb[0]) - _year(version)), -_year(vb[0]), -vb[1]))
+    its newest build; never 6.0's Processor Pack, whose code is its own."""
+    return min(builds.keys() - {PROCESSOR_PACK}, key=lambda vb: (abs(_year(vb[0]) - _year(version)), -_year(vb[0]), -vb[1]))
 
 
 def own_copy(version: str | None, number: int | None, target: str) -> kits.OwnCompiler | None:
     """The user's own Visual C++ that should build a game the packs have no exact build for: the copy of its build,
     else the nearest build of the same version (Visual Studio's, "9.0"); none: they have no copy of that version.
     Only copies for the requested `target` ("x86" or "x64") participate, so the caller passes the program's
-    architecture. A game that names only its linker's version (number None) takes the newest copy of it."""
+    architecture. A game that names only its linker's version (number None) takes the newest copy of it. A copy of
+    6.0's Processor Pack is never the nearest: its code is its own, and the packs have its build."""
     if target not in ("x86", "x64"):
         return None
     builds = RICH_BUILDS if target == "x86" else RICH_BUILDS_X64  # the exact downloadable builds for this target
     if version is None or (version, number) in builds:
         return None
     same = [(rich_version(c.build)[1], c) for c in kits.compilers((KIT,)) if c.build
-            and c.version.endswith("-x64") == (target == "x64") and rich_version(c.build)[0] == version]
+            and c.version.endswith("-x64") == (target == "x64") and rich_version(c.build)[0] == version
+            and rich_version(c.build) != PROCESSOR_PACK]
     if not same:
         return None
     return (min(same, key=lambda nc: (abs(nc[0] - number), -nc[0])) if number else max(same, key=lambda nc: nc[0]))[1]
@@ -725,10 +751,10 @@ def game_info(path: Path, ltcg: bool | None = None) -> dict:
     pe = read_pe(data)
     stem = re.sub(r"[^a-z0-9]+", "", path.stem.lower()) or "game"
     version = built.pack_version
-    exact = built.exact  # (the packs' very build, or a copy of the user's own of it)
+    exact = built.exact  # (the packs' very build, one that makes its code, or a copy of the user's own of it)
     if built.version is None:
         why = ("the program doesn't say which Visual C++ built it; " +
-               ("2017's 64-bit compiler is the only 64-bit one the compiler packs have" if built.x64 else
+               ("2017's is the usual 64-bit compiler" if built.x64 else
                 "6.0 built most games of its time"))
     elif built.exact:
         why = f"it was built with {built.compiler}"
@@ -741,6 +767,9 @@ def game_info(path: Path, ltcg: bool | None = None) -> dict:
     elif _version_key(built.version) < (6, 0):  # Visual C++ 2.x to 5.0: no pack, only the user's own copy (#137)
         why = (f"it was built with {built.compiler}, and no compiler pack has that Visual C++: set up your own Visual "
                f"C++ {built.version} copy in Setup (Visual C++, your own copy); until then the closest the packs have is")
+    elif built.alike and built.alike[1]:
+        exact = True
+        why = f"it was built with {built.compiler}, and the compiler packs' {pack_name(version)} makes the same code"
     else:  # another update of its version (the packs have the common ones), or a version they don't have yet
         why = f"it was built with {built.compiler}; the closest the compiler packs have is"
     return {"platform": "pc", "id": stem, "title": path.stem, "region": "PC", "sha1": hashlib.sha1(data).hexdigest(),
@@ -3854,7 +3883,7 @@ copy of its program and compared with what `src/` compiles to, function by funct
 1. {game_step or f"Put your own copy of the game's program here as `orig/{program_file}`"} (never commit it).
 2. `python tools/configure.py {version} --msvc <Visual C++ folder> [--wibo <wibo>]` (or the arguments recorded in
    `.decomp.wtf.json`'s `setup`, when the project builds with your own Visual C++), then `ninja`. A file built with
-   Visual C++ 2017 on Linux or macOS runs it through wine: set `DECOMPNET_WINE` (or have wine on the PATH) and
+   Visual C++ 2012 or newer on Linux or macOS runs it through wine: set `DECOMPNET_WINE` (or have wine on the PATH) and
    `DECOMPNET_WINE_PREFIX` (a wine prefix of its own) first.
 3. Decompiled code goes in `src/`; `objdiff.json` shows each function's progress in [objdiff](https://github.com/encounter/objdiff).
 4. `ninja rebuild` puts the whole program back together in `build/{version}/{program_file}`, each function from its C

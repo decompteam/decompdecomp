@@ -235,11 +235,11 @@ const platformName = (p) => ({ gcwii: "GameCube or Wii", playstation: "PlayStati
 const CW_PACK = {
   mwcc: { title: "CodeWarrior", text: "Install CodeWarrior, the compilers GameCube and Wii games were built with (about 80 MB). It's proprietary software, kept by the decomp community: only if you accept that.",
     note: "Not sure? Keep the default; you can change it later in configure.py if functions don't match." },
-  msvc: { title: "Visual C++", text: "Install Visual C++ 6.0, .NET 2002 (7.0) and .NET 2003 (7.1), the compilers most PC games of 1998-2005 were built with (about 50 MB). It's proprietary software, kept by the decomp community: only if you accept that.",
+  msvc: { title: "Visual C++", text: "Install Visual C++ 6.0 (and SP5 with the Processor Pack), .NET 2002 (7.0) and .NET 2003 (7.1), the compilers most PC games of 1998-2005 were built with (about 95 MB). It's proprietary software, kept by the decomp community: only if you accept that.",
     note: "decompdecomp reads which Visual C++ built the game from the program itself when it can; you can change it later in tools/configure.py. The functions are found by Ghidra (installed once, 540 MB, needs Java 21+)." },
-  msvc2015: { title: "Visual C++ 2017 (14.16)",
-    text: "Install Visual C++ 2017 (14.16) and its Windows 10 SDK, the compiler PC games of 2015-2019 were built with (about "
-      + "220 MB): this game's program says it builds with it. It's proprietary software, kept by the decomp "
+  msvc2015: { title: "Visual C++ 2015 (14.0) to 2019 (14.29)",
+    text: "Install Visual C++ 2015 (14.0), 2017 (14.12, 14.16) and 2019 (14.29) and the Windows 10 SDK, the compilers PC games of 2015-2021 were built with (about "
+      + "2.4 GB): this game's program says it builds with one of them. It's proprietary software, kept by the decomp "
       + "community: only if you accept that. On Linux and macOS it runs through wine, which you install.",
     note: "decompdecomp reads which Visual C++ built the game from the program itself (a version it doesn't have yet "
       + "builds with the nearest it has, and the import says so); you can change it later in tools/configure.py. The "
@@ -387,7 +387,7 @@ function identifyHead(head, file) {
   if (isNds(head, dv)) return { ...base, platform: "nds", order: "DS ROM", code: ascii(12, 16), title: ascii(0, 12) || stem, entry: dv.getUint32(0x24, true) };
   if (isGbaHead(head)) return { ...base, platform: "gba", order: "GBA ROM", code: ascii(0xac, 0xb0), title: ascii(0xa0, 0xac) || stem, entry: dv.getUint32(0, true) };
   // a 32-bit x86 Windows program (PE32) or a 64-bit x64 one (PE32+, its image base 8 bytes at 24 of its optional
-  // header): every 64-bit game builds with 2017's 64-bit compiler, the packs' only one (the server says which pack)
+  // header): one pack has every 64-bit compiler (the server says which)
   const machine = pe && pe + 0x40 <= head.length && text(pe, pe + 4) === "PE\0\0" ? dv.getUint16(pe + 4, true) : 0;
   const pe32 = machine === 0x14c && dv.getUint16(pe + 24, true) === 0x10b;
   const pe64 = machine === 0x8664 && dv.getUint16(pe + 24, true) === 0x20b;

@@ -159,7 +159,7 @@ def main() -> int:
     parser.add_argument("--include", default=[], action="append")  # each searched in turn: Visual C++'s, an SDK's
     parser.add_argument("--config", required=True)
     parser.add_argument("--wrapper", default="")  # wibo
-    parser.add_argument("--wine", action="store_true")  # through wine: Visual C++ 2015+ (configure.py's WINE_FROM)
+    parser.add_argument("--wine", action="store_true")  # through wine: Visual C++ 2012+ (configure.py's WINE_FROM)
     parser.add_argument("--output", required=True)
     parser.add_argument("--source", required=True)
     # a file of a harness build (tools/ltcg.py's ltcg_cc rule): compiled, not renamed

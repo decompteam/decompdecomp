@@ -1098,12 +1098,18 @@ name = "Microsoft Visual C++ 6.0, .NET 2002 (7.0) and .NET 2003 (7.1) for PC"
 kind = "compiler-pack"
 platform = "PC"
 license = "proprietary"
-source = "the decomp community's archives, as decomp.me uses them (OmniBlade/decomp.me msvcwin9x, roblabla/MSVC-7.0-Portable)"
-description = "The compilers most Windows games of 1998-2005 were built with: Visual C++ 6.0, .NET 2002 (7.0) and .NET 2003 (7.1). Windows programs, run through wibo on Linux and macOS."
+source = "the decomp community's archives, as decomp.me uses them (OmniBlade/decomp.me msvcwin9x, roblabla/MSVC-7.0-Portable), and archaic-msvc's 6.0 SP5 with the Processor Pack (msvc600_sp5_vcpp)"
+description = "The compilers most Windows games of 1998-2005 were built with: Visual C++ 6.0, .NET 2002 (7.0) and .NET 2003 (7.1), and 6.0 SP5 with the Processor Pack, whose code generator is its own. Windows programs, run through wibo on Linux and macOS."
 [[msvc.parts]]
 url = "https://github.com/OmniBlade/decomp.me/releases/download/msvcwin9x/msvc6.0.tar.gz"
 sha256 = "5c81e9c2ab0ac5545022c1418a23392cb514db950cf6dcb1f48327270403fcd3"
 into = "6.0"
+[[msvc.parts]]
+url = "https://github.com/archaic-msvc/msvc600_sp5_vcpp/archive/762e9382c751613c341daa766f0e22cdeb07152c.tar.gz"  # c2.dll 13.00.9044
+sha256 = "f07b22eef2382fbb901fbef72540c76c163ffc65cdcd9656bc073eacd02d54c5"
+subdir = "msvc600_sp5_vcpp-762e9382c751613c341daa766f0e22cdeb07152c"
+keep = { "VC98/Bin" = "Bin", "VC98/Include" = "Include", "Common/MSDev98/Bin/MSPDB60.DLL" = "Bin/MSPDB60.DLL" }
+into = "6.0SP5PP"
 [[msvc.parts]]
 url = "https://github.com/roblabla/MSVC-7.0-Portable/releases/download/release/msvc7.0.tar.gz"
 sha256 = "9b995af7ff4b31f7d8cc91194f54e21a0a07ff6be360a94e9aa3686649b3f072"
@@ -1182,44 +1188,98 @@ sha256 = "69b0d4980a2eccea4ae6e70b486714b5190cb6c75e3bc7b8fb5878a8854d0d1c"
 keep = { "X360/16.00.11886.00/msvcp100.dll" = "Bin/msvcp100.dll" }
 into = "10.0SP1"
 
-# Windows SDKs: the headers Visual C++ 2015 and newer compile Windows programs against, each a toolchain of its own
+# Visual C++ 2012 and 2013, laid out as msvc2005's. A pack of their own: wibo can't run them, and `wine` is a whole pack's
+# setting. 2012 is its release candidate, which makes the finished 2012's code (docs/VISUAL-CPP.md): the finished one is
+# in no archive that can be pinned and unpacked. Its Bin gets the C runtime its cl.exe needs on Windows.
+[msvc2012]
+name = "Microsoft Visual C++ 2012 (11.0) and 2013 (12.0) for PC"
+kind = "compiler-pack"
+platform = "PC"
+license = "proprietary"
+source = "archaic-msvc's 2012 release candidate (msvc1100) and ojdkbuild's 2013 Update 5 (tools_toolchain_vs2013e)"
+description = "The compilers of Windows games of 2012-2015: Visual C++ 2012 (11.0, its release candidate, which makes the same code) and 2013 (12.0), 32-bit, with the Windows 8.1 SDK (700 MB to download). Windows programs, run through wine on Linux and macOS."
+wine = true
+headers = ["winsdk-8.1"]
+[[msvc2012.parts]]
+url = "https://github.com/archaic-msvc/msvc1100/archive/89087a636aea5e6f9450ee7e840ea71e08740ee1.tar.gz"  # 17.00.50522
+sha256 = "b1a422ef7f9d3576bf00fde301b5000b062a84acc4ff40e45bffba6e24431a9f"
+subdir = "msvc1100-89087a636aea5e6f9450ee7e840ea71e08740ee1"
+keep = { "VC/bin" = "Bin", "VC/include" = "Include", "VC/redist/x86/Microsoft.VC110.CRT" = "Bin" }
+into = "11.0"
+[[msvc2012.parts]]
+url = "https://github.com/ojdkbuild/tools_toolchain_vs2013e/archive/a6cea36c2e52a571864986ee2957fbd91d6f4ce8.tar.gz"  # 18.00.40629
+sha256 = "9f6140a53c5ab5f9a7fb13a973c92f62f91629e514962262b0d99f2398578eda"
+subdir = "tools_toolchain_vs2013e-a6cea36c2e52a571864986ee2957fbd91d6f4ce8"
+keep = { "VC/bin" = "Bin", "VC/include" = "Include" }
+into = "12.0"
+
+# Windows SDKs: the headers Visual C++ 2012 and newer compile Windows programs against, each a toolchain of its own
 # that packs name in `headers`, so packs that use one SDK share one download (and one copy on disk). Its shared, um
 # and ucrt folders merge into one Include; a pack's version folder says where it is (includes.txt) and the build
 # searches it after the compiler's own Include: Visual C++'s sal.h and concurrencysal.h differ from the SDK's and must
 # win (the SDK includes them as <sal.h>, never "sal.h"), as Visual C++'s folder comes first on Visual Studio's include
 # path. Only headers are kept: a decompilation compiles, it doesn't link.
+["winsdk-8.1"]
+name = "Windows 8.1 SDK (headers)"
+kind = "runtime"
+platform = "PC"
+license = "proprietary"
+source = "ojdkbuild's Visual Studio 2013 Express (tools_toolchain_vs2013e)"
+description = "The Windows headers (windows.h) that Visual C++ 2012 and 2013 compile against, installed with them."
+[["winsdk-8.1".parts]]
+url = "https://github.com/ojdkbuild/tools_toolchain_vs2013e/archive/a6cea36c2e52a571864986ee2957fbd91d6f4ce8.tar.gz"
+sha256 = "9f6140a53c5ab5f9a7fb13a973c92f62f91629e514962262b0d99f2398578eda"
+subdir = "tools_toolchain_vs2013e-a6cea36c2e52a571864986ee2957fbd91d6f4ce8"
+keep = { "8.1/include/shared" = "Include", "8.1/include/um" = "Include" }
+
 ["winsdk-10.0.17763"]
 name = "Windows 10 SDK 10.0.17763 (headers)"
 kind = "runtime"
 platform = "PC"
 license = "proprietary"
 source = "ojdkbuild's Windows 10 SDK 10.0.17763 (tools_toolchain_sdk10_17763)"
-description = "The Windows headers (windows.h, the C runtime's) that Visual C++ 2017 compiles against, installed with it."
+description = "The Windows headers (windows.h, the C runtime's) that Visual C++ 2015, 2017 and 2019 compile against, installed with them."
 [["winsdk-10.0.17763".parts]]
 url = "https://github.com/ojdkbuild/tools_toolchain_sdk10_17763/archive/a647d1194cd10afdaa52f8056db239b7598fe1dd.tar.gz"
 sha256 = "849d009ed6ba802168bf6b57b74b6a7f1b3004d37b2037fc7e5f74c73024fdc7"
 subdir = "tools_toolchain_sdk10_17763-a647d1194cd10afdaa52f8056db239b7598fe1dd"
 keep = { "Include/10.0.17763.0/shared" = "Include", "Include/10.0.17763.0/um" = "Include", "Include/10.0.17763.0/ucrt" = "Include" }
 
-# Visual C++ 2017's last toolset (14.16, cl 19.16.27027.1: Visual Studio 2017 15.9.7), with the Windows 10 SDK it was
-# used with (10.0.17763), from ojdkbuild's copies of the Build Tools (235,092,441 and 309,898,570 bytes). Laid out as
-# msvc2005's: each version a folder with Bin and Include, so the project's build finds it the same way. Two versions:
-# 14.16 is the 32-bit compiler (Hostx86/x86), 14.16-x64 the 64-bit one (Hostx86/x64), which loads the 32-bit host's
+# Visual C++ 2015 Update 3 (14.0), 2017's 15.5 and last toolsets (14.12, and 14.16: cl 19.16.27027.1, Visual Studio 2017
+# 15.9.7) and 2019's last (14.29), with the Windows 10 SDK 14.16 was used with (10.0.17763). 14.12 is there for the
+# games of 2017's 15.3 to 15.7, whose code is nearer its (docs/VISUAL-CPP.md). Laid out as msvc2005's: each version a
+# folder with Bin and Include, so the project's build finds it the same way. 14.16 is a 32-bit compiler (Hostx86/x86),
+# 14.16-x64 a 64-bit one (Hostx86/x64; 2015's is bin/x86_amd64), which loads the 32-bit host's
 # program database DLLs (mspdb140, mspdbcore; msobj140 for debug information): they're copied beside it, so it runs
 # by itself under wine and on Windows, where Visual Studio's PATH would otherwise hold Hostx86/x86.
 # wibo can't run these compilers, so on Linux and macOS they run through wine (wine.py), which the user installs.
-# Its id says 2015, its name 2017: the packs are named after the first version they hold (`msvc`: 6.0-7.1, `msvc2005`:
-# 2005-2010), and Visual C++ 2015 (Update 3) is to join this pack beside 2017, both run through wine. An install is
-# filed under its id, so the id was chosen before anyone installed the pack; its name says 2015 once 2015 is in it.
 [msvc2015]
-name = "Microsoft Visual C++ 2017 (14.16) for PC"
+name = "Microsoft Visual C++ 2015 (14.0), 2017 (14.12, 14.16) and 2019 (14.29) for PC"
 kind = "compiler-pack"
 platform = "PC"
 license = "proprietary"
-source = "ojdkbuild's Visual Studio 2017 Build Tools 14.16 (tools_toolchain_vs2017bt_1416)"
-description = "Visual C++ 2017 (14.16), the compiler of Windows games of 2017-2019, with its Windows 10 SDK: a 32-bit and a 64-bit compiler. Windows programs, run through wine on Linux and macOS."
+source = "RapidCpp's 2015 Update 3 (toolchain), ojdkbuild's Visual Studio 2017 and 2019 Build Tools (tools_toolchain_vs2017bt, tools_toolchain_vs2017bt_1416, tools_toolchain_vs2019bt_16113)"
+description = "The compilers of Windows games of 2015-2021: Visual C++ 2015 (14.0), 2017 (14.12 and 14.16) and 2019 (14.29), 32- and 64-bit (14.12 only 32-bit), with the Windows 10 SDK (2.4 GB to download). Windows programs, run through wine on Linux and macOS."
 wine = true
-headers = ["winsdk-10.0.17763"]  # the SDK it was used with
+headers = ["winsdk-10.0.17763"]
+[[msvc2015.parts]]
+url = "https://github.com/RapidCpp/toolchain/archive/ae4cb05c55ceceb7289bc28718ad22e2a8b6c474.tar.gz"  # 19.00.24245
+sha256 = "f049bbfaa2034a773911de31c7eb896b9f26e5a69a00994a49c658113a2a62bd"
+subdir = "toolchain-ae4cb05c55ceceb7289bc28718ad22e2a8b6c474"
+keep = { "vs2015/vc/bin" = "Bin", "vs2015/vc/include" = "Include" }
+into = "14.0"
+[[msvc2015.parts]]
+url = "https://github.com/RapidCpp/toolchain/archive/ae4cb05c55ceceb7289bc28718ad22e2a8b6c474.tar.gz"
+sha256 = "f049bbfaa2034a773911de31c7eb896b9f26e5a69a00994a49c658113a2a62bd"
+subdir = "toolchain-ae4cb05c55ceceb7289bc28718ad22e2a8b6c474"
+keep = { "vs2015/vc/bin/x86_amd64" = "Bin", "vs2015/vc/include" = "Include", "vs2015/vc/bin/mspdb140.dll" = "Bin/mspdb140.dll", "vs2015/vc/bin/mspdbcore.dll" = "Bin/mspdbcore.dll", "vs2015/vc/bin/msobj140.dll" = "Bin/msobj140.dll" }
+into = "14.0-x64"
+[[msvc2015.parts]]
+url = "https://github.com/ojdkbuild/tools_toolchain_vs2017bt/archive/ee20a12c95b6a8b5942bf66a48424f61d560e938.tar.gz"  # 19.12.25831
+sha256 = "c62017f6e5d45c1bdffbdcbf8850930736d01efdfaf1b841a0c8040394f739fd"
+subdir = "tools_toolchain_vs2017bt-ee20a12c95b6a8b5942bf66a48424f61d560e938"
+keep = { "VC/Tools/MSVC/14.12.25827/bin/Hostx86/x86" = "Bin", "VC/Tools/MSVC/14.12.25827/include" = "Include" }
+into = "14.12"
 [[msvc2015.parts]]
 url = "https://github.com/ojdkbuild/tools_toolchain_vs2017bt_1416/archive/d3cdb9a6cb3d92f6081290849f4386a9ff2ce30a.tar.gz"  # 19.16.27027.1
 sha256 = "f5e906cbb4406a5e1c9562a3d9e0c42fd91ba9cf99551b3ddd18ee6eb3358ac1"
@@ -1232,6 +1292,18 @@ sha256 = "f5e906cbb4406a5e1c9562a3d9e0c42fd91ba9cf99551b3ddd18ee6eb3358ac1"
 subdir = "tools_toolchain_vs2017bt_1416-d3cdb9a6cb3d92f6081290849f4386a9ff2ce30a"
 keep = { "VC/Tools/MSVC/14.16.27023/bin/Hostx86/x64" = "Bin", "VC/Tools/MSVC/14.16.27023/include" = "Include", "VC/Tools/MSVC/14.16.27023/bin/Hostx86/x86/mspdb140.dll" = "Bin/mspdb140.dll", "VC/Tools/MSVC/14.16.27023/bin/Hostx86/x86/mspdbcore.dll" = "Bin/mspdbcore.dll", "VC/Tools/MSVC/14.16.27023/bin/Hostx86/x86/msobj140.dll" = "Bin/msobj140.dll" }
 into = "14.16-x64"
+[[msvc2015.parts]]
+url = "https://github.com/ojdkbuild/tools_toolchain_vs2019bt_16113/archive/8739e474753c93215ecade7c36bb0f96b7f3903b.tar.gz"  # 19.29.30133
+sha256 = "9cb7db80fcce6344c2903e38e99fb56f1f6331ec514fef900e75c49777457bdf"
+subdir = "tools_toolchain_vs2019bt_16113-8739e474753c93215ecade7c36bb0f96b7f3903b"
+keep = { "VC/Tools/MSVC/14.29.30133/bin/Hostx86/x86" = "Bin", "VC/Tools/MSVC/14.29.30133/include" = "Include" }
+into = "14.29"
+[[msvc2015.parts]]
+url = "https://github.com/ojdkbuild/tools_toolchain_vs2019bt_16113/archive/8739e474753c93215ecade7c36bb0f96b7f3903b.tar.gz"
+sha256 = "9cb7db80fcce6344c2903e38e99fb56f1f6331ec514fef900e75c49777457bdf"
+subdir = "tools_toolchain_vs2019bt_16113-8739e474753c93215ecade7c36bb0f96b7f3903b"
+keep = { "VC/Tools/MSVC/14.29.30133/bin/Hostx86/x64" = "Bin", "VC/Tools/MSVC/14.29.30133/include" = "Include", "VC/Tools/MSVC/14.29.30133/bin/Hostx86/x86/mspdb140.dll" = "Bin/mspdb140.dll", "VC/Tools/MSVC/14.29.30133/bin/Hostx86/x86/mspdbcore.dll" = "Bin/mspdbcore.dll", "VC/Tools/MSVC/14.29.30133/bin/Hostx86/x86/msobj140.dll" = "Bin/msobj140.dll" }
+into = "14.29-x64"
 
 [sjiswrap]
 name = "sjiswrap"

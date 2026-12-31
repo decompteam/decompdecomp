@@ -417,7 +417,7 @@ def test_a_dropped_pc_game_is_offered_the_visual_cpp_pack_its_program_names(gui)
         assert pack == offered == scratch.compiler_pack(built.pack_version), (head, built)
         assert target == "x86"  # (a 32-bit program: its import lists 32-bit compilers only, next)
     assert [p for _, p, _, _ in packs] == ["msvc2005", "msvc", "msvc", "msvc2005", "msvc2005", "msvc",
-                                        "msvc2015", "msvc2015", "msvc2005", "msvc2015", "msvc2015"]
+                                        "msvc2015", "msvc2015", "msvc2012", "msvc2015", "msvc2015"]
 
 
 def test_a_pc_game_dropped_before_the_page_loaded_is_offered_its_pack_and_32_bit_compilers(gui):
@@ -447,7 +447,7 @@ def test_a_pc_game_using_the_users_own_compiler_never_requires_a_pack_download(g
     """A 32-bit or 64-bit Visual C++ program built with a user's own copy asks for no pack download, whether the user
     picks the copy explicitly or lets decompdecomp pick it (including old linkers without a Rich header)."""
     c = gui["checks"]["pcOwnCompiler"]
-    assert c["autoMissing"] == c["backToAuto"] == {"pack": "msvc2005", "consent": True, "disabled": True}
+    assert c["autoMissing"] == c["backToAuto"] == {"pack": "msvc2012", "consent": True, "disabled": True}
     assert c["pickedOwn"]["pack"] == "" and not c["pickedOwn"]["consent"] and not c["pickedOwn"]["disabled"]
     assert "nothing is downloaded" in c["pickedOwn"]["note"]
     assert c["pickedOwnAgain"] == {"pack": "", "consent": False, "disabled": False}

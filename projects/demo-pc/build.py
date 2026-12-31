@@ -21,7 +21,8 @@ own symbols (consoles/pc/debuginfo.py), and the demo is a game without them unle
 
 With 14.16 (the `msvc2015` pack) it's Demo Quest as a game of 2017-2019: compiled and linked by Visual C++ 2017, its
 own linker (only it writes 2017's Rich entry for itself, its file alignment and debug directory), both run through
-wine on Linux and macOS (wibo can't run them): `build.py 14.16` -> build/14.16/demoquest.exe.
+wine on Linux and macOS (wibo can't run them): `build.py 14.16` -> build/14.16/demoquest.exe. The other versions
+of `msvc2012` and `msvc2015` build the same way (11.0, 12.0, 14.0, 14.12, 14.29), and their 64-bit ones as 14.16-x64.
 
 With 14.16-x64 it's Demo Quest as a 64-bit game (x64): compiled by Visual C++ 2017's 64-bit compiler and linked by
 its linker at x64's usual 0x140000000, again without relocations: `build.py 14.16-x64` -> build/14.16-x64/demoquest.exe.
