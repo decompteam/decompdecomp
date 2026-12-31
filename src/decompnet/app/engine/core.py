@@ -17,21 +17,18 @@ from ...rom import split
 from ...rom.symbols import Symbol, SymbolTable
 from .common import _ADDRESS
 
-# Settings parsed, by their text: GTA San Andreas's are 193 KB, and one request read them 4 to 12 times (a range
-# check after a match, 462 times). A few versions are kept: each change of a project's settings is a new text.
-SETTINGS_KEPT = 8
-_settings: dict[str, dict] = {}
-_settings_lock = threading.Lock()
-
 
 class Core(Network):
     def __init__(self, db_path: str | Path, workspace: Path, claim_ttl: int = 30 * 60):
         super().__init__(db_path, claim_ttl=claim_ttl)
         self.workspace = Path(workspace)
         self._syms: dict[int, SymbolTable] = {}
-        self._sym_override: dict[int, SymbolTable] = {}
         self._roms: dict[int, tuple[bytes, list[split.Segment]]] = {}
         self._xrefs: dict[int, dict] = {}
+        self._scan_cache: dict[int, dict] = {}  # project id -> {key: (content token, classes _Scan)}; survives edits
+        self._facts_cache: dict[int, dict] = {}  # project id -> {key: (content token, structs Facts)}; survives splits
+        self._layout_gen: dict[int, int] = {}  # project id -> layout generation; guards unlocked cache write-back
+        self._layout_lock = threading.Lock()  # guards check-and-swap of recovery caches against concurrent edits
         self._draft_locks: dict[int, threading.Lock] = {}  # function id -> held while its machine draft is made
         self._headers: dict[tuple, object] = {}  # (project id, header version, for m2c) -> its declarations
         self._asm_names: dict[int, dict] = {}  # project id -> {function id: (size, the names its assembly mentions)}
@@ -66,6 +63,50 @@ class Core(Network):
         from ..progress import Progress
         self.progress = Progress(self)
 
+    def _corpus(self, pid: int) -> list[tuple[tuple[int, int | None, int], int, bytes, list, bytes]]:
+        """(cache key, vram, code, relocs, content token) for every function with target bytes, in canonical
+        `(vram, id)` order.
+
+        Ordering by `(vram, id)` matches `structs.recover`'s address sort (with row id breaking ties between overlays
+        at the same vram), so incremental recovery after a split never depends on insertion order. The cache key
+        includes rom_offset and row id so overlays sharing a vram never collide in the per-function caches. The
+        content token hashes target bytes and relocations so classes/structs extraction is reused for every function
+        whose bytes did not change."""
+        out = []
+        for r in self.store.all(
+            "SELECT id, vram, rom_offset, target, relocs FROM functions "
+            "WHERE project_id=? AND target IS NOT NULL ORDER BY vram, id", pid
+        ):
+            relocs_text = r["relocs"] or "[]"
+            token = hashlib.blake2b(r["target"] + b"\x1e" + relocs_text.encode(), digest_size=16).digest()
+            out.append(((r["vram"], r["rom_offset"], r["id"]), r["vram"], r["target"], json.loads(relocs_text), token))
+        return out
+
+    def _invalidate_facts(self, pid: int, *, drop_xrefs: bool = True) -> None:
+        """Drop memoized structs and per-function struct facts for `pid` and bump its layout generation under
+        `_layout_lock`, so in-flight extractions computed against old boundaries or symbols cannot write back stale
+        entries. Drops `_xrefs` (and `classes`) too unless `drop_xrefs=False` (a rename that only moves a data
+        boundary leaves function cross-references and classes intact)."""
+        with self._layout_lock:
+            if drop_xrefs:
+                self._xrefs.pop(pid, None)
+            elif (x := self._xrefs.get(pid)) is not None:
+                x.pop("structs", None)
+            self._facts_cache.pop(pid, None)
+            self._layout_gen[pid] = self._layout_gen.get(pid, 0) + 1
+
+    def remove_project(self, slug: str) -> int:
+        """Delete a project and drop its in-memory caches so deleted projects don't leak or poison reused IDs."""
+        pid = super()._project(slug)["id"]
+        removed = super().remove_project(slug)
+        with self._layout_lock:
+            for cache in (self._roms, self._syms, self._xrefs, self._asm_names,
+                          self._ops, self._warmed, self._cmaps, self._scan_cache, self._facts_cache,
+                          self._layout_gen):
+                cache.pop(pid, None)
+        self._headers = {key: value for key, value in self._headers.items() if key[0] != pid}
+        return removed
+
     def _project(self, slug: str | None, *, sync: bool = True):
         row = super()._project(slug)
         if (not sync and hasattr(self, "progress") and row["slug"] in self.progress.failed
@@ -76,21 +117,6 @@ class Core(Network):
             self.progress.sync(row["slug"], background=True)  # (a look at it, not use: Progress.hot)
             row = super()._project(row["slug"])
         return row
-
-    @staticmethod
-    def cfg(proj) -> dict:
-        """A project's settings. Shared by everyone who reads the same version of them: read it, never change it
-        (_update_cfg changes settings; code that edits a copy parses its own, json.loads(proj["config"]))."""
-        text = proj["config"]
-        with _settings_lock:
-            parsed = _settings.get(text)
-        if parsed is None:
-            parsed = json.loads(text)
-            with _settings_lock:
-                if len(_settings) >= SETTINGS_KEPT:
-                    _settings.pop(next(iter(_settings)))  # the oldest version
-                _settings[text] = parsed
-        return parsed
 
     def find_moved_projects(self) -> list[str]:
         """Projects whose folder isn't where it was, found again in this workspace by their name: a whole Decomp
@@ -189,8 +215,6 @@ class Core(Network):
                                "the shared context: use read_file, search_code and edit_file")
 
     def symbols(self, project_id: int) -> SymbolTable:
-        if project_id in self._sym_override:
-            return self._sym_override[project_id]
         if project_id not in self._syms:
             rows = self.store.all("SELECT name, address, size, kind FROM symbols WHERE project_id=? "
                                   "ORDER BY address, rowid", project_id)

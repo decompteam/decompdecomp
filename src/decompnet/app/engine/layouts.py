@@ -99,20 +99,49 @@ def where_read() -> str:
 class LayoutMixin:
     def structs(self, proj) -> structs.Structs | None:
         """The types found in a game's code (structs.py), kept with the cross-references like the classes (renames
-        keep addresses; splits and cuts drop both). About 2 s on GTA San Andreas, once. None: no reader for its
-        processor."""
+        keep them unless a rename moves a data boundary; splits and cuts drop xrefs while keeping per-function facts
+        for unchanged functions). About 2 s on a large PS2 game on first build. None: no reader for its processor."""
         if not self.is_rom(proj) or arch.STRUCTS not in self.console(proj).features:
             return None
         x = self.xrefs(proj)
-        if "structs" not in x:
-            rows = self.store.all("SELECT vram, target, relocs FROM functions WHERE project_id=? AND target IS NOT NULL",
-                                  proj["id"])
-            syms = self.symbols(proj["id"])
-            read = functools.partial(arch.get(self.console(proj).arch).field_accesses,
-                                     big_endian=bool(self.cfg(proj).get("big_endian", True)))
-            x["structs"] = structs.recover(((r["vram"], r["target"], json.loads(r["relocs"])) for r in rows), read,
-                                           lambda a: a - syms.name_at(a)[1])
-        return x["structs"]
+        if (found := x.get("structs")) is not None:
+            return found
+        pid = proj["id"]
+        with self._layout_lock:  # before syms and corpus: a rename/reimport/remove after this blocks write-back
+            gen = self._layout_gen.get(pid, 0)
+            cache = self._facts_cache.setdefault(pid, {})
+        syms = self.symbols(pid)
+        read = functools.partial(arch.get(self.console(proj).arch).field_accesses,
+                                 big_endian=bool(self.cfg(proj).get("big_endian", True)))
+        facts = self._facts(pid, self._corpus(pid), read, lambda a: a - syms.name_at(a)[1], gen=gen, cache=cache)
+        found = structs.recover_from(facts)
+        with self._layout_lock:
+            if self._layout_gen.get(pid, 0) == gen and self._xrefs.get(pid) is x:
+                x["structs"] = found
+        return found
+
+    def _facts(self, pid: int, corpus: list, read_facts, datum, gen: int, cache: dict) -> dict[int, structs.Facts]:
+        """Each function's structs.Facts, keyed by vram in canonical `(vram, id)` order for recover_from; the
+        per-function cache is keyed by each corpus entry's unique key so overlays sharing a vram never collide, and
+        reused for every function whose content token is unchanged. extract() still sees the whole corpus (data_start
+        needs every function's extent); `only` just limits which functions are re-read. Pure splits/cuts preserve
+        byte coverage, so unchanged functions' facts stay valid; adding/extending functions or a rename that moves a
+        `name_at()` data boundary drops this cache."""
+        changed = {key for key, _vram, _code, _relocs, token in corpus
+                   if (hit := cache.get(key)) is None or hit[0] != token}
+        fresh = (structs.extract({key: (vram, code, relocs) for key, vram, code, relocs, _ in corpus},
+                                 read_facts, datum, only=changed)
+                 if changed else {})
+        out: dict[int, structs.Facts] = {}
+        kept: dict = {}
+        for key, vram, _code, _relocs, token in corpus:
+            facts = fresh[key] if key in fresh else cache[key][1]
+            out[vram] = facts
+            kept[key] = (token, facts)
+        with self._layout_lock:  # store only if no edit dropped/replaced the cache or bumped the generation
+            if self._facts_cache.get(pid) is cache and self._layout_gen.get(pid, 0) == gen:
+                self._facts_cache[pid] = kept
+        return out
 
     def _struct_key(self, fn, argument: str, syms) -> tuple[tuple, list[int], str]:
         """(structs key, pointer fields to follow, what to call it) for what an agent asks about: arg0..arg3, return,

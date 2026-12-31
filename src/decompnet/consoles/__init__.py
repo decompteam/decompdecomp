@@ -670,8 +670,7 @@ class Console:
     def installable_compilers(self) -> list[str]:
         """Its compilers the app installs itself, one toolchain each, that can run here (ROM mode's: "install them
         all" lets the import's compiler test try every one). A project console's come in its pack (`packs`)."""
-        reg = toolchains.registry()
-        return [c.id for c in self.compilers if c.id in reg and reg[c.id].supported]
+        return [c.id for c in self.compilers if (tc := toolchains._entry(c.id)) is not None and tc.supported]
 
     def project_facts(self) -> dict:
         """What a project's page and its line in the project list say about its console."""

@@ -269,8 +269,8 @@ class BriefMixin:
 
     def xrefs(self, proj) -> dict:
         """calls / called_by / uses / used_by, all keyed by address."""
-        if proj["id"] in self._xrefs:
-            return self._xrefs[proj["id"]]
+        if (x := self._xrefs.get(proj["id"])) is not None:
+            return x
         funcs = self.store.all("SELECT name, vram, size, relocs FROM functions WHERE project_id=?", proj["id"])
         starts = {f["vram"] for f in funcs}
         calls, called_by, uses, used_by = {}, {}, {}, {}
@@ -289,16 +289,41 @@ class BriefMixin:
 
     def classes(self, proj) -> classes.Classes | None:
         """The C++ classes found in a MIPS game's code (classes.py), kept with the cross-references (renames keep
-        addresses; splits and cuts drop both). None: not MIPS code."""
+        addresses; splits and cuts drop both, reusing per-function scans for unchanged functions). None: not MIPS
+        code."""
         if not self.is_rom(proj) or arch.CLASSES not in self.console(proj).features:
             return None
         x = self.xrefs(proj)
-        if "classes" not in x:
-            rows = self.store.all("SELECT vram, target, relocs FROM functions WHERE project_id=? AND target IS NOT NULL",
-                                  proj["id"])
-            x["classes"] = classes.recover(((r["vram"], r["target"], json.loads(r["relocs"])) for r in rows),
-                                           self.reader(proj), bool(self.cfg(proj).get("big_endian", True)))
-        return x["classes"]
+        if (found := x.get("classes")) is not None:
+            return found
+        pid = proj["id"]
+        with self._layout_lock:
+            gen = self._layout_gen.get(pid, 0)
+            cache = self._scan_cache.setdefault(pid, {})
+        big_endian = bool(self.cfg(proj).get("big_endian", True))
+        scans = self._scans(pid, self._corpus(pid), big_endian, gen=gen, cache=cache)
+        found = classes.from_scans(scans, self.reader(proj), big_endian)
+        classes.add_fields(found, scans)
+        with self._layout_lock:
+            if self._layout_gen.get(pid, 0) == gen and self._xrefs.get(pid) is x:
+                x["classes"] = found
+        return found
+
+    def _scans(self, pid: int, corpus: list, big_endian: bool, gen: int, cache: dict) -> dict[int, classes._Scan]:
+        """Each function's classes.scan, keyed by vram for from_scans/add_fields; the per-function cache is keyed by
+        each corpus entry's unique key so overlays sharing a vram never collide, and reused for every function whose
+        content token is unchanged (scan reads only its own code and relocations, never other functions)."""
+        out: dict[int, classes._Scan] = {}
+        kept: dict = {}
+        for key, vram, code, relocs, token in corpus:
+            hit = cache.get(key)
+            scan = hit[1] if (hit is not None and hit[0] == token) else classes.scan(code, relocs, big_endian)
+            out[vram] = scan
+            kept[key] = (token, scan)
+        with self._layout_lock:  # store only if no invalidation dropped/replaced the cache or bumped gen
+            if self._scan_cache.get(pid) is cache and self._layout_gen.get(pid, 0) == gen:
+                self._scan_cache[pid] = kept
+        return out
 
     def get_class(self, project: str | None, what: str = "") -> str:
         if (fork := self.fork_slug(project)):
@@ -352,14 +377,14 @@ class BriefMixin:
         cplusplus, so a `Class::method` draft from any other compiler can never compile. A project can name a compiler
         this copy doesn't know (#118): that one doesn't build C++ here, and the draft stays C."""
         tid = compiler_for(self.cfg(proj), vram)["toolchain"]
-        if tid not in toolchains.registry():
+        tc = toolchains._entry(tid)
+        if tc is None:
             # A copy of the user's own compiler runs as the pack it copies (project.compiler_config): ask that pack.
             own = kits.own_compiler(tid)
-            tid = own.like if own is not None and own.like else tid
-        try:
-            return toolchains.get(tid).cplusplus
-        except toolchains.ToolchainError:
-            return False
+            if own is None or not own.like:
+                return False
+            tc = toolchains._entry(own.like)
+        return bool(tc and tc.cplusplus)
 
     def _draft_shown(self, fn, proj) -> str:
         """The machine draft as the brief shows it: m2c writes C, `func(void *arg0, ...)`; where the class recovery

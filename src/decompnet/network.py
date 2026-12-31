@@ -13,6 +13,7 @@ import json
 import math
 import re
 import secrets
+import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -468,6 +469,14 @@ def minutes_left(until: float, now: float | None = None) -> int:
     return math.ceil(max(0.0, until - now) / SECONDS_PER_MINUTE)
 
 
+# Settings parsed, by their text: a large PS2 game's settings can be 200 KB to 2 MB, read 4 to 12 times in one
+# request (a range check after a match, 462 times) and on every compile, claim and brief. A few versions are kept;
+# each change of a project's settings is a new text, so the cache turns over on its own with nothing to invalidate.
+SETTINGS_KEPT = 8
+_settings: dict[str, dict] = {}
+_settings_lock = threading.Lock()
+
+
 class Network:
     def __init__(self, db_path: str | Path, claim_ttl: int = CLAIM_TTL):
         self.store = Store(db_path)
@@ -478,6 +487,22 @@ class Network:
         self._seen: dict[int, float] = {}  # agent id -> its last call (last_seen)
         self._generation: dict[int, int] = {}  # project id -> changes compiles depend on (bump_generation)
         self._compiled: OrderedDict[str, dict] = OrderedDict()  # compile_key -> result, for repeat_of
+
+    @staticmethod
+    def cfg(proj) -> dict:
+        """A project's settings, parsed once per text and shared by everyone who reads that version: read it, never
+        change it (_update_cfg changes settings; code that edits a copy parses its own, json.loads(proj["config"]))."""
+        text = proj["config"]
+        with _settings_lock:
+            parsed = _settings.get(text)
+        if parsed is None:
+            parsed = json.loads(text)
+            with _settings_lock:
+                if text not in _settings and len(_settings) >= SETTINGS_KEPT:
+                    _settings.pop(next(iter(_settings)))  # the oldest version
+                _settings.setdefault(text, parsed)
+                parsed = _settings[text]
+        return parsed
 
     # ------------------------------------------------------------------ agents
 
@@ -660,7 +685,7 @@ class Network:
 
     def _compile(self, proj, header: str, source: str, fn=None):
         """Compiled with the project's compiler, or for `fn` the one its address range is built with."""
-        cfg = json.loads(proj["config"])
+        cfg = self.cfg(proj)
         if fn is not None and cfg.get("compiler_ranges"):
             cfg = {**cfg, "compiler": compiler_for(cfg, fn["vram"])}
         return compile_source(compiler_config(Path(proj["root"]), cfg), header, source)
@@ -806,7 +831,7 @@ class Network:
         proj = self._project(project) if (project or not function) else None
         owner_order = ""
         if not function:  # the owner's order wins over the agent's, but a function asked for by name still comes
-            order = json.loads(proj["config"]).get("claim_order") or ""
+            order = self.cfg(proj).get("claim_order") or ""
             if order in CLAIM_ORDERS:
                 owner_order = order
                 strategy = order
@@ -1141,7 +1166,7 @@ class Network:
         lines = [f"## {header}: {proj['slug']}/{fn['name']}",
                  f"size {fn['size']} bytes, {fn['n_insns']} instructions, arch {proj['arch']}, "
                  f"context.h v{ctx['version']} ({len(ctx['header'].splitlines())} lines)"]
-        cfg = json.loads(proj["config"])
+        cfg = self.cfg(proj)
         own = compiler_for(cfg, fn["vram"])
         if own is not cfg.get("compiler"):  # a range built by another compiler than the rest of the game
             lines.append(f"compiled with {own['toolchain']} {' '.join(own['flags'])}: this address range's compiler, "
@@ -1552,9 +1577,10 @@ class Network:
                 if self._effective_unit(f, units) == unit]
 
     def regression_test(self, proj, header: str | None, sources: dict[int, str] | None = None,
-                        only: list | None = None, header_for=None) -> list[tuple[str, str]]:
+                        only: list | None = None, header_for=None, symbols=None) -> list[tuple[str, str]]:
         """Every matched function (or `only`) built again with a changed header or sources: (name, why) of each
-        that no longer matches, so a header edit that breaks matches is refused."""
+        that no longer matches, so a header edit that breaks matches is refused. `symbols`, when given (ROM renames),
+        passes the trial symbol table straight to this check's judge calls so other threads never observe it."""
         matched = only if only is not None else self.store.all(
             "SELECT * FROM functions WHERE project_id=? AND status='matched'", proj["id"])
 
@@ -1563,9 +1589,11 @@ class Network:
                                 (sources or {}).get(fn["id"], fn["matched_source"]), fn)
             if not res.ok:
                 return fn["name"], "no longer compiles: " + res.log.strip().splitlines()[0][:200] if res.log.strip() else "compile failed"
-            cand, verdict, _ = self._evaluate(fn, proj, res.obj)
+            cand, verdict, _ = (self._evaluate(fn, proj, res.obj, symbols) if symbols is not None
+                                else self._evaluate(fn, proj, res.obj))
             if verdict is None and cand is not None:
-                want = self._target_obj(fn, proj).fingerprint()
+                want = (self._target_obj(fn, proj, symbols) if symbols is not None
+                        else self._target_obj(fn, proj)).fingerprint()
                 verdict = cand.fingerprint() == want
             if cand is None or not verdict:
                 return fn["name"], "compiles but no longer matches"

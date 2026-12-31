@@ -226,6 +226,7 @@ class RoomMixin:
             self._mirror_data_names(pid, symbols, by_vram, free_name, moved)
         finally:
             self._rename_in_code(pid, moves)
+            self._invalidate_facts(pid)
 
     def _mirror_layout(self, proj, console, functions, symbols, local, by_vram, rename, free_name, log) -> None:
         pid = proj["id"]
@@ -381,6 +382,7 @@ class RoomMixin:
                         console.function_asm(new), row["id"]))
             db.execute("UPDATE symbols SET size=? WHERE project_id=? AND name=?", (new.size, pid, row["name"]))
         self._ops.pop(pid, None)
+        self._invalidate_facts(pid)  # extending code over previously non-code bytes moves data_start
         local[row["id"]] = longer = self.store.one("SELECT * FROM functions WHERE id=?", row["id"])
         by_vram[start] = [longer if r["id"] == row["id"] else r for r in by_vram[start]]
         return True
