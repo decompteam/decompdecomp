@@ -240,7 +240,7 @@ def register(app: App) -> None:
         title = str(data.get("title") or "").strip() or source_title(source, "Saved project")
         meta = clean_meta(title, str(data.get("platform_short") or ""))
         return JSONResponse({"job": jobs.start("restore", lambda log: saves.restore(net, source, game, log=log),
-                                               meta=meta)})
+                                               meta=meta, undo=app.undo_import)})
 
     @mcp.custom_route("/api/pick", methods=["POST"])
     async def api_pick(request: Request) -> Response:
@@ -357,7 +357,7 @@ def register(app: App) -> None:
             settings.save()
             autopilot(slug)
             return {"slug": slug}
-        return JSONResponse({"job": jobs.start("import", work, meta=meta)})
+        return JSONResponse({"job": jobs.start("import", work, meta=meta, undo=app.undo_import)})
 
     COLUMN_KEYS = ("vram", "cc", "ccx")
     GZIP_FROM_BYTES = 4096  # smaller answers aren't worth compressing

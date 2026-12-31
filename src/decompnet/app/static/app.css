@@ -3,8 +3,8 @@
 @font-face { font-family: "IBM Plex Mono"; src: url("/assets/fonts/IBMPlexMono-600.woff2") format("woff2"); font-weight: 500 600; font-display: swap; }
 
 /* ------------------------------------------------------------------ tokens
-   The app speaks the brand's "Marked listing" system (site/design/DESIGN.md): every value below comes from
-   tokens.css, compiled from site/tokens, which carries light and dark (and the app's own [data-theme] switch).
+   The app speaks the brand's "Marked listing" system: every value below comes from
+   tokens.css, which carries light and dark (and the app's own [data-theme] switch).
    The highlighter (--hl) marks what an agent is working on, as on the website; green is only "matched". */
 /* the browser draws its own scrollbars, checkboxes and inputs light or dark by this; the theme button reads it too */
 :root { color-scheme: light; }
@@ -811,7 +811,7 @@ body:has(.drawer:not([hidden])) .toasts { right: auto; left: 18px; justify-items
 
 .nav-proj.broken .np-meta, .err-text { color: var(--miss); }
 
-/* ================================================================== "Marked listing" (the brand system, site/design)
+/* ================================================================== "Marked listing" (the brand system)
    A printed listing on paper: expanded Archivo for what you read first, Plex Mono for addresses and code, rules
    instead of boxes where the content is a row of facts, and one highlighter for "this is being worked on". */
 body { font-family: var(--sans); font-size: 15px; }

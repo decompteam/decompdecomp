@@ -1155,19 +1155,25 @@ $("dialogBody").addEventListener("click", async (e) => {
 
 /* ------------------------------------------------------------------ showcase (decompdecomp.xyz) */
 let showcaseInfo = null, showcaseSlugLoaded = "";
+// Unsaved input in the panel: every redraw of Settings loads it again, which emptied a token just pasted (#496).
+let showcaseEdited = false;
+for (const id of ["showcaseSlug", "showcaseToken", "showcaseAutoPublish", "showcaseIncludeModels"]) {
+  if ($(id)) $(id).oninput = () => { showcaseEdited = true; };
+}
 const _safeShowcaseHref = (url) => (typeof url === "string" && /^https:\/\//i.test(url) ? url : "");
 
 function renderShowcasePanel(info) {
   if (!$("showcasePanel") || !info) return;
   showcaseInfo = info;
+  showcaseEdited = false;
   const enabled = info.enabled !== false;
   if ($("showcaseDisabledNote")) $("showcaseDisabledNote").hidden = enabled;
   const submit = $("showcaseSubmitBtn");
   if (submit) submit.href = _safeShowcaseHref(info.submit_url) || "https://decompdecomp.xyz/projects#submit";
   if ($("showcaseState")) {
     $("showcaseState").textContent = !enabled ? "disabled"
-      : info.last_published_at ? "synced"
-      : info.showcase_configured ? "configured"
+      : info.last_error ? "not updated"
+      : info.showcase_configured ? (info.last_published_at ? "synced" : "configured")
       : "optional";
   }
   if ($("showcaseSlug")) $("showcaseSlug").value = info.showcase_slug || "";
@@ -1184,6 +1190,7 @@ function renderShowcasePanel(info) {
   if ($("showcaseSyncDetails") && info.showcase_configured) $("showcaseSyncDetails").open = true;
   if ($("showcaseStatus")) {
     const parts = [];
+    if (info.last_error) parts.push(`<span class="bad">The last update failed: ${esc(info.last_error)}</span>`);
     if (info.last_published_at) parts.push(`<span>Last published ${esc(info.last_published_at)}</span>`);
     else if (info.showcase_configured) parts.push(`<span>Ready to publish progress.</span>`);
     if (info.card_markdown) parts.push(`<span>Saved README.md embeds your showcase progress card.</span>`);
@@ -1198,12 +1205,14 @@ async function loadShowcaseInfo() {
   const slug = S.slug;
   if (showcaseSlugLoaded !== slug) {
     showcaseSlugLoaded = slug;
+    showcaseEdited = false;
+    for (const id of ["showcaseSlug", "showcaseToken"]) if ($(id)) $(id).value = "";  // the other project's
     if ($("showcaseLog")) { $("showcaseLog").textContent = ""; $("showcaseLog").hidden = true; }
     if ($("showcaseStatus")) $("showcaseStatus").innerHTML = "";
   }
   try {
     const info = await api(`/api/showcase/info?slug=${encodeURIComponent(slug)}`);
-    if (slug !== S.slug) return;
+    if (slug !== S.slug || showcaseEdited) return;
     renderShowcasePanel(info);
   } catch (e) {
     if (slug === S.slug && $("showcaseStatus")) $("showcaseStatus").textContent = e.message || "";

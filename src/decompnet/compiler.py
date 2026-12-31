@@ -49,6 +49,13 @@ def cancellable(check):
     finally:
         _CANCEL_CHECK.reset(token)
 
+
+def cancel_check():
+    """What raises once the job this thread works for is cancelled (`cancellable`), or None: for the other tools a
+    job waits on, Ghidra and git."""
+    return _CANCEL_CHECK.get()
+
+
 _COMMENTS_AND_STRINGS = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', re.S)
 _FORBIDDEN = [
     (re.compile(r"\b(__)?asm(__)?\b"), "inline assembly is not allowed: matches must come from C"),

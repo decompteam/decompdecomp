@@ -194,20 +194,9 @@ def _align_splat_boundaries(config: dict, spans: list[tuple[int, int]], image_si
             if sub_start is None or sub_type is None:
                 new_subs.append(sub)
                 continue
-            if sub_type in _CODE_SUBSEGMENTS:
-                if prev_is_code:
-                    new_start = _past_spans(sub_start, starts, max_ends, strict=True)
-                    if new_start > sub_start:
-                        limit = next((s for s in (_entry_start(x) for x in subs[i + 1:]) if s is not None), seg_end)
-                        sub_changed = True
-                        if limit is not None and new_start >= limit:
-                            continue
-                        sub = _with_start(sub, new_start)
-                new_subs.append(sub)
-                prev_is_code = True
-                continue
+            is_code = sub_type in _CODE_SUBSEGMENTS
             if prev_is_code:
-                new_start = _past_spans(sub_start, starts, max_ends, strict=False)
+                new_start = _past_spans(sub_start, starts, max_ends, strict=is_code)
                 if new_start > sub_start:
                     limit = next((s for s in (_entry_start(x) for x in subs[i + 1:]) if s is not None), seg_end)
                     sub_changed = True
@@ -215,7 +204,7 @@ def _align_splat_boundaries(config: dict, spans: list[tuple[int, int]], image_si
                         continue
                     sub = _with_start(sub, new_start)
             new_subs.append(sub)
-            prev_is_code = False
+            prev_is_code = is_code
         if sub_changed:
             seg["subsegments"] = new_subs
             changed = True
@@ -225,25 +214,79 @@ def _align_splat_boundaries(config: dict, spans: list[tuple[int, int]], image_si
     return changed
 
 
-def _symbol_lines(net, proj) -> list[str]:
+def _memory_end(segment: dict, image_size: int) -> int:
+    """Where a code segment ends in the game's memory, with its .bss, which has no bytes in the image."""
+    return segment["vram"] + (segment["end"] or image_size) - segment["start"] + int(segment.get("bss_size") or 0)
+
+
+def _separate_overlays(config: dict, image: bytes) -> list[dict]:
+    """The code segments of a game whose overlays load at one address, [] for any other game. splat keeps one symbol
+    per address unless a segment's `exclusive_ram_id` says which ones it is never in memory with: without it, an
+    overlay's functions were written with the names and sizes of the overlay after it. The program (the first
+    segment) goes without: spimdisasm takes the first 4 KiB of the image for a segment without one. All others have
+    one, since splat stops when it finds an overlay between two segments without. Modifies `config` in place."""
+    code = [s for s in _segments(config) if s.get("type") == "code" and "vram" in s]
+    # (the zeros after an overlay in the image are padding: no address is shared by them)
+    size = {s["start"]: len(image[s["start"]:s["end"]].rstrip(b"\0")) for s in code}
+    groups, shared, high = {}, False, -1
+    for s in sorted(code, key=lambda s: s["vram"]):
+        shared = shared or s["vram"] < high
+        if s["vram"] >= high:
+            group = f"ram_{s['vram']:08X}"
+        groups[s["start"]] = group
+        high = max(high, s["vram"] + size[s["start"]])
+    if not shared:
+        return []
+
+    program = code[0]
+    over = [s["name"] for s in code[1:] if s["vram"] < _memory_end(program, len(image))
+            and program["vram"] < _memory_end(s, len(image))]
+    if over:
+        raise ExportError(f"the overlays share addresses, and {', '.join(over[:4])} load{'s' if len(over) == 1 else ''} "
+                          "into the program's own memory, which splat can't keep apart: this game can't be exported yet. "
+                          "Your matched functions stay in the project; save it to keep their C as plain files.")
+    for s in config["segments"]:
+        if isinstance(s, dict) and s.get("type") == "code" and s.get("start") in groups and s["start"] != program["start"]:
+            s["exclusive_ram_id"] = groups[s["start"]]
+    return code
+
+
+def _symbol_lines(net, proj, overlays: list[dict]) -> list[str]:
     """symbol_addrs.txt entries for every function and every named symbol, so splat writes the project's names. A
     function's size too: spimdisasm ends a function with a switch at its first return, and the import put the cases
     back (split.merge_switch_cases: a PSP game's GCC and EE-GCC 3.2 load jump tables that way), so splat must too.
     Named symbols strictly inside a function (e.g. a renamed delay-slot data symbol from before #420) are omitted so
-    splat doesn't emit an inner `alabel` that would hide them from `game.ld` when the function exports as C."""
+    splat doesn't emit an inner `alabel` that would hide them from `game.ld` when the function exports as C.
+    With `overlays` (_separate_overlays) each entry says its segment: one address is a function in one overlay and
+    data in another."""
     syms = net.symbols(proj["id"])
-    rows = net.store.all("SELECT name, vram, size FROM functions WHERE project_id=?", proj["id"])
-    funcs = {r["vram"]: r for r in rows}
-    vram_starts, vram_max_ends = _span_index([(r["vram"], r["vram"] + r["size"]) for r in rows
-                                              if r["vram"] is not None and r["size"]])
+    rows = net.store.all("SELECT name, vram, rom_offset, size FROM functions WHERE project_id=?", proj["id"])
+    seg_starts = [o["start"] for o in overlays]
+
+    def segment_of(row) -> str | None:
+        at = bisect_right(seg_starts, row["rom_offset"]) - 1 if overlays and row["rom_offset"] is not None else -1
+        return overlays[at]["name"] if at >= 0 else None
+
+    funcs = {(r["vram"], segment_of(r)): r for r in rows}
+    in_segment: dict[str | None, list[tuple[int, int]]] = {}
+    for (vram, seg), r in funcs.items():
+        if vram is not None and r["size"]:
+            in_segment.setdefault(seg, []).append((vram, vram + r["size"]))
+    spans = {seg: _span_index(found) for seg, found in in_segment.items()}
+    names = {r["name"] for r in rows}
     lines = []
-    for vram, r in sorted(funcs.items()):
-        lines.append(f"{r['name']} = 0x{vram:08X}; // type:func size:0x{r['size']:X}")
+    for (vram, seg), r in sorted(funcs.items(), key=lambda kv: (kv[0][0], kv[1]["rom_offset"] or 0)):
+        lines.append(f"{r['name']} = 0x{vram:08X}; // type:func size:0x{r['size']:X}" + (f" segment:{seg}" if seg else ""))
     for s in sorted(syms.by_name.values(), key=lambda s: s.address):
-        if (s.address in funcs or AUTO_NAME.match(s.name)
-                or _past_spans(s.address, vram_starts, vram_max_ends, strict=True) > s.address):
+        if s.name in names or AUTO_NAME.match(s.name):
             continue
-        lines.append(f"{s.name} = 0x{s.address:08X};")
+        covering = [o["name"] for o in overlays
+                    if o["vram"] <= s.address and (o["end"] is None or s.address < _memory_end(o, 0))]
+        places = [seg for seg in covering or [None] if (s.address, seg) not in funcs
+                  and _past_spans(s.address, *spans.get(seg, ([], [])), strict=True) == s.address]
+        for seg in places:  # the project keeps one name per address, so it's the name of each overlay's data there
+            note = f" // segment:{seg}" + (" allow_duplicated:true" if len(places) > 1 else "") if seg else ""
+            lines.append(f"{s.name} = 0x{s.address:08X};{note}")
     return lines
 
 
@@ -297,14 +340,16 @@ def export_rom(net, slug: str, out: Path, console, log=print) -> dict:
         if r["rom_offset"] is not None and r["size"]
     ]
     splat_cfg = yaml.safe_load((out / "splat.yaml").read_text(encoding="utf-8"))
-    if isinstance(splat_cfg, dict) and _align_splat_boundaries(splat_cfg, rom_spans, image_size=len(image)):
+    aligned = _align_splat_boundaries(splat_cfg, rom_spans, image_size=len(image))
+    overlays = _separate_overlays(splat_cfg, image)
+    if aligned or overlays:
         (out / "splat.yaml").write_text(yaml.safe_dump(splat_cfg, sort_keys=False, default_flow_style=None),
                                         encoding="utf-8")
     shutil.copyfile(work / image_name, out / image_name)
     for extra in ("reloc_addrs.txt",):
         if (work / extra).exists():
             shutil.copyfile(work / extra, out / extra)
-    (out / "symbol_addrs.txt").write_text("\n".join(_symbol_lines(net, proj)) + "\n", encoding="utf-8")
+    (out / "symbol_addrs.txt").write_text("\n".join(_symbol_lines(net, proj, overlays)) + "\n", encoding="utf-8")
     res = subprocess.run([console_python(), "-m", "splat", "split", "splat.yaml"], cwd=out, capture_output=True,
                          text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
     if res.returncode != 0:
@@ -315,7 +360,8 @@ def export_rom(net, slug: str, out: Path, console, log=print) -> dict:
         ld.rename(out / f"splat-{ld.name}")
 
     # 2. which function is where, and which are matched
-    rows = {r["vram"]: r for r in net.store.all("SELECT * FROM functions WHERE project_id=?", proj["id"])}
+    # (by its place in the image: overlays have different functions at one address)
+    rows = {r["rom_offset"]: r for r in net.store.all("SELECT * FROM functions WHERE project_id=?", proj["id"])}
     units = net._unit_contexts(proj["id"])
     header = net._context(proj["id"])["header"]
     (out / "include").mkdir(exist_ok=True)
@@ -338,7 +384,7 @@ def export_rom(net, slug: str, out: Path, console, log=print) -> dict:
     syms = net.symbols(proj["id"])
     objects, private, as_fallback, exported_sources = [], [], [], {}
     for f in functions:
-        row = rows.get(f["vram"])
+        row = rows.get(f["rom"])
         f["obj_asm"] = f"build/{Path(f['asm']).with_suffix('.o').as_posix()}"
         if row is None or row["status"] != "matched" or not row["matched_source"]:
             f["kind"] = "asm"
@@ -386,7 +432,7 @@ def export_rom(net, slug: str, out: Path, console, log=print) -> dict:
         include = "common.h" if not unit else f"common_{unit}.h"
         prelude = toolchains.get(compiler_for(cfg, row["vram"])["toolchain"]).prelude
         src.write_text(exported_source(prelude, include, source), encoding="utf-8")
-        exported_sources[f["vram"]] = source
+        exported_sources[f["rom"]] = source
         f["kind"] = "c"
         f["src"] = src.relative_to(out).as_posix()
         f["obj"] = f"build/src/{f['seg']}/{f['name']}.o"
@@ -454,7 +500,7 @@ def export_rom(net, slug: str, out: Path, console, log=print) -> dict:
     # from the name (SymbolTable.resolve), and so does the link
     for f in functions:
         if f["kind"] == "c":
-            for word in set(re.findall(r"\b[A-Za-z]\w*_[0-9A-Fa-f]{1,8}\b", exported_sources[f["vram"]])):
+            for word in set(re.findall(r"\b[A-Za-z]\w*_[0-9A-Fa-f]{1,8}\b", exported_sources[f["rom"]])):
                 if (m := AUTO_NAME.match(word)) and word not in defined:
                     absolute.setdefault(word, int(m.group(1), 16))
     fn_json = []
@@ -484,7 +530,9 @@ def export_rom(net, slug: str, out: Path, console, log=print) -> dict:
         "compiler_ranges": cfg.get("compiler_ranges") or [], "gp": cfg.get("gp") or 0,
         "big_endian": console.big_endian, "asm_preamble": console.asm_preamble,
         "as_flags": [*console.as_flags, "-G0", "-no-pad-sections", "-I", "include"],
-        "ld_flags": ["-EB" if console.big_endian else "-EL", "--no-check-sections"],
+        "ld_flags": ["-EB" if console.big_endian else "-EL", "--no-check-sections",
+                     # two overlays' data at one address has one automatic name (D_80040000): the same value twice
+                     *(["--allow-multiple-definition"] if overlays else [])],
         "assembly": objects, "segments": layout, "functions": fn_json,
         "symbols": {k: v for k, v in sorted(absolute.items(), key=lambda kv: kv[1])},
     }

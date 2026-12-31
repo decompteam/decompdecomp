@@ -7,18 +7,20 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import shutil
 import subprocess
 import threading
 import time
 import urllib.error
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
 
 from decompnet import __version__
-from decompnet.app import engine, save_readme, saves, server, site_config, window
+from decompnet.app import agents, engine, save_readme, saves, server, site_config, window
 from decompnet.network import NetworkError
 
 
@@ -85,12 +87,13 @@ def _seed_fork_project(tmp_path: Path, slug: str = "sample-fork", **cfg_extra) -
     root = tmp_path / "workspace" / slug
     root.mkdir(parents=True, exist_ok=True)
     (root / "objdiff.json").write_text('{"units": []}', encoding="utf-8")
+    (root / ".decomp.wtf.json").write_text('{"rebuild": {"identical": true}}', encoding="utf-8")
     cfg = {
         "kind": "fork",
         "platform": "nds",
         "ready": True,
         "compiler": "mwccarm-2.0",
-        "rebuild_verified": True,
+        "origin": "scratch",
         **cfg_extra,
     }
     net.forks._register(slug, "Sample Project", "fork", root, cfg, "x")
@@ -113,9 +116,20 @@ def _seed_fork_project(tmp_path: Path, slug: str = "sample-fork", **cfg_extra) -
     return net, root
 
 
+def _ran_helpers(net, *names):
+    """Agents that are helpers this app ran on the project, as its records say."""
+    with net.store.tx() as db:
+        for statement in agents.SCHEMA:
+            db.execute(statement)
+        for name in names:
+            db.execute("UPDATE agents SET origin='local' WHERE name=?", (name,))
+            db.execute("INSERT INTO helper_sessions(helper_id, project, kind, model, agent, started_at) "
+                       "VALUES(1, 'sample-rom', 'claude', '', ?, 0)", (name,))
+
+
 def test_summary_json_written_on_rom_and_project_saves_with_no_leaks_and_stable_timestamp(tmp_path):
     # 1. ROM mode save
-    rom_net, rom_root = _seed_rom_project(tmp_path / "rom", rebuild_verified=True)
+    rom_net, rom_root = _seed_rom_project(tmp_path / "rom", export={"identical": True})
     saves.save(rom_net, "sample-rom")
     summary_file = rom_root / "progress" / save_readme.SUMMARY
     assert summary_file.is_file()
@@ -499,6 +513,7 @@ def test_showcase_routes_config_publish_and_opt_in_save_hook(tmp_path, monkeypat
     app = mcp.streamable_http_app(transport_security=security, host="127.0.0.1")
     headers = {"User-Agent": f"{window.TOKEN_AGENT}{secret}", "X-Decomp": "1"}
     publish_token = "sc_tok_abc1234567890"
+    _ran_helpers(net, "claude-opus-1", "codex-mini-1")
 
     try:
         with TestClient(app, base_url="http://127.0.0.1:6479", headers=headers) as client:
@@ -574,7 +589,7 @@ def test_showcase_routes_config_publish_and_opt_in_save_hook(tmp_path, monkeypat
             assert len(published_calls) == 1
             sc_slug, tok, snap = published_calls[0]
             assert sc_slug == "my-sample-rom" and tok == publish_token
-            assert snap["model_stats"] == {"claude-opus-1": 1, "codex-mini-1": 1}
+            assert snap["model_stats"] == {"claude-opus": 1, "codex-mini": 1}
             assert set(snap["tile_map"]) <= {"m", "a", "o", "s"}
 
             # /api/save with auto_publish=True triggers background publish and never leaks token to manifest/summary.
@@ -727,3 +742,162 @@ def test_refresh_readme_waits_for_in_flight_progress_sync_lock(tmp_path, monkeyp
     final_readme = readme_path.read_text(encoding="utf-8")
     assert "[![Sample ROM progress](https://decompdecomp.xyz/api/card/sample-rom-live)](https://decompdecomp.xyz/projects/sample-rom-live)" in final_readme
 
+
+def test_the_publish_token_never_follows_a_redirect(monkeypatch):
+    """#496: urllib repeats a redirected request with its headers, to any host, and as a GET without the numbers."""
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+            self.end_headers()
+
+        def do_GET(self):
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    post = site_config._post_json_bytes
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as site:
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        monkeypatch.setattr(site_config, "_post_json_bytes", lambda url, body, headers, timeout: post(
+            f"http://127.0.0.1:{site.server_port}/publish", body, headers, timeout))
+        with pytest.raises(NetworkError, match="302"):
+            site_config.publish_showcase("sample-game", "sc_tok_secret", {})
+        site.shutdown()
+    assert seen == []
+
+
+def test_model_counts_leave_out_people_and_add_up_a_models_helpers(tmp_path):
+    """#496: a room's members are agents too, and a restored save makes them local ones, some named like a helper."""
+    net, _ = _seed_rom_project(tmp_path)
+    helpers = [net.local_agent(name)[0].id for name in ("claude-opus-1", "claude-opus-2")]
+    people = [net._remote_agent("alex.smith.claude-1"), net.local_agent("claude-alex.codex-1")[0].id]
+    _ran_helpers(net, "claude-opus-1", "claude-opus-2")
+    with net.store.tx() as db:
+        for i, agent in enumerate(helpers + people):
+            db.execute("INSERT INTO functions(project_id, name, vram, size, status, matched_source, matched_agent_id, "
+                       "unit, meta) VALUES(1, ?, ?, 4, 'matched', 'x', ?, '', '{}')", (f"extra{i}", 0x80001000 + i, agent))
+    snapshot = saves.build_showcase_snapshot(net, net.store.one("SELECT * FROM projects"), include_models=True)
+    assert snapshot["model_stats"] == {"claude-opus": 3}  # (the seed's own match is claude-opus-1's)
+    with net.store.tx() as db:  # as in a database no helper has been started from
+        db.execute("DROP TABLE helper_sessions")
+    assert "model_stats" not in saves.build_showcase_snapshot(net, net.store.one("SELECT * FROM projects"), include_models=True)
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="needs git")
+def test_the_submit_link_has_only_the_projects_own_public_repository(tmp_path):
+    net, root = _seed_rom_project(tmp_path / "home")
+    saves.save(net, "sample-rom")
+    for command in (["init"], ["remote", "add", "origin", "git@github.com:someone/dotfiles.git"]):
+        subprocess.run(["git", "-C", str(tmp_path / "home"), *command], check=True, capture_output=True)
+    assert saves.project_repo_url(net, net.store.one("SELECT * FROM projects")) is None  # a parent folder's
+
+    forked, _ = _seed_fork_project(tmp_path / "fork", repo_url="https://git.corp.example/team/private")
+    assert saves.project_repo_url(forked, forked.store.one("SELECT * FROM projects")) is None
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_a_cloned_repository_can_have_its_save_in_progress(tmp_path, monkeypatch, linked):
+    """The showcase offers the project's repository, where the save is in progress/ (#496); a link is not followed."""
+    if linked and os.name == "nt":
+        pytest.skip("needs symbolic links")
+    save = tmp_path / "elsewhere" if linked else tmp_path / "clone" / "progress"
+    save.mkdir(parents=True)
+    (save / saves.MANIFEST).write_text('{"format": 0}', encoding="utf-8")
+    if linked:
+        (tmp_path / "clone").mkdir()
+        (tmp_path / "clone" / "progress").symlink_to(save, target_is_directory=True)
+    monkeypatch.setattr(saves, "fetch", lambda source, into, log=print: tmp_path / "clone")
+    # (format 0: far enough to see that the manifest was found, with no game to import)
+    with pytest.raises(NetworkError, match="isn't a decompdecomp save" if linked else "another version"):
+        saves.restore(None, "https://github.com/someone/game", tmp_path / "game", log=lambda *_: None)
+
+
+def test_linking_refreshes_the_projects_folder_after_a_backup_elsewhere(tmp_path):
+    """#496: only the last save's folder was refreshed, and the best attempts were counted by another rule."""
+    net, root = _seed_rom_project(tmp_path)
+    with net.store.tx() as db:
+        db.execute("UPDATE functions SET best_source='int f;', best_score=9 WHERE name='handwritten_asm_fn'")
+    saves.save(net, "sample-rom")
+    saves.save(net, "sample-rom", tmp_path / "backup")
+    readmes = [root / "progress" / "README.md", tmp_path / "backup" / "README.md"]
+    for slug in ("live", ""):
+        net._update_cfg("sample-rom", lambda cfg, slug=slug: cfg.update(showcase={"slug": slug}))
+        assert saves.refresh_readme_if_present(net, "sample-rom")
+        for readme in readmes:
+            text = readme.read_text(encoding="utf-8")
+            assert ("/api/card/live" in text) == bool(slug)
+            assert "2 matching function(s), 2 best attempt(s)" in text
+
+
+def test_a_rebuild_is_verified_only_by_the_projects_own_result(tmp_path):
+    net, root = _seed_fork_project(tmp_path)
+    verified = lambda: save_readme.summary_data(net, net.store.one("SELECT * FROM projects"))[0]["rebuild_verified"]  # noqa: E731
+    assert verified()
+    (root / ".decomp.wtf.json").write_text("half", encoding="utf-8")
+    assert not verified()
+
+
+def test_background_publishes_keep_their_order_and_say_what_failed(tmp_path, monkeypatch):
+    """#496: a slow first publish landed after the second with older numbers; a refused token showed as "synced"; and
+    a new slug kept the old page's date and link."""
+    net, _ = _seed_rom_project(tmp_path)
+    home = tmp_path / ".decomp"
+    home.mkdir(exist_ok=True)
+    mcp, manager, security, _quit = server.build(net, home, 6482, "s")
+    app = mcp.streamable_http_app(transport_security=security, host="127.0.0.1")
+    sent, started, release, answers = [], threading.Event(), threading.Event(), []
+
+    def publish(slug, token, snapshot, timeout=10.0):
+        if not started.is_set():
+            started.set()
+            release.wait(5)
+        sent.append(snapshot["matched_functions"])
+        if answers:
+            raise NetworkError(answers[0])
+        return {"url": f"https://decompdecomp.xyz/projects/{slug}"}
+
+    monkeypatch.setattr(site_config, "publish_showcase", publish)
+
+    def settled(count):
+        for thread in threading.enumerate():
+            if thread.name.startswith("showcase-publish-"):
+                thread.join(5)
+        assert len(sent) == count
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:6482",
+                        headers={"User-Agent": f"{window.TOKEN_AGENT}s", "X-Decomp": "1"}) as client:
+            def post(route, **data):
+                answer = client.post(route, json={"slug": "sample-rom", **data})
+                assert answer.status_code == 200, answer.text
+                return answer.json()
+
+            post("/api/showcase/config", showcase_slug="old-game", token="sc_tok_1", auto_publish=True)
+            post("/api/save")
+            assert started.wait(5)
+            with net.store.tx() as db:
+                db.execute("UPDATE functions SET status='matched', matched_source='x' WHERE name='untried_fn'")
+            post("/api/save")
+            threading.Timer(0.2, release.set).start()
+            settled(2)
+            assert sent == [2, 3]
+
+            answers.append("Showcase rejected the publish token.")
+            post("/api/save")
+            settled(3)
+            info = client.get("/api/showcase/info", params={"slug": "sample-rom"}).json()
+            assert info["last_error"] == answers[0] and info["last_published_at"]
+            assert info["project_url"].endswith("/old-game")
+
+            info = post("/api/showcase/config", showcase_slug="new-game")
+            assert (info["last_error"], info["last_published_at"], info["project_url"]) == ("", "", "")
+    finally:
+        manager.shutdown()

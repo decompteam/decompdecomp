@@ -22,16 +22,18 @@ import tempfile
 from pathlib import Path
 
 from .. import consoles
+from ..compiler import cancel_check
 from ..forks.project import ForkProject
 from ..hostenv import NO_WINDOW
+from ..limits import run_cancellable
 from ..network import NetworkError
 
 MAX_BUNDLE = 512 * 1024 * 1024
 
 
 def _git(root: Path, *args: str, check: bool = True, timeout: float = 600) -> str:
-    res = subprocess.run(["git", "-c", "safe.directory=*", *args], cwd=root, capture_output=True, text=True,
-                         encoding="utf-8", errors="replace", timeout=timeout, creationflags=NO_WINDOW)
+    """git in a room's tree. A cancelled join stops it: a big project's history takes minutes to fetch."""
+    res = run_cancellable(["git", "-c", "safe.directory=*", *args], cancel_check(), timeout, cwd=root)
     if check and res.returncode != 0:
         raise NetworkError(f"git {args[0]} failed: {(res.stderr or res.stdout).strip()[-400:]}")
     return res.stdout.strip()
@@ -133,8 +135,8 @@ def clone(dest: Path, info: dict, get_bundle, log=print) -> None:
         log(f"getting the project from {info['repo_url']}")
         _git(dest, "remote", "add", "origin", info["repo_url"])
         if info.get("base"):
-            got = subprocess.run(["git", "-c", "safe.directory=*", "fetch", "-q", "--depth", "1", "origin", info["base"]],
-                                 cwd=dest, capture_output=True, text=True, creationflags=NO_WINDOW).returncode == 0
+            got = run_cancellable(["git", "-c", "safe.directory=*", "fetch", "-q", "--depth", "1", "origin", info["base"]],
+                                  cancel_check(), cwd=dest).returncode == 0
             if not got:  # a host that doesn't serve commits by id: its history, until the commit is there
                 _git(dest, "fetch", "-q", "origin", timeout=3600)
             have = info["base"]

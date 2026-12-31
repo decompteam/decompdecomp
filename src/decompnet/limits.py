@@ -78,12 +78,48 @@ def no_core_dumps() -> None:
         pass
 
 
+def run_cancellable(argv: list[str], check_cancel=None, timeout: float | None = None,
+                    **kwargs) -> subprocess.CompletedProcess:
+    """`subprocess.run` with its output captured as text, that a cancelled job stops along with everything the tool
+    started: `check_cancel` raises once its job is cancelled (#501: "Cancel import" waited for up to an hour of
+    Ghidra's analysis)."""
+    from .hostenv import NO_WINDOW
+
+    if check_cancel:
+        check_cancel()
+    proc = popen_in_job(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+                        errors="replace", creationflags=NO_WINDOW, start_new_session=os.name != "nt", **kwargs)
+    started = time.monotonic()
+    try:
+        while True:
+            if check_cancel:
+                check_cancel()
+            try:
+                stdout, stderr = proc.communicate(timeout=CANCEL_CHECK_SECONDS)
+                return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                if timeout is not None and time.monotonic() - started >= timeout:
+                    raise subprocess.TimeoutExpired(argv, timeout) from None
+    except BaseException:
+        stop_group(proc)
+        try:  # (Windows only asks it to end: until it has, the files it has open can't be deleted)
+            proc.wait(timeout=STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        for pipe in (proc.stdout, proc.stderr):  # (not read to the end: a process that left the session may hold it)
+            pipe.close()
+        raise
+    finally:
+        release_job(proc)
+
+
 def killed_for_memory(returncode: int) -> bool:
     return returncode in (137, -9)
 
 
 COMPILER_MEMORY_MB = 2048  # a compiler's resident memory on macOS, as prlimit's 2 GB address space on Linux
 WATCH_SECONDS = 0.25  # how often the macOS watchdog reads the processes' memory
+CANCEL_CHECK_SECONDS = 0.2  # how often a running tool's job is asked whether it was cancelled
 STOP_GRACE_SECONDS = 2  # how long a stopped tool may take to end after being asked, before it's killed
 
 

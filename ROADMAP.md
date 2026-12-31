@@ -57,6 +57,7 @@ folder, `src/decompnet/consoles/<id>/`; a new console adds a column (CONTRIBUTIN
 | Real names for the game's symbols (`rename_symbol`) | ✓ | ✓ | ✓ | ✓ | ✓ functions | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | dtk and ds-decomp projects |
 | Save and restore (`progress/`, Open a saved project); remember each project's save destination | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | partly: the project's git, best attempts saved; a new copy starts without them | partly: the project's git, best attempts saved; a new copy starts without them | the project's git; best attempts saved; the PE view made again from your XBE or disc | partly: the project's git, best attempts saved; a new copy starts without them | the project's git; best attempts saved |
 | Saved README preserves notes, with completion bar and function map | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Showcase on decompdecomp.xyz: publish the progress numbers by hand or on save (off until you turn it on), `progress/summary.json` | ✓ | ✓ | ✓ | ✓ | by hand | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | Reimport: a new split, matched work kept (Settings) | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | — | ✓ (Ghidra again, the newest rules) | ✓ | — | — |
 | Rebuildable export | ✓ | ✓ | ✓ | — | — | ✓ | ✓ | the project | the project (`ninja rebuild`) | the project (`ninja rebuild` writes your default.xbe back, byte for byte) | the project | the project |
 | Progress bars for foreground jobs | ✓ | ✓ | ✓ | ✓ | — | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
@@ -72,6 +73,9 @@ Where to start on a gap:
   `saves/README` cards, rooms, shared knowledge, Check again and verdicts need console-specific validation. Autopilot,
   header-aware drafts, compiler switching/surveys, source splitting, piece joining, class/structure recovery, reimport and
   whole-game export remain implementation gaps. Encrypted SELF/PKG and PRX modules are unsupported.
+- **Exporting overlays that load into the program's own memory.** Overlays that share an address are exported each with
+  its own functions and names, but when one of them loads into the program's `.bss`, splat can't tell the two apart
+  and the export stops with a message (`rom/export.py`, `_separate_overlays`).
 - **Long C++ names in exports and Windows paths.** Progress saves shorten source filenames to fit a filesystem
   component, but ROM exports still write the full symbol name (`rom/export_build.py`), and the save change does not
   account for Windows' 260-character path limit. Extend the same safe naming and path handling to exports and check
@@ -965,8 +969,8 @@ Before building it, find out:
   directory responsible for what the room does, and what notice-and-takedown it needs. Check that nothing a listed
   room sends is the game's code or data, for git projects too (forkroom.py: what a joining guest gets of the host's
   tree).
-- **Who runs it, and for what cost.** The site is static (GitHub Pages), so the list needs a host of its own; a
-  small worker with a heartbeat per room may be enough.
+- **Who runs it, and for what cost.** The website (`decompteam/decompdecomp-site`) already answers the app's requests,
+  so the list could live there; a heartbeat per room may be enough.
 - **Abuse and privacy.** Listing is opt-in per room and off by default; a room on a plain address shows the host's
   IP, so only tunnelled rooms could be listed; room names need limits, and a host or the directory can delist one.
 

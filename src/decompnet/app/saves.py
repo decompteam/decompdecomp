@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -25,13 +26,14 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 
 from .. import compiler, consoles, toolchains
 from ..forks.project import STATE, write_whole
-from ..hostenv import NO_WINDOW, stop_process_tree
-from ..network import CLAIM_ORDERS, IN_BUILD, SET_ASIDE, SET_ASIDE_META, NetworkError
+from ..hostenv import NO_WINDOW, remove_tree, stop_process_tree
+from ..network import CLAIM_ORDERS, IN_BUILD, SET_ASIDE, SET_ASIDE_META, NetworkError, model_of
 from ..scoring import percent_text
 from . import save_readme, site_config
 
@@ -613,8 +615,11 @@ def _normalize_git_remote(raw: object) -> str | None:
     return site_config._safe_https_url(f"https://{host}/{'/'.join(parts)}")
 
 
-def detect_git_remote(folder: Path) -> str | None:
-    """Read and normalize `origin` from a git checkout in `folder`, or None when absent/unusable."""
+def detect_git_remote(folder: Path, top: Path | None = None) -> str | None:
+    """Read and normalize `origin` from a git checkout in `folder`, or None when absent/unusable.
+
+    git looks for a checkout in the parent folders too, but no higher than `top` here (default: `folder` itself): with
+    ~/Decomp inside someone's dotfiles repository, the showcase link offered that repository's address (#496)."""
     try:
         target = Path(folder)
         if not target.is_dir():
@@ -626,9 +631,10 @@ def detect_git_remote(folder: Path) -> str | None:
         return None
     try:
         res = subprocess.run(
-            [git, "-C", str(target), "remote", "get-url", "origin"],
+            [git, "-C", str(target.resolve()), "remote", "get-url", "origin"],
             capture_output=True, text=True, timeout=GIT_REMOTE_TIMEOUT,
             stdin=subprocess.DEVNULL, creationflags=NO_WINDOW,
+            env={**os.environ, "GIT_CEILING_DIRECTORIES": str(Path(top or target).resolve().parent)},
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -639,23 +645,13 @@ def detect_git_remote(folder: Path) -> str | None:
 
 def project_repo_url(net, proj) -> str | None:
     """Best-effort public https:// repository URL for a project, without raising or leaking local paths."""
-    cfg = net.cfg(proj)
     try:
+        root = Path(proj["root"])
         if net.is_rom(proj):
-            for candidate in (default_folder(net, proj["slug"]), Path(proj["root"])):
-                remote = detect_git_remote(candidate)
-                if remote:
-                    return remote
-            return None
-        configured = cfg.get("repo_url")
-        if configured:
-            normalized = _normalize_git_remote(configured)
-            if normalized:
-                return normalized
-            safe = site_config._safe_https_url(configured)
-            if safe:
-                return safe
-        return detect_git_remote(Path(proj["root"]))
+            progress = default_folder(net, proj["slug"])
+            inside = progress.resolve().is_relative_to(root.resolve())
+            return detect_git_remote(progress, root if inside else progress) or detect_git_remote(root)
+        return _normalize_git_remote(net.cfg(proj).get("repo_url")) or detect_git_remote(root)
     except (NetworkError, OSError):
         return None
 
@@ -671,44 +667,54 @@ def refresh_readme_if_present(net, slug: str) -> bool:
         proj = net.store.one("SELECT * FROM projects WHERE slug=?", slug)
         if proj is None:
             return False
-        folder = save_folder(net, slug)
-        readme_path = folder / "README.md"
-        if not readme_path.exists() or readme_path.is_symlink() or readme_path.is_dir():
-            return False
-        try:
-            chosen = bool(net.cfg(proj).get("progress_folder") or net.cfg(proj).get("save_folder"))
-            _check_progress_folder(folder, chosen=chosen)
-            best_count = net.store.one(
-                "SELECT COUNT(*) AS n FROM functions WHERE project_id=? AND status='open' AND size > 0 "
-                "AND best_source IS NOT NULL AND best_score IS NOT NULL",
-                proj["id"],
-            )["n"]
-            save_readme.update(net, proj, folder, readme_path.read_text(encoding="utf-8"), int(best_count))
-            return True
-        except (NetworkError, OSError):
-            return False
+        cfg = net.cfg(proj)
+        # The save's own count: a ROM save keeps a set-aside function's best attempt, a project's save doesn't.
+        best_count = sum(bool(r["has_best"]) and r["best_score"] is not None
+                         and (not (r["status"] == "matched" and r["has_matched"]) if net.is_rom(proj)
+                              else r["status"] == "open")
+                         for r in _function_rows(net, proj["id"], sources=False))
+        # After a backup elsewhere, `save_folder` is the backup: the project's own folder, the one pushed to git, kept
+        # its old card, and no sync repaired it (_readme_key says nothing of the showcase).
+        folders = {default_folder(net, slug): bool(cfg.get("progress_folder"))}
+        folders.setdefault(save_folder(net, slug), True)
+        refreshed = False
+        for folder, chosen in folders.items():
+            readme_path = folder / "README.md"
+            if not readme_path.exists() or readme_path.is_symlink() or readme_path.is_dir():
+                continue
+            try:
+                _check_progress_folder(folder, chosen=chosen)
+                save_readme.update(net, proj, folder, readme_path.read_text(encoding="utf-8"), best_count)
+                refreshed = True
+            except (NetworkError, OSError):
+                continue
+        return refreshed
 
 
 def build_showcase_snapshot(net, proj, *, include_models: bool = False) -> dict:
-    """Aggregate showcase stats + anonymous tile map (+ optional per-model match counts) for a project."""
+    """Aggregate showcase stats + anonymous tile map (+ optional per-model match counts) for a project.
+
+    Only helpers this app ran on the project are counted (helper_sessions), by model. An agent's name alone can't tell
+    a model from a person: a room's members are agents too, and a restored save makes them local ones (#496)."""
     summary, states, _ = save_readme.summary_data(net, proj)
     snapshot = {
         **summary,
         "tile_map": site_config.build_tile_map([state for _, state in states]),
     }
-    if include_models:
+    # (the table is the helpers' manager's: a database only the engine has opened doesn't have it)
+    if include_models and net.store.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='helper_sessions'"):
         rows = net.store.all(
             "SELECT a.name AS agent, COUNT(*) AS n "
             "FROM functions f JOIN agents a ON a.id = f.matched_agent_id "
             f"WHERE f.project_id=? AND {IN_BUILD} AND NOT ({SET_ASIDE}) AND f.status='matched' "
-            "AND a.name IS NOT NULL AND TRIM(a.name) != '' "
-            "GROUP BY a.name ORDER BY n DESC, a.name ASC LIMIT 12",
-            proj["id"],
+            "AND a.origin='local' AND a.name IN (SELECT agent FROM helper_sessions WHERE project=?) GROUP BY a.name",
+            proj["id"], proj["slug"],
         )
-        model_stats = {str(r["agent"]).strip()[:64]: int(r["n"]) for r in rows
-                       if str(r["agent"] or "").strip() and int(r["n"]) > 0}
-        if model_stats:
-            snapshot["model_stats"] = model_stats
+        models: Counter = Counter()
+        for r in rows:
+            models[model_of(r["agent"])] += r["n"]
+        if models:
+            snapshot["model_stats"] = dict(sorted(models.items(), key=lambda item: (-item[1], item[0]))[:12])
     return snapshot
 
 
@@ -757,9 +763,15 @@ def restore(net, source: str, game: Path, log=print) -> dict:
     with tempfile.TemporaryDirectory(prefix="decomp-restore-") as tmp:
         folder = fetch(source, Path(tmp) / "save", log)
         local = Path(source).expanduser().is_dir()  # not a clone, which is gone after the restore
-        if local and not (folder / MANIFEST).exists() and (folder / SAVE_FOLDER / MANIFEST).exists():
-            folder /= SAVE_FOLDER  # the project's folder was picked: the save, and the folder kept in step, is inside it
-            log(f"the save is in its {SAVE_FOLDER} folder: {folder}")
+        inside = folder / SAVE_FOLDER
+        # (a link in someone's repository could point anywhere on this computer, and its files are copied below)
+        if not (folder / MANIFEST).exists() and (inside / MANIFEST).exists() and (local or not inside.is_symlink()):
+            folder = inside  # the project's folder was picked or pushed: the save, and the folder kept in step, is in it
+            if local:
+                log(f"the save is in its {SAVE_FOLDER} folder: {folder}")
+            else:
+                log(f"the save is in the repository's {SAVE_FOLDER} folder: it's copied here without its git history. To "
+                    "pull its changes later, clone the repository yourself and open that folder")
         try:
             manifest = json.loads((folder / MANIFEST).read_text(encoding="utf-8"))
             if not isinstance(manifest, dict):
@@ -770,8 +782,8 @@ def restore(net, source: str, game: Path, log=print) -> dict:
                 raise NetworkError(f"{source} is a project whose work isn't kept as a save: its matched C is in that "
                                    "folder's own source files and git history. decompdecomp can't open it from there "
                                    "yet") from None
-            inside = f", or in its {SAVE_FOLDER} folder" if local else ""
-            raise NetworkError(f"{source} isn't a decompdecomp save (no {MANIFEST} in it{inside})") from None
+            raise NetworkError(f"{source} isn't a decompdecomp save (no {MANIFEST} in it, or in its {SAVE_FOLDER} "
+                               "folder)") from None
         except (OSError, ValueError) as e:
             raise NetworkError(f"the save's {MANIFEST} can't be read ({e}). If a git merge left conflicts in it, "
                                "resolve them, then try again") from None
@@ -875,7 +887,7 @@ def _discard_imported(net, slug: str, progress=None) -> None:
         if progress is not None:
             progress.local.busy = previous
         if removed:
-            shutil.rmtree(Path(row["root"]), ignore_errors=True)
+            remove_tree(row["root"])
 
 
 def _restore_counts(net, slug: str) -> dict:

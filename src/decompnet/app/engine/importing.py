@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from ... import consoles, scoring, seeds, toolchains
+from ...hostenv import remove_tree
 from ...network import IN_BUILD, PROGRESS_COLUMNS, SET_ASIDE_META, NetworkError
 from ...project import compiler_for
 from ...rom import Picked, RomError, split
@@ -86,7 +87,24 @@ class ImportMixin:
                      flags: list[str] | None = None, log=print, reimport_slug: str | None = None) -> str:
         """ROM mode: split the program `console` read from the user's file, store every function as a target."""
         if reimport_slug is None:
-            return self._import_split(console, picked, toolchain=toolchain, flags=flags, log=log)
+            for p in self.store.all("SELECT slug, config FROM projects"):
+                if json.loads(p["config"]).get("rom", {}).get("sha1") == picked.info["sha1"]:
+                    log(f"already imported as {p['slug']}")
+                    return p["slug"]
+            base = slugify(picked.info["title"])
+            slug, n = base, 2
+            while self.store.one("SELECT 1 FROM projects WHERE slug=?", slug) or (self.workspace / slug).exists():
+                slug, n = f"{base}-{n}", n + 1
+            workdir = self.workspace / slug
+            workdir.mkdir(parents=True)  # (never an existing folder: only what this import made is removed below)
+            try:
+                return self._import_split(console, picked, toolchain=toolchain, flags=flags, log=log, slug=slug,
+                                          workdir=workdir)
+            except BaseException:
+                # #501: a cancelled import left the copied game behind, and the next try of it became <slug>-2
+                if not self.store.one("SELECT 1 FROM projects WHERE slug=?", slug):
+                    remove_tree(workdir)
+                raise
         with self.progress.rebuilding(reimport_slug):
             return self._reimport_split(console, picked, toolchain=toolchain, flags=flags, log=log,
                                         reimport_slug=reimport_slug)
@@ -105,30 +123,15 @@ class ImportMixin:
         stage = Path(tempfile.mkdtemp(prefix=f".{reimport_slug}-reimport-", dir=root.parent))
         try:
             return self._import_split(console, picked, toolchain=toolchain, flags=flags, log=log,
-                                      reimport=proj, workdir=stage)
+                                      slug=reimport_slug, reimport=proj, workdir=stage)
         finally:
             shutil.rmtree(stage, ignore_errors=True)
 
     def _import_split(self, console: consoles.Console, picked: Picked, *, toolchain: str | None = None,
-                      flags: list[str] | None = None, log=print, reimport=None, workdir: Path | None = None) -> str:
+                      flags: list[str] | None = None, log=print, slug: str, workdir: Path, reimport=None) -> str:
         rom, info = picked.data, picked.info
         check_cancel = getattr(log, "check_cancel", lambda: None)
         check_cancel()
-        if reimport is None:
-            for p in self.store.all("SELECT slug, config FROM projects"):
-                if json.loads(p["config"]).get("rom", {}).get("sha1") == info["sha1"]:
-                    log(f"already imported as {p['slug']}")
-                    return p["slug"]
-            base = slugify(info["title"])
-            slug, n = base, 2
-            while self.store.one("SELECT 1 FROM projects WHERE slug=?", slug) or (self.workspace / slug).exists():
-                slug, n = f"{base}-{n}", n + 1
-            workdir = self.workspace / slug
-            workdir.mkdir(parents=True)
-        else:
-            slug = reimport["slug"]
-            if workdir is None:
-                raise ValueError("reimport needs a temporary project folder")
         (workdir / picked.filename).write_bytes(rom)
         size = f"{info['size'] // (1024 * 1024)} MiB" if info["size"] >= 1 << 20 else f"{info['size'] // 1024} KiB"
         log(f"{console.name}: {info['title']} ({info['game_code'] or 'no game code'}, "
@@ -364,6 +367,8 @@ class ImportMixin:
             self.surveys.pop(slug, None)
             self.twins.stop(slug)
             self.permuter.stop(slug)
+        if reimport is None:
+            getattr(log, "created", lambda slug: None)(slug)
         console.after_import(self, slug, chosen=chosen, log=log)
         if reimport is not None and backup is not None:
             try:

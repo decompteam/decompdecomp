@@ -7,15 +7,14 @@ the live showcase progress card and badge alongside the local function map.
 
 import json
 import math
-import os
 import re
-import threading
 import urllib.parse
 from collections import Counter
 from datetime import datetime, timezone
 from html import escape
+from pathlib import Path
 
-from ..forks.project import replace_file, write_whole
+from ..forks.project import write_whole
 from ..network import IN_BUILD, SET_ASIDE, NetworkError
 from . import site_config
 
@@ -39,11 +38,18 @@ def _compiler_name(cfg: dict) -> str | None:
     return name or None
 
 
-def _rebuild_verified(cfg: dict) -> bool:
-    if "rebuild_verified" in cfg:
-        return bool(cfg["rebuild_verified"])
-    export = cfg.get("export")
-    return isinstance(export, dict) and export.get("identical") is True
+def _rebuild_verified(proj, cfg: dict) -> bool:
+    """Whether the last rebuild gave the game's exact bytes: a ROM project's export says so in its settings, a project
+    made from scratch in its own manifest. A public decomp's build isn't compared with the game."""
+    result = cfg.get("export")
+    if cfg.get("kind") == "fork":
+        if cfg.get("origin") != "scratch":
+            return False
+        try:
+            result = json.loads((Path(proj["root"]) / ".decomp.wtf.json").read_text(encoding="utf-8")).get("rebuild")
+        except (OSError, ValueError):  # an unreadable manifest proves nothing, and must not stop a save
+            return False
+    return isinstance(result, dict) and result.get("identical") is True
 
 
 def showcase_markdown(cfg: dict, title: str) -> tuple[str, str]:
@@ -89,7 +95,7 @@ def summary_data(net, proj, rows=None) -> tuple[dict, list[tuple[str, str]], Cou
         "total_code_bytes": total_code_bytes,
         "match_percent": match_percent,
         "byte_percent": byte_percent,
-        "rebuild_verified": _rebuild_verified(cfg),
+        "rebuild_verified": _rebuild_verified(proj, cfg),
     }
     return summary, states, counts
 
@@ -192,15 +198,7 @@ def _write_summary(summary_path, summary: dict) -> None:
         except (OSError, ValueError):
             pass
     payload = {**summary, "saved_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
-    encoded = json.dumps(payload, indent=2) + "\n"
-    tmp = summary_path.with_name(f"{summary_path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
-    if tmp.is_symlink():
-        raise NetworkError("Progress paths cannot use symbolic links. Replace the link and try again.")
-    try:
-        tmp.write_text(encoded, encoding="utf-8")
-        replace_file(tmp, summary_path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    write_whole(summary_path, json.dumps(payload, indent=2) + "\n")
 
 
 def _card(states, counts, total, pct, platform="", *, title="", compiler=None, byte_pct=None, rebuild_verified=False):

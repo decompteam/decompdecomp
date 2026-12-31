@@ -403,6 +403,25 @@ assert.notEqual(infoRule[0], highlightRule[0], ".notice.info and .notice.highlig
   assert.equal(get("showcaseClearToken").hidden, true);
   assert.equal(get("showcaseAutoPublish").checked, false);
 
+  // 5. A redraw of Settings keeps unsaved input (#496); another project's panel starts empty.
+  get("showcaseToken").value = "pasted";
+  get("showcaseToken").oninput();
+  await ctx.loadShowcaseInfo();
+  assert.equal(get("showcaseToken").value, "pasted", "unsaved input survives a redraw");
+  ctx.S.slug = "other-rom";
+  await ctx.loadShowcaseInfo();
+  assert.equal(get("showcaseToken").value, "", "a token typed for another project doesn't stay");
+
+  // 6. "synced" is only for a project whose last publish worked and that can publish.
+  const published = { enabled: true, last_published_at: "2026-12-29T14:00:00Z" };
+  ctx.renderShowcasePanel({ ...published, showcase_configured: true });
+  assert.equal(get("showcaseState").textContent, "synced");
+  ctx.renderShowcasePanel({ ...published, showcase_configured: false });
+  assert.equal(get("showcaseState").textContent, "optional");
+  ctx.renderShowcasePanel({ ...published, showcase_configured: true, last_error: "Token <refused>" });
+  assert.equal(get("showcaseState").textContent, "not updated");
+  assert.match(get("showcaseStatus").innerHTML, /Token &lt;refused&gt;/);
+
   console.log("gui_site_config: ok");
 })().catch((err) => {
   console.error(err);

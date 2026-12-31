@@ -144,6 +144,11 @@ terminal, with a text front end there and the full GUI in your own browser throu
 **Move to another computer.** Copy the whole `~/Decomp` folder, including the hidden `.decomp` folder. To move one project, copy its `progress/` folder or push
 its git repository, then choose **Open a saved project** with your own copy of the game.
 
+**Show your progress on decompdecomp.xyz.** This is off until you turn it on in a project's **Settings → Showcase**. **Publish progress now** sends the numbers of
+functions and bytes, the compiler's name, whether the rebuild is exact, and a map of function states without names. **Include model match counts** adds how many
+functions each model matched. It never sends the game, code, function names or paths. **Submit to showcase** opens the website with the project's title, its
+numbers and its public git address filled in. To turn publishing off, click **Clear token**, or start decompdecomp with `DECOMP_SITE_CONFIG=off`.
+
 **Multiple Claude accounts.** In **Agents & models → Claude Code → Additional accounts**, click **Add account**. Give it a label, run the command shown, sign in
 with `/login`, and choose the account when you start a helper agent.
 

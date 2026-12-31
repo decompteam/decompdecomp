@@ -34,10 +34,8 @@ projects/*/target/*.o
 export/
 .pytest_cache/
 
-# Website tooling and release artifacts (wheels are not kept in git)
-site/node_modules/
+# Written when the Discord worker (discord/) is run or deployed
 .wrangler/
-site/public/dl/*.whl
 
 
 # The retired hosted network's server scripts (kept locally only)

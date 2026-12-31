@@ -118,7 +118,7 @@ function createHarness() {
     matchMedia: () => ({ addEventListener() {} }),
     getComputedStyle: () => ({}),
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
-    location: { hash: "#/", search: "", href: "" },
+    location: { hash: "#/", search: "", href: "", replaced: 0, replace(to) { this.hash = to; this.replaced++; } },
     navigator: { platform: "test" },
     scrollTo() {},
     addEventListener() {},
@@ -126,6 +126,8 @@ function createHarness() {
     // Helpers normally defined in later scripts (project.js, pages.js, steering.js).
     markPlatforms() {},
     closeAll() {},
+    closeDialog() {},
+    platformStatus: () => "", platformStatusLabel: () => "", platformStatusNote: () => "",
     hideLaunch() {},
     openProject(slug) { ctx.state().slug = slug; ctx.show("project"); },
     setTab() {},
@@ -439,7 +441,130 @@ async function testFailedImportAndDismiss() {
   assert.match(get("navProjects").innerHTML, /None yet/, "dismissed failure clears from sidebar");
 }
 
+const running = (id, title) => ({ id, kind: "import", state: "running", t: Date.now() / 1000, log: [`working on ${title}`],
+  meta: { title }, result: null, error: null });
+const finished = (id, title, slug) => ({ ...running(id, title), state: "done", result: { slug } });
+/* A PlayStation program as the drop zone reads it. */
+const game = (name) => ({ name, size: 0x9400, slice: () => ({ arrayBuffer: async () => {
+  const head = new Uint8Array(0x9400);
+  head.set([..."PS-X EXE"].map((c) => c.charCodeAt(0)));
+  return head.buffer;
+} }) });
+const visit = async (h, hash) => { h.ctx.location.hash = hash; h.ctx.route(); await h.settle(); };
+const poll = async (h) => { h.nextPoll(); await h.settle(); };
+const upload = (h, title) => { h.ctx.runImport("confirmed=1", new Blob([]), `Analysing ${title}…`, `${title}.exe`, { title }); return h.settle(); };
+
+/* A dropped file's import that ended while its user was on another page left the home page on "Analysing…" for good. */
+async function testDroppedFileFinishesInBackground() {
+  const h = createHarness(), { ctx, get } = h;
+  let job = running("imp-new", "First");
+  h.setJob("imp-new", () => job);
+  ctx.uploadFile = async () => ({ job: "imp-new" });
+  await visit(h, "#/");
+  await ctx.pickFile(game("first.exe"));
+  assert.equal(get("dropPicked").hidden, false);
+  await upload(h, "First");
+  await visit(h, "#/p/other");
+  job = finished("imp-new", "First", "first");
+  await poll(h);
+  await visit(h, "#/");
+  assert.equal(get("dropBusy").hidden, true, "a finished import doesn't stay on the home page");
+  assert.equal(get("dropIdle").hidden, false);
+}
+
+/* A game dropped on another import's page: that import's progress took its panel, or its own never showed. */
+async function testDropOnAnImportsPage() {
+  const h = createHarness(), { ctx, get } = h;
+  h.setJob("old", running("old", "Old"));
+  await visit(h, "#/import/old");
+  await ctx.pickFile(game("new.exe"));
+  await poll(h);
+  assert.equal(get("dropPicked").hidden, false, "the picked file stays while the other import goes on");
+
+  h.setJob("old", { ...running("old", "Old"), state: "error", error: "bad" });
+  await visit(h, "#/import/old");
+  let job = running("imp-new", "New");
+  h.setJob("imp-new", () => job);
+  ctx.uploadFile = async () => ({ job: "imp-new" });
+  await upload(h, "New");
+  await poll(h);
+  assert.equal(get("busyStep").textContent, "working on New");
+  assert.equal(get("busyCancel").hidden, false);
+  job = finished("imp-new", "New", "new-game");
+  await poll(h);
+  assert.equal(ctx.location.hash, "#/p/new-game");
+}
+
+/* Cancel stops the import on screen, not the one whose copy has just ended. */
+async function testCancelStopsTheImportOnScreen() {
+  const h = createHarness(), { ctx, get, calls, toasts } = h;
+  h.setJob("shown", running("shown", "Shown"));
+  h.setJob("imp-new", running("imp-new", "Copied"));
+  let copied, failed, progress;
+  ctx.uploadFile = (_url, _file, onProgress) => new Promise((done, fail) => { copied = done; failed = fail; progress = onProgress; });
+  await upload(h, "Copied");
+  await visit(h, "#/import/shown");
+  progress(0.5);
+  assert.equal(get("busyTitle").textContent, "Analysing Shown…");
+  copied({ job: "imp-new" });
+  await h.settle();
+  await poll(h);
+  await get("busyCancel").onclick({ stopPropagation() {} });
+  assert.deepEqual(calls.filter((c) => c.url === "/api/job/cancel").map((c) => c.body.id), ["shown"]);
+
+  await visit(h, "#/");
+  await upload(h, "Refused");
+  await visit(h, "#/import/shown");
+  failed(new Error("the file was empty"));
+  await h.settle();
+  assert.equal(get("dropBusy").hidden, false, "a failed copy doesn't take the other import's panel");
+  assert.ok(toasts.some((t) => t.kind === "err" && t.html.includes("the file was empty")));
+}
+
+/* Back from a project must not open its finished import again; a fork, restore or join leaves the user where they are. */
+async function testOpeningTheProject() {
+  const h = createHarness(), { ctx, toasts } = h;
+  h.setJob("gone", finished("gone", "Gone", "gone-game"));
+  await visit(h, "#/import/gone");
+  assert.equal(ctx.location.hash, "#/p/gone-game");
+  assert.equal(ctx.location.replaced, 1);
+
+  ctx.location.hash = "#/p/other";
+  ctx.openFromDialog("fork1", "forked", "Forked <b>", false);
+  assert.equal(ctx.location.hash, "#/p/other");
+  assert.ok(toasts.at(-1).html.includes("#/p/forked") && !toasts.at(-1).html.includes("<b>"));
+  ctx.openFromDialog("fork1", "forked", "Forked", true);
+  assert.equal(ctx.location.hash, "#/p/forked");
+
+  let job = running("join1", "Room");
+  h.setJob("join1", () => job);
+  await visit(h, "#/import/join1");
+  await visit(h, "#/p/other");
+  job = finished("join1", "Room", "room-game");
+  await poll(h);
+  const told = toasts.length;
+  ctx.openFromDialog("join1", "room-game", "Room", false);
+  assert.equal(toasts.length, told, "its own watcher has said it");
+}
+
+async function testUnfinishedProjectShowsOnce() {
+  const h = createHarness();
+  const project = { slug: "made", title: "Made", platform_short: "N64", bytes: 1, matched_bytes: 0, functions: 1, matched: 0 };
+  const entry = { id: "j", kind: "import", title: "Made", platform_short: "N64", state: "running", step: "x", started: 1, slug: "made" };
+  h.setNav({ sig: "u1", projects: [project], importing: [entry] });
+  await h.ctx.loadNav();
+  assert.equal(h.get("navProjects")._links.length, 1, "one row while its import still works on it");
+  h.setNav({ sig: "u2", projects: [project], importing: [{ ...entry, state: "error", error: "bad" }] });
+  await h.ctx.loadNav();
+  assert.equal(h.get("navProjects")._links.length, 2);
+}
+
 async function main() {
+  await testDroppedFileFinishesInBackground();
+  await testDropOnAnImportsPage();
+  await testCancelStopsTheImportOnScreen();
+  await testOpeningTheProject();
+  await testUnfinishedProjectShowsOnce();
   await testSidebarRenderingAndActiveState();
   await testReloadReattachAndCancel();
   await testBackgroundVsWatchedCompletionAndImportAnother();

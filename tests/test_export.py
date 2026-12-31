@@ -642,6 +642,59 @@ def test_align_splat_boundaries_edge_cases():
     assert cfg5["segments"][0]["subsegments"][1] == [0x10104, "data"]
     assert cfg5["segments"][1]["subsegments"][1] == [0x20100, "data"]
 
+    # 6. A function reaching into the code file after it: that file starts past it, but not past a function of its own
+    cfg6 = {
+        "segments": [
+            {"name": "main", "type": "code", "start": 0x1000, "vram": 0x80000000, "subsegments": [
+                [0x1000, "c", "main"],
+                [0x1100, "c", "main_001100"],
+                [0x1200, "data"],
+            ]},
+            [0x2000],
+        ],
+    }
+    assert _align_splat_boundaries(cfg6, [(0x10E0, 0x1104), (0x1104, 0x1200)]) is True
+    assert cfg6["segments"][0]["subsegments"] == [[0x1000, "c", "main"], [0x1104, "c", "main_001100"], [0x1200, "data"]]
+
+
+def test_overlays_at_one_address_are_kept_apart_or_refused():
+    """splat is told which overlays are never in memory together, only for a game that has some; overlays loaded into
+    the program's own .bss can't be told apart, and the export says so instead of mixing up their functions."""
+    from decompnet.rom.export import ExportError, _separate_overlays
+
+    def config(*at: int) -> dict:
+        return {"segments": [{"name": "main", "type": "code", "start": 0, "vram": 0x1000, "bss_size": 0x100},
+                             *({"name": f"ovl_{k}", "type": "code", "start": 0x100 * (k + 1), "vram": vram}
+                               for k, vram in enumerate(at)), [0x100 * (len(at) + 1)]]}
+
+    image = bytes([1] * 0xF0 + [0] * 0x10) * 4
+    apart = config(0x2000, 0x20F0, 0x3000)  # the second starts where only the first one's padding is
+    assert _separate_overlays(apart, image) == [] and apart == config(0x2000, 0x20F0, 0x3000)
+    shared = config(0x2000, 0x2080, 0x3000)
+    assert [s["name"] for s in _separate_overlays(shared, image)] == ["main", "ovl_0", "ovl_1", "ovl_2"]
+    ids = [s.get("exclusive_ram_id") for s in shared["segments"][:-1]]
+    assert ids[0] is None and ids[1] == ids[2] != ids[3] is not None
+    with pytest.raises(ExportError, match="ovl_0, ovl_1 load into the program's own memory"):
+        _separate_overlays(config(0x1180, 0x1180, 0x3000), image)
+
+
+def test_a_name_in_an_overlays_bss_says_its_segment():
+    """splat gives a name without a segment to the program only, so a name in the .bss of another segment was lost."""
+    from types import SimpleNamespace
+
+    from decompnet.rom.export import _symbol_lines
+
+    segments = [{"name": "main", "start": 0, "end": 0x100, "vram": 0x1000, "bss_size": 0x40},
+                {"name": "engine", "start": 0x100, "end": 0x200, "vram": 0x2000, "bss_size": 0x40},
+                {"name": "last", "start": 0x200, "end": 0x300, "vram": 0x2000}]
+    named = {"g_main": 0x1120, "g_engine": 0x2120, "g_last_of_it": 0x213C, "g_past_it": 0x2140}
+    net = SimpleNamespace(
+        symbols=lambda pid: SimpleNamespace(by_name={n: SimpleNamespace(name=n, address=a) for n, a in named.items()}),
+        store=SimpleNamespace(all=lambda *_: []))
+    assert _symbol_lines(net, {"id": 1}, segments) == [
+        "g_main = 0x00001120; // segment:main", "g_engine = 0x00002120; // segment:engine",
+        "g_last_of_it = 0x0000213C; // segment:engine", "g_past_it = 0x00002140;"]
+
 
 def test_export_rom_aligns_delay_slot_boundary_and_linker_layout(tmp_path, monkeypatch):
     """#420: on Demo Quest 64, splat's create_config places `[0x8EB0, data]` 4 bytes before the end of

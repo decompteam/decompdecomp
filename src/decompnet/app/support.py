@@ -12,6 +12,7 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import nullcontext
 from importlib import resources
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from .. import compiler, hostenv, toolchains
 from ..agents import get as agent_kind
 from ..agents import kind_id
 from ..agents.api import API_PRESETS, endpoint_entry
+from ..forks.project import replace_file
 from ..network import NetworkError
 from ..rom import RomError
 from .agents import PER_SESSION
@@ -136,12 +138,18 @@ class Jobs:
         self.log_path = log_path
         self.logger = file_log(log_path) if log_path else logging.getLogger("decompdecomp")
 
-    def start(self, kind: str, fn, *, meta: dict | None = None) -> str:
+    def start(self, kind: str, fn, *, meta: dict | None = None, undo=None) -> str:
+        """Run `fn(log)` in the background. `undo(slug)` removes the project a cancelled job had already made: the
+        engine names it with `log.created(slug)` when it adds a new one, never for one that was there before."""
         jid = uuid.uuid4().hex[:JOB_ID_CHARS]
         job = {"id": jid, "kind": kind, "state": "running", "log": [], "result": None, "error": None,
                "progress": None, "t": time.time(), "meta": dict(meta) if meta else {}, "dismissed": False}
         cancel = threading.Event()
         with self._lock:
+            if kind in PROJECT_JOB_KINDS:  # tried again: the failed tries before it leave the sidebar
+                for old in self.jobs.values():
+                    if old["kind"] == kind and old["state"] == "error" and old["meta"] == job["meta"]:
+                        old["dismissed"] = True
             self.cancel_events[jid] = cancel
             self.jobs[jid] = job
         logger = self.logger
@@ -160,12 +168,18 @@ class Jobs:
             check_cancel()
             job["progress"] = dict(value)
 
+        def created(slug: str) -> None:
+            job["created"] = slug
+
         log.progress = progress
+        log.created = created
         log.check_cancel = check_cancel
 
         def run():
             try:
-                result = fn(log)
+                # Ghidra, git and compilers stop with the import they work for, not when they're done
+                with compiler.cancellable(check_cancel) if kind in PROJECT_JOB_KINDS else nullcontext():
+                    result = fn(log)
                 with self._lock:
                     check_cancel()
                     job["result"] = result
@@ -173,6 +187,11 @@ class Jobs:
                 logger.info("job %s %s done in %.0fs", kind, jid, time.time() - job["t"])
             except BaseException as e:  # noqa: BLE001  a job must end, whatever went wrong
                 if cancel.is_set():
+                    if undo and job.get("created"):
+                        try:
+                            undo(job["created"])
+                        except Exception:  # the job must end all the same
+                            logger.exception("couldn't remove the project a cancelled %s made", kind)
                     with self._lock:
                         job["error"] = "Cancelled."
                         job["state"] = "cancelled"
@@ -233,6 +252,7 @@ class Jobs:
                 "title": meta.get("title") or DEFAULT_JOB_TITLES.get(job["kind"], "Importing game"),
                 "platform_short": meta.get("platform_short") or "",
                 "state": state,
+                "slug": job.get("created"),  # the project it made already, still being worked on
                 "step": step,
                 "error": error,
                 "started": job["t"],
@@ -266,7 +286,7 @@ class Settings:
                 os.chmod(tmp, 0o600)
             except OSError:
                 pass
-            os.replace(tmp, self.path)
+            replace_file(tmp, self.path)  # (Windows refuses the move while a reader has the file open)
 
     def accounts(self) -> list[dict]:
         return [a for a in self.data.get("agent_accounts") or [] if isinstance(a, dict) and a.get("id")]

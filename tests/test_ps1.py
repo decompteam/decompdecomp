@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -465,3 +466,122 @@ def test_every_game_function_matches(demo):
     source = (GAME / "game.c").read_text()
     scores = {name: net.attempt(agent, name, csource.get(source, name), slug)["score"] for name in FUNCTIONS}
     assert all(score == 0 for score in scores.values()), scores
+
+
+OVERLAYS_AT = 0x80040000  # where both overlays of the export's tests load
+NAMED_AT, SHARED_AT = OVERLAYS_AT + 0x60, OVERLAYS_AT + 0xB0  # data in overlay b only (a has code there), data in both
+
+
+def _import_two_overlays(net, monkeypatch, first_a: bytes, first_b: bytes) -> str:
+    """A program and two overlays at one address, each starting with the function given: imported with GCC 2.7.2."""
+    from decompnet.rom import Picked
+
+    def load(addr: int) -> list[int]:  # lui v0, %hi(addr); lw v0, %lo(addr)(v0)
+        return [0x3C020000 | addr + 0x8000 >> 16, 0x8C420000 | addr & 0xFFFF]
+
+    pack = lambda words: struct.pack(f"<{len(words)}I", *words)  # noqa: E731
+    end = [0x03E00008, 0]
+    a = first_a.ljust(0x10, b"\0") + _overlay(OVERLAYS_AT + 0x10, 4) + pack([*load(SHARED_AT), *end]) + pack(range(0x101, 0x109))
+    b = first_b.ljust(0x10, b"\0") + pack([*load(NAMED_AT), *end, *load(SHARED_AT), *end, *end, *end]) + pack(range(0x201, 0x221))
+    main = _exe(_overlay(LOAD, 12) + pack([0x27BDFFE8, 0xAFBF0014, 0x0C000000 | OVERLAYS_AT >> 2 & 0x03FFFFFF, 0,
+                                           0x8FBF0014, 0x27BD0018, *end]))
+    info = PS1.read_game(main).info
+    monkeypatch.setattr(type(PS1), "read_game", lambda self, file, name=None: Picked(
+        "ps", main, "game.exe", info, False, overlays=[("a", a, OVERLAYS_AT, 0, [(0, "c"), (0xA0, "data")]),
+                                                       ("b", b, OVERLAYS_AT, 0, [(0, "c"), (0x40, "data")])]))
+    return net.import_rom(main, confirmed=True, toolchain="gcc-2.7.2-psx", log=lambda *_: None)
+
+
+def test_two_overlays_at_one_address_are_exported_each_with_its_own(tmp_path, monkeypatch):
+    """#499's review: the export knew a function by its address alone, so an overlay's functions got the names, sizes
+    and matched C of the overlay after it at the same address, and names given to an overlay's data went missing."""
+    import importlib.util
+
+    from decompnet.app.engine import RomNetwork
+    from decompnet.rom import export, match
+    from decompnet.rom.link import LinkResult
+
+    from .test_export import _synthetic_rom_obj
+
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    one, two = struct.pack("<2I", 0x03E00008, 0x24020001), struct.pack("<2I", 0x03E00008, 0x24020002)
+    slug = _import_two_overlays(net, monkeypatch, one, two)
+    agent, _ = net.local_agent("agent")
+    for old, new in ((f"func_{OVERLAYS_AT:08X}", "alpha"), (f"D_{NAMED_AT:08X}", "g_party"), (f"D_{SHARED_AT:08X}", "g_both")):
+        assert net.rename_symbol(agent, slug, old, new).startswith("✅")
+    rows = {r["name"]: dict(r) for r in net.store.all("SELECT name, vram, size, rom_offset FROM functions")}
+    beta = f"ovl_b_func_{OVERLAYS_AT:08X}"
+    with net.store.tx() as db:
+        for name in ("alpha", beta):
+            db.execute("UPDATE functions SET status='matched', matched_source=? WHERE name=?", (f"int {name}(void);", name))
+    monkeypatch.setattr(net, "_compile", lambda proj, header, source, row: SimpleNamespace(
+        ok=True, obj=_synthetic_rom_obj([(row["name"], row["target"])]), language="c", log=""))
+    monkeypatch.setattr(match, "link", lambda *_: LinkResult(object(), True, [], {}))
+    real_run = subprocess.run
+    monkeypatch.setattr(export.subprocess, "run", lambda argv, *args, **kwargs: SimpleNamespace(
+        returncode=0, stdout="identical", stderr="") if argv[-1] == "build.py" else real_run(argv, *args, **kwargs))
+    tree = Path(net.export_rom(slug, log=lambda *_: None)["path"])
+
+    build = json.loads((tree / "build.json").read_text(encoding="utf-8"))
+    assert "--allow-multiple-definition" in build["ld_flags"]
+    exported = {f["name"]: f for f in build["functions"]}
+    assert {n: f["rom"] for n, f in exported.items()} == {n: r["rom_offset"] for n, r in rows.items()}
+    for name, seg in (("alpha", "ovl_a"), (beta, "ovl_b")):
+        assert exported[name]["c"] == f"src/{seg}/{name}.c"
+        assert f"int {name}(void);" in (tree / "src" / seg / f"{name}.c").read_text(encoding="utf-8")
+
+    spec = importlib.util.spec_from_file_location("exported_overlays", tree / "build.py")
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    assert all(script.asm_end(f) == rows[n]["vram"] + rows[n]["size"] for n, f in exported.items()
+               if n not in ("alpha", beta))  # (padding follows those two)
+    _, provides, placed = script.objects()
+    # a gap at one address in both overlays goes to each overlay's own section
+    gaps = [(OVERLAYS_AT + 0x20, build["segments"][k]["start"] + 0x20, f"gap_{k}.o") for k in (-2, -1)]
+    text = script.linker_script(provides, placed, gaps)
+    for k, name, seg in ((-2, "alpha", "ovl_a"), (-1, beta, "ovl_b")):
+        section = re.search(rf"\.{seg} 0x{OVERLAYS_AT:08X} : .*?\n    \}}", text, re.S)[0]
+        assert f". = 0x0; build/src/{seg}/{name}.o(.text)" in section
+        assert re.findall(r"gap_\S+\.o", section) == [f"gap_{k}.o"]
+        assert {part for part in re.findall(r"build/\w+/(?:\w+/)?(ovl_\w)/", section)} == {seg}
+
+    # what ld would check: every name used is defined, and a name defined twice is at one address
+    at: dict[str, set[int]] = {n: {a} for n, a in build["symbols"].items()} | {n: {exported[n]["vram"]} for n in ("alpha", beta)}
+    used, linked = set(), [tree / f["asm"] for n, f in exported.items() if n not in ("alpha", beta)]
+    for path in [*linked, *(tree / "asm" / "data").glob("**/*.s")]:
+        asm = path.read_text(encoding="utf-8")
+        for name, addr in re.findall(r"^[dg]label (\w+)\n\s*/\* [0-9A-F]+ ([0-9A-F]{8})", asm, re.M):
+            at.setdefault(name, set()).add(int(addr, 16))
+        used |= set(re.findall(r"%(?:hi|lo)\((\w+)", asm)) | set(re.findall(r"\bjal\s+(\w+)", asm))
+    assert {"g_party", "g_both"} <= used <= at.keys() and all(len(found) == 1 for found in at.values())
+    assert "dlabel g_party" in (tree / "asm/data/ovl_b/000040.data.s").read_text(encoding="utf-8")
+    for data in ("ovl_a/0000A0", "ovl_b/000040"):
+        assert "dlabel g_both" in (tree / f"asm/data/{data}.data.s").read_text(encoding="utf-8")
+
+
+@needs_demo
+def test_a_game_with_two_overlays_at_one_address_rebuilds(tmp_path, monkeypatch):
+    """The whole build, linked: a matched function at the same address in both overlays, and data both have there."""
+    from io import BytesIO
+
+    from elftools.elf.elffile import ELFFile
+
+    from decompnet.app.engine import RomNetwork
+    from decompnet.compiler import compile_source
+    from decompnet.project import compiler_config
+
+    compiler = {"toolchain": "gcc-2.7.2-psx", "flags": PS1.default_flags("gcc-2.7.2-psx", 0)}
+    names = (f"func_{OVERLAYS_AT:08X}", f"ovl_b_func_{OVERLAYS_AT:08X}")
+    sources = {name: f"int {name}(void) {{ return {k}; }}" for k, name in enumerate(names, 1)}
+    code = []
+    for name, source in sources.items():  # the games' own bytes for them: what the compiler makes
+        elf = ELFFile(BytesIO(compile_source(compiler_config(tmp_path, {"compiler": compiler}), "", source).obj))
+        size = next(s["st_size"] for s in elf.get_section_by_name(".symtab").iter_symbols() if s.name == name)
+        code.append(elf.get_section_by_name(".text").data()[:size])
+    net = RomNetwork(tmp_path / "app.db", tmp_path)
+    slug = _import_two_overlays(net, monkeypatch, *code)
+    agent, _ = net.local_agent("agent")
+    for name, source in sources.items():
+        assert net.attempt(agent, name, source, slug)["matched"]
+    out = net.export_rom(slug, log=lambda *_: None)
+    assert out["identical"] and out["matched"] == 2 and not out["fallback"], out

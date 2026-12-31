@@ -30,6 +30,7 @@ from pathlib import Path
 from elftools.common.exceptions import ELFError
 
 from .. import arch, classes, coffobj, consoles, similarity, structs, toolchains
+from ..compiler import cancel_check
 from ..forks import (
     convention,
     csource,
@@ -56,7 +57,8 @@ from ..forks.project import (
     project_macro,
     replace_file,
 )
-from ..hostenv import NO_WINDOW, shown_path
+from ..hostenv import remove_tree, shown_path
+from ..limits import run_cancellable
 from ..network import (
     GAME_CODE,
     IN_BUILD,
@@ -889,17 +891,28 @@ class ForkEngine:
             if json.loads(p["config"]).get("repo_url") == url:
                 log(f"already forked as {p['slug']}")
                 return p["slug"]
-        base = _slug(name or url.rstrip("/").split("/")[-1])
+        title = name or re.split(r"[\\/]", url.rstrip("\\/"))[-1]  # (a folder of the user's has Windows' separators there)
+        base = _slug(title)
         slug = self._free_slug(base)
         dest = self.net.workspace / slug
         log(f"cloning {url}")
-        res = subprocess.run(["git", "clone", "--depth", "1", "--recurse-submodules", "--shallow-submodules", url, str(dest)],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-                             creationflags=NO_WINDOW)
+        dest.mkdir(parents=True)  # ours from here: only a folder this clone made is ever removed again
+        try:
+            cfg = self._clone_into(dest, url, platform, version, log)
+            self._register(slug, title, f"fork of {url}", dest, cfg, f"cloned {url}")
+        except BaseException:  # failed or cancelled (#501): nothing of it stays
+            remove_tree(dest)
+            raise
+        getattr(log, "created", lambda slug: None)(slug)
+        return slug
+
+    def _clone_into(self, dest: Path, url: str, platform: str, version: str | None, log) -> dict:
+        """Clone a public decomp into `dest` and put it on its own branch. Returns the new project's settings."""
+        res = run_cancellable(["git", "clone", "--depth", "1", "--recurse-submodules", "--shallow-submodules", url, str(dest)],
+                              cancel_check(), stdin=subprocess.DEVNULL,
+                              env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
         if res.returncode != 0:
             from ..forks import policy
-            shutil.rmtree(dest, ignore_errors=True)
             raise NetworkError(policy.git_trouble(res.stderr))
         fp = ForkProject(dest)
         fp.git("checkout", "-q", "-b", "decomp-wtf")
@@ -908,9 +921,8 @@ class ForkEngine:
         version = version if version in versions else (versions[0] if versions else version)
         cfg = {"kind": "fork", "repo_url": url, "platform": platform, "version": version, "fork_kind": kind,
                "ready": False, "legal": {"basis": "personal-copy", "license": "the project's own license"}}
-        self._register(slug, name or url.rstrip("/").split("/")[-1], f"fork of {url}", dest, cfg, f"cloned {url}")
         log(f"cloned into {dest} ({kind} project)")
-        return slug
+        return cfg
 
     def _free_slug(self, base: str) -> str:
         slug, n = base, 2
@@ -955,7 +967,7 @@ class ForkEngine:
                 logging.getLogger("decompdecomp").info(said)  # (not `log`: a cancelled import's raises)
                 if e.args == (str(e),):  # a sentence, which the user reads as it is
                     e.args = (f"{e}\n\n{said}",)
-            shutil.rmtree(dest, ignore_errors=True)
+            remove_tree(dest)
             raise
         cfg = {"kind": "fork", "origin": "scratch", "repo_url": None, "platform": facts["platform"],
                "version": facts["id"], "fork_kind": "manifest", "ready": False, "compiler": facts["compiler"],
@@ -965,6 +977,7 @@ class ForkEngine:
                          "confirmed_at": time.time()}}
         self._register(slug, facts["title"], f"{consoles.name(facts['platform'])} game {facts['id']}, from scratch",
                        dest, cfg, f"started {facts['id']} from scratch")
+        getattr(log, "created", lambda slug: None)(slug)
         self.check(slug, log=log)
         return slug
 

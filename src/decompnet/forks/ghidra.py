@@ -19,8 +19,8 @@ from importlib import resources
 from pathlib import Path
 
 from .. import toolchains
-from ..hostenv import NO_WINDOW
-from ..limits import capped, default_cap, killed_for_memory
+from ..compiler import cancel_check
+from ..limits import capped, default_cap, killed_for_memory, run_cancellable
 from .project import ForkError
 
 JAVA_NEEDED = 21  # what the pinned Ghidra needs
@@ -73,8 +73,7 @@ def _run_script(binary: Path, script: str, timeout: float, *, analyse: bool = Tr
                 "-postScript", script, str(out), "-deleteProject", *([] if analyse else ["-noanalysis"])]
         try:
             # (stop_all: a decompiler process killed at the cap is Ghidra's to replace, not the end of the analysis)
-            res = subprocess.run(capped(argv, stop_all=False), capture_output=True, text=True, timeout=timeout, env=_env(),
-                                 encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
+            res = run_cancellable(capped(argv, stop_all=False), cancel_check(), timeout, env=_env())
         except subprocess.TimeoutExpired:
             return []
         except OSError as e:

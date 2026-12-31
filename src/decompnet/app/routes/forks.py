@@ -64,7 +64,7 @@ def register(app: App) -> None:
             settings.data["last_project"] = slug
             settings.save()
             return {"slug": slug}
-        return JSONResponse({"job": jobs.start("fork", work, meta=meta)})
+        return JSONResponse({"job": jobs.start("fork", work, meta=meta, undo=app.undo_import)})
 
     def fork_of(slug: str):
         if not net.fork_slug(slug):
