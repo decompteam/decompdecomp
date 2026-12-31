@@ -869,3 +869,19 @@ def test_a_hold_is_written_again_only_under_half_its_time(rig, monkeypatch, hold
     assert after(8, now - 1) == (7, now, now + ttl)  # (whoever held it: it ran out)
     with pytest.raises(NetworkError, match='claimed by'):
         after(8, now + 60)
+
+
+def test_recipe_preview_notes_fakematch_tricks_on_exact_match(rig):
+    """An apply=False preview that hits 100% through a fakematch trick notes it immediately, and accepts MIPS
+    register variables like asm("$zero") / asm("$4") via the shared REGISTER_VARIABLE pattern."""
+    out_clean = compile_tools.try_recipes(rig.net, rig.agent, 'test', 'work', revision(rig), recipes())
+    assert 'fakematch' not in out_clean.lower()
+
+    trick_recipes = [{'name': 'trick', 'edits': [{'old': 'return x + 1;', 'new': 'x = x; return x + 2;'}]}]
+    out_trick = compile_tools.try_recipes(rig.net, rig.agent, 'test', 'work', revision(rig), trick_recipes)
+    assert 'fakematch tricks in trick' in out_trick and 'a self-assignment' in out_trick
+
+    reg_recipes = [{'name': 'mips_reg', 'edits': [{'old': 'return x + 1;',
+                                                   'new': 'register int r asm("$zero") = x; return r + 2;'}]}]
+    out_reg = compile_tools.try_recipes(rig.net, rig.agent, 'test', 'work', revision(rig), reg_recipes)
+    assert 'mips_reg: 100' in out_reg and 'fakematch' not in out_reg.lower()

@@ -26,13 +26,13 @@ What moves the output
   Match the shifts in the target by choosing types.
 - Loop shape: `for`, `while` and `do {} while` produce different block layouts.
 - `if (a) { if (b) }` against `if (a && b)`, early returns against one exit.
-- Temporaries: introduce or remove one; reuse a variable for two values.
+- Intermediate values: put back a named intermediate variable or inline one back, rather than adding dummy
+  temporaries or reusing one variable for unrelated values (guide `rules`).
 - Casts like `(u16)`/`(s32)` on subexpressions change when truncation happens.
 - `register u32 x asm("r4")` pins a variable to a register; pret projects use it sparingly where nothing else works.
   Prefer natural code first.
 
-Project conventions (pret style): `gSomething` globals, `sSomething` statics, `Task_*` callbacks, `FAKEMATCH` and
-`NONMATCHING` markers for hacks. Look at how matched files in the project write similar code before inventing a
-trick.
+Project conventions (pret style): `gSomething` globals, `sSomething` statics, `Task_*` callbacks. Look at how
+matched files in the project write similar code before inventing a trick (guide `rules`).
 
 Calls into the BIOS use `swi`; the project wraps them (`CpuSet`, `LZ77UnCompVram`...): use the wrappers.

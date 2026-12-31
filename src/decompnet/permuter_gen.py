@@ -11,10 +11,11 @@ In, on stdin, one job per line, each a JSON object:
     family    base, ido, gcc or mwcc: the weights decomp-permuter tuned per compiler (default_weights.toml)
     seed      any number: the same job gives the same variants
     count     how many variants to write
-Out, on stdout, one JSON object per line: {"variant": C} for each variant, distinct and none the source itself,
-each the function alone plus whatever the randomizer added beside it (a helper it inlined code into); or
-{"error": why} when the C can't be read; then {"done": true}, and the next job. It runs for as long as its stdin
-is open, so a header is parsed once per C a turn starts from: a second for a header of 300 KB.
+Out, on stdout, one JSON object per line: {"base": C} for the source itself as decomp-permuter expanded and printed
+it (so the caller compares variants against the same normalized baseline), {"variant": C} for each variant, distinct
+and none the source itself, each the function alone plus whatever the randomizer added beside it (a helper it inlined
+code into); or {"error": why} when the C can't be read; then {"done": true}, and the next job. It runs for as long as
+its stdin is open, so a header is parsed once per C a turn starts from: a second for a header of 300 KB.
 
 decomp-permuter reads C through pycparser, which knows neither comments nor the preprocessor: comments go, and so
 do the header's preprocessor lines (as for m2c's context, seeds.py), and the source's, which each variant gets back
@@ -608,7 +609,9 @@ def main() -> int:
             second, different declaration would only fail to compile."""
             return to_c(c_ast.FileAST(ast.ext[ast.ext.index(seam) + 1:]))
 
-        seen = {own_part(first.ast)}  # the source as decomp-permuter prints it: not a variant
+        base_printed = own_part(first.ast)
+        seen = {base_printed}  # the source as decomp-permuter prints it: not a variant
+        yield {"base": directives + msvc.restore(base_printed)}
         cand = first
         for _ in range(count * TRIES_PER_VARIANT):
             if len(seen) > count:

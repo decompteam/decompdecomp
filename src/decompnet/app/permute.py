@@ -34,7 +34,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .. import consoles, permuter_gen, scoring, seeds, toolchains
+from .. import consoles, fakematch, permuter_gen, scoring, seeds, toolchains
 from ..hostenv import NO_WINDOW
 from ..network import NetworkError
 from ..permuter import mutate
@@ -111,6 +111,7 @@ class Generator:
                                      creationflags=NO_WINDOW | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
         # Windows select() accepts sockets only. A reader thread also gives pipe reads a deadline there.
         self._lines = queue.Queue()
+        self.last_base: str | None = None
         threading.Thread(target=self._read, daemon=True, name="permuter-output").start()
 
     def _read(self) -> None:
@@ -122,7 +123,9 @@ class Generator:
 
     def batch(self, job: dict) -> list[str] | None:
         """Variants of a function's C (the job's fields: permuter_gen.py), or None when the generator can't read
-        the C, has stopped or doesn't answer: then the simple rewrites take over."""
+        the C, has stopped or doesn't answer: then the simple rewrites take over. Also records `self.last_base`:
+        the source as decomp-permuter expanded and pretty-printed it, when the generator reports it."""
+        self.last_base = None
         try:
             self.proc.stdin.write(json.dumps(job).encode() + b"\n")
             self.proc.stdin.flush()
@@ -152,6 +155,8 @@ class Generator:
             if "error" in out:  # read on to its "done": the next job's answers start after it
                 log.info("permuter: decomp-permuter can't read %s: %s", job["function"], str(out["error"])[:300])
                 variants = None
+            elif variants is not None and isinstance(out.get("base"), str):
+                self.last_base = out["base"]
             elif variants is not None and isinstance(out.get("variant"), str):
                 variants.append(out["variant"])
     def _line(self, deadline: float):
@@ -313,7 +318,7 @@ class Permuter:
                     gen = Generator()
                 except OSError as e:  # its environment is broken: the simple rewrites still work
                     log.info("permuter: decomp-permuter didn't start: %s", e)
-            start_src = best_src = cur_src = fn["best_source"]
+            start_src = start_base = best_src = cur_src = fn["best_source"]
             best = cur = fn["best_score"]
             deadline = self._turn_deadline()
             batches = misses = 0
@@ -331,6 +336,11 @@ class Permuter:
                         gen.close()
                         gen = None
                         continue
+                    # Compare variants against the generator's own expanded/pretty-printed baseline for `start_src`,
+                    # not the raw source: macro expansion (e.g. `MATCH_VOLATILE`) and printing must not look like an
+                    # added trick.
+                    if base is start_src and (printed := getattr(gen, "last_base", None)) is not None:
+                        start_base = printed
                     if not batch:  # nothing new left to write from this C
                         break
                 else:  # one simple rewrite, mostly of the last C kept
@@ -342,6 +352,11 @@ class Permuter:
                 for cand in batch:
                     if cand is None or time.monotonic() >= deadline or st.stop.is_set():
                         break
+                    if fakematch.added(start_base, cand):
+                        # a rewrite that steers the compiler with a trick (a `volatile` local, an empty block, `+ 0`)
+                        # isn't judged: a match through one would be saved as the function's C, and it hides the
+                        # source it stands for (guide("rules")); the permuter's job is the original's shape
+                        continue
                     st.add(variants=1)
                     try:
                         score = self._score(agent, proj, fn, cand, best, fork)

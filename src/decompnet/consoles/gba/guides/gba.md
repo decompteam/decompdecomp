@@ -25,7 +25,8 @@ Matching agbcc
 - Narrow types matter: every `u8`/`s16` local or parameter gets truncation shifts after arithmetic; `int` doesn't.
 - Loop shape (`for`, `while`, `do {} while`), `if (a) { if (b) }` against `if (a && b)`, and early returns against
   one exit all change the block layout.
-- Casts on subexpressions change where truncation happens. Try one more or one fewer temporary.
+- Casts on subexpressions change where truncation happens. Keep intermediate variables meaningful rather than adding
+  dummy temporaries (guide `rules`).
 - `register u32 x asm("r4")` pins a variable to a register. Use it only when natural C gets close and nothing else
   works, as pret's decomps do.
 

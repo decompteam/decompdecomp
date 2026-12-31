@@ -917,3 +917,100 @@ def test_a_source_the_project_refuses_is_one_line_in_the_log(tmp_path, caplog, m
     assert caplog.records[-1].exc_info is None
     # the same best attempt is refused every time: its other turns go too
     assert net.store.one("SELECT permuted FROM functions WHERE id=1")["permuted"] == permute.MAX_TURNS
+
+
+def test_a_variant_that_adds_a_trick_isnt_judged(monkeypatch):
+    """decomp-permuter's rewrites may steer the compiler with a trick (a `volatile` local, `register`, `+ 0`, an empty
+    block); a match through one would be saved as the function's C and hide the source it stands for (fakematch.py)."""
+    net = FakeNet()
+    trick = SOURCE.replace("s32 b = a + 1;", "volatile s32 b = a + 1;")
+    reg = SOURCE.replace("s32 b = a + 1;", "register s32 b = a + 1;")
+    real = SOURCE.replace("return b * 2;", "return (b * 2);")
+    p = ScriptedPermuter(net, {trick: 0, reg: 0, real: 0})
+    batches(monkeypatch, [trick, reg, real])
+    st = State()
+    p._permute(AGENT, net.project_row("game"), net.function(), st)
+    assert p.judged == [real] and (st.variants, st.matched) == (1, 1)
+
+
+def test_permuter_compares_variants_against_generators_expanded_base(tmp_path, monkeypatch):
+    """When `permuter_gen.py` expands macros (`MATCH_VOLATILE`) or splits multi-declarator lines, `Generator.batch`
+    records its printed `base` so variants that add no new trick are still judged, while ones adding a trick are not."""
+    from decompnet import fakematch
+
+    net = FakeNet()
+    start = "s32 f(s32 a) {\n    MATCH_VOLATILE s32 x = a + 1;\n    return x * 2;\n}\n"
+    with net.store.tx() as db:
+        db.execute("UPDATE functions SET best_source=? WHERE id=1", (start,))
+    printed_base = "s32 f(s32 a)\n{\n  volatile s32 x = a + 1;\n  return x * 2;\n}\n"
+    clean_variant = "s32 f(s32 a)\n{\n  volatile s32 x = 1 + a;\n  return x * 2;\n}\n"
+    trick_variant = "s32 f(s32 a)\n{\n  volatile s32 x = a + 1;\n  volatile s32 t = x;\n  return t * 2;\n}\n"
+    script = tmp_path / "base_gen.py"
+    script.write_text(
+        "import json, sys\n"
+        f"BASE = {printed_base!r}\n"
+        f"VARIANTS = [{trick_variant!r}, {clean_variant!r}]\n"
+        "for line in sys.stdin:\n"
+        "    if not line.strip(): continue\n"
+        "    print(json.dumps({'base': BASE}))\n"
+        "    for v in VARIANTS:\n"
+        "        print(json.dumps({'variant': v}))\n"
+        "    print(json.dumps({'done': True}), flush=True)\n"
+    )
+    gen = permute.Generator([sys.executable, str(script)])
+    try:
+        vs = gen.batch({"header": "", "source": start, "function": "f", "family": "gcc", "seed": 1, "count": 2})
+        assert vs == [trick_variant, clean_variant] and gen.last_base == printed_base
+    finally:
+        gen.close()
+
+    real_gen = permute.Generator
+    monkeypatch.setattr(permute, "available", lambda: True)
+    monkeypatch.setattr(permute, "Generator", lambda: real_gen([sys.executable, str(script)]))
+    p = ScriptedPermuter(net, {trick_variant: 0, clean_variant: 0})
+    st = State()
+    p._permute(AGENT, net.project_row("game"), net.function(), st)
+    assert p.judged == [clean_variant] and (st.variants, st.matched) == (1, 1)
+    assert not fakematch.added(printed_base, clean_variant) and fakematch.added(printed_base, trick_variant)
+
+
+@needs_tool
+@pytest.mark.parametrize("source", [
+    "s32 f(s32 a) {\n    register s32 x, y;\n    x = a + 1;\n    y = x * 2;\n    return x + y;\n}\n",
+    "s32 f(s32 a) {\n    volatile s32 x, y;\n    x = a + 1;\n    y = x * 2;\n    return x + y;\n}\n",
+    "s32 f(s32 a) {\n    MATCH_VOLATILE s32 x = a + 1;\n    return x * 2;\n}\n",
+])
+def test_decomp_permuter_judges_clean_variants_with_multi_declarators_and_macros(source, monkeypatch):
+    """End-to-end with pinned decomp-permuter: pretty-printing `register`/`volatile s32 x, y;` onto two lines and
+    expanding `MATCH_VOLATILE` must not make every variant look like an added trick."""
+    from decompnet import fakematch
+
+    net = FakeNet()
+    net._context = lambda project_id, unit: {"header": HEADER + "#define MATCH_VOLATILE volatile\n", "version": 1}
+    with net.store.tx() as db:
+        db.execute("UPDATE functions SET best_source=? WHERE id=1", (source,))
+    # Run exactly one 60-variant batch through the real permuter_gen.py and Permuter._permute
+    real_gen = permute.Generator
+    seen_base = []
+
+    class OneBatch(real_gen):
+        def __init__(self):
+            super().__init__()
+            self._ran = False
+
+        def batch(self, job):
+            if self._ran:
+                return []
+            self._ran = True
+            res = super().batch({**job, "count": 60})
+            seen_base.append(self.last_base)
+            return res
+
+    monkeypatch.setattr(permute, "Generator", OneBatch)
+    p = ScriptedPermuter(net, {})
+    st = State()
+    p._permute(AGENT, net.project_row("game"), net.function(), st)
+    assert seen_base and seen_base[0] is not None
+    # Before fixing declarator counting & normalized baseline, these judged only 3, 3, and 0 of 60 variants
+    assert len(p.judged) >= 20
+    assert all(not fakematch.added(seen_base[0], v) for v in p.judged)

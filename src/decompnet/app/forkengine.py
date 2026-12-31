@@ -29,7 +29,7 @@ from pathlib import Path
 
 from elftools.common.exceptions import ELFError
 
-from .. import arch, classes, coffobj, consoles, similarity, structs, toolchains
+from .. import arch, classes, coffobj, consoles, fakematch, similarity, structs, toolchains
 from ..forks import (
     convention,
     csource,
@@ -94,8 +94,9 @@ _CHEAT = re.compile(r"\b(__asm__|__asm|asm|_asm)\b|INCLUDE_ASM|GLOBAL_ASM|INCLUD
 
 
 # `register int x asm("r4");` binds a variable to a register: an accepted matching technique (pret's GBA
-# projects use it), not assembly code, so it doesn't count as inline asm.
-_REGVAR = re.compile(r"\b(?:asm|__asm__|__asm)\s*\(\s*\"\$?[a-z]{1,2}\d{0,2}\"\s*\)", re.I)
+# projects use it), not assembly code, so it doesn't count as inline asm. MIPS's numeric `asm("$4")` and
+# `asm("$zero")` are too. The fakematch check (fakematch.py) reads register variables with the same pattern.
+_REGVAR = fakematch.REGISTER_VARIABLE
 
 
 # A typed extern with an assembler *name* changes linkage only; it emits no assembly.
@@ -264,6 +265,10 @@ class _TreeLock:
 
 
 BATCH_UNITS = 16  # units one run of a project's build takes at most
+# How a fork's helper replaces a fakematch's C (fakematch.note): a matched function's rewrite is kept only if it matches
+FORK_AGAIN = ("The match is committed. If you can see the real form now, compile_and_diff it: a version "
+              "that still matches replaces this one. Otherwise add_note what you suspect, and polishing shows these "
+              "lines again.")
 LOST_SHOWN = 10  # matched functions a build tools change that was taken back names in the project's feed
 DATA_INDEX_PROJECTS = 4  # projects whose data-symbol index is kept in memory at once
 
@@ -2718,8 +2723,8 @@ class ForkEngine:
                 text = path.read_text(errors="replace", encoding="utf-8")
             except OSError:
                 continue
-            _, span = self._find(text, names)
-            if span:
+            span, parked = self._visible_span(fp, text, names)
+            if span and not parked:
                 return text[csource.comment_above(text, span[0]) if comment else span[0]:span[1]]
             for inc in _SOURCE_INCLUDE.findall(text):
                 todo += [p for p in (fp.root / inc, fp.root / "src" / inc, path.parent / inc) if p.is_file()][:1]
@@ -2947,6 +2952,19 @@ class ForkEngine:
             if span:
                 return n, span
         return None, None
+
+    def _visible_span(self, fp: ForkProject, text: str,
+                      names: list[str]) -> tuple[tuple[int, int] | None, tuple[int, str] | None]:
+        """The span of `names`'s definition that the build sees, and `(line, directive)` when the only definition in
+        `text` is parked inside an `#if` branch the build leaves out. A parked draft before the build's own definition
+        (e.g. `#ifdef PARKED_DRAFTS` / `#else`) is skipped in favour of the visible one."""
+        hit, span = self._find(text, names)
+        if span is None:
+            return None, None
+        parked = self._hidden(fp, text, span[0])
+        if parked and (seen := self._seen_beside(fp, text, span, hit, names)):
+            return seen, None
+        return span, parked
 
     @classmethod
     def _seen_beside(cls, fp: ForkProject, text: str, span: tuple[int, int], hit: str,
@@ -3786,13 +3804,8 @@ class ForkEngine:
         except OSError:
             before = ""
         includes, before_lines, after_lines = _around(source, span, before, unit.source)
-        hit, old_span = self._find(before, names)
+        old_span, parked = self._visible_span(fp, before, names)
         base, carried = before, ""  # what the new definition goes into; what of the parked copy goes with it
-        parked = self._hidden(fp, before, old_span[0]) if old_span else None
-        if parked and (seen := self._seen_beside(fp, before, old_span, hit, names)):
-            # a draft parked in `#ifdef` before the build's own definition in its `#else`: the one the build sees
-            # is the one tried (the parked one taken out, a new one put in, the visible one stayed: defined twice)
-            old_span, parked = seen, None
         if parked:
             # parked in an #if branch the build leaves out: written there, the compile was judged on other code,
             # and moved out with edit_file it was refused when it broke a matched neighbour (where whole-program
@@ -3924,6 +3937,18 @@ class ForkEngine:
             # the same file as an earlier compile of this function made, nothing it depends on changed since: that
             # compile's result, not another build
             agents_try = keep and quiet is None and not was_matched
+            if was_matched:
+                # a rewrite of a matched function replaces it when it still matches (FORK_AGAIN sends helpers here):
+                # one that adds a trick the matching definition doesn't have would be committed as the function's
+                # C, so it's refused before anything is written or built. Use _visible_span so a parked draft before
+                # the build's own definition isn't mistaken for what matches.
+                old_span, parked = self._visible_span(fp, before, names)
+                matching = before[old_span[0]:old_span[1]] if old_span and not parked else ""
+                if (added := fakematch.added_findings(matching, code)):
+                    raise NetworkError(f"{fn['name']} already matches, and your version adds a trick that steers the "
+                                       "compiler, which the matching one doesn't have:\n"
+                                       + fakematch.listing(added) + "\nThe matching one stays. "
+                                       "Send a version without the trick (guide(\"rules\")).")
             # (an LTCG project's driver and stand-ins are part of what the unit builds with: harness/<unit>.*.cpp)
             harness = "".join(p.read_text(errors="replace", encoding="utf-8")
                               for p in sorted((fp.root / "harness").glob(f"{unit.name}.*.cpp")))
@@ -4119,7 +4144,7 @@ class ForkEngine:
                                                         f"Decompiled by {agent.name} with decompdecomp.")
                 return {"text": f"✅ MATCH! {fn['name']} is 100% identical to the original. Committed to git in the "
                                 f"project. Call claim_function for the next one.{_renamed_note(d)}"
-                                f"{self.net.dependents_note(fn['id'])}"
+                                f"{self.net.dependents_note(fn['id'])}{fakematch.note(code, FORK_AGAIN)}"
                                 f"{self._file_done(slug, proj, fp, unit, d.unit_scores, agent)}", "score": 0,
                         "matched": True}
         stall = self.net.stall_note(fn["id"], agent.id)
@@ -4970,6 +4995,80 @@ class ForkEngine:
             return existed, text, replace_once(text, old, new, path)
         return existed, text, text.rstrip("\n") + ("\n" if text else "") + new.strip("\n") + "\n"
 
+    def _check_edit_tricks(self, proj, fp: ForkProject, units: list, bases: dict, text: str, updated: str) -> None:
+        """Refuse an `edit_file` of a unit source that adds a fakematch trick to an already-matched function whose
+        visible definition changed, before anything is written or built. Scans `text` and `updated` in one pass each
+        (`csource.index`) so large files with hundreds of matched functions stay O(file size)."""
+        if text == updated:
+            return
+        matched: list[tuple[dict, list[str]]] = []
+        for u in units:
+            before_scores = bases[u.name][0] if bases[u.name][0] is not None else self._last_scores(proj, u)
+            held = self._held(proj, u.name, text)
+            rows = self.net.store.all("SELECT id, name, status, meta FROM functions WHERE project_id=? AND unit=?",
+                                      proj["id"], u.name)
+            for r in rows:
+                meta = self._meta(r)
+                sym = meta.get("symbol") or r["name"]
+                was_matched = ((before_scores.get(sym) or 0) >= 100 and sym not in held
+                               if before_scores is not None else r["status"] == "matched")
+                if was_matched:
+                    matched.append((r, self._names(meta, r)))
+        if not matched:
+            return
+        wanted = {n.split("::")[-1] for _, names in matched for n in names}
+        old_idx = csource.index(text, wanted)
+        new_idx = csource.index(updated, wanted)
+        macro_undef: dict[str, bool] = {}
+
+        def never_defined(macros: set[str]) -> set[str]:
+            missing = macros - macro_undef.keys()
+            if missing:
+                undef = fp.never_defined(missing)
+                for m in missing:
+                    macro_undef[m] = m in undef
+            return {m for m in macros if macro_undef[m]}
+
+        def visible_span(idx: csource.FileIndex,
+                         names: list[str]) -> tuple[tuple[int, int] | None, tuple[int, str] | None]:
+            if not idx.can_lookup(names):
+                return self._visible_span(fp, idx.text, names)
+            hit, span = None, None
+            for n in names:
+                if (s := idx.find(n)) is not None:
+                    hit, span = n, s
+                    break
+            if span is None:
+                return None, None
+            cnames = {m for m in idx.condition_names(span[0]) if project_macro(m)}
+            parked = idx.hidden_by(span[0], cnames)
+            if parked is not None:
+                parked = idx.hidden_by(span[0], never_defined(cnames) if cnames else set())
+            if parked:
+                for look in dict.fromkeys([hit, *names]):
+                    for start, end, is_scope, opens in idx.candidates(look):
+                        if start < span[1] or not is_scope or not opens:
+                            continue
+                        sc_names = {m for m in idx.condition_names(start) if project_macro(m)}
+                        if idx.surely_compiled(start, never_defined(sc_names) if sc_names else set()):
+                            return (start, end), None
+            return span, parked
+
+        for r, names in matched:
+            old_span, old_parked = visible_span(old_idx, names)
+            new_span, new_parked = visible_span(new_idx, names)
+            if new_span is None or new_parked:
+                continue
+            old_fn = text[old_span[0]:old_span[1]] if old_span and not old_parked else ""
+            new_fn = updated[new_span[0]:new_span[1]]
+            if old_fn == new_fn:
+                continue
+            if (added := fakematch.added_findings(old_fn, new_fn)):
+                raise NetworkError(f"{r['name']} already matches, and your edit adds a trick that steers the "
+                                   "compiler, which the matching one doesn't have:\n"
+                                   + fakematch.listing(added) + "\nThe file was not changed. "
+                                   "Send an edit without the trick (guide(\"rules\")).")
+
     def _edit_source(self, agent: Agent, proj, fp: ForkProject, p: Path, rel: str, units: list, old: str, new: str,
                      message: str) -> str:
         """Edit a unit's source file: rebuild and measure just that unit, keep everything that matched before."""
@@ -4979,6 +5078,7 @@ class ForkEngine:
             fp.take(rel)
             existed, text, updated = self._edited(p, rel, old, new)
             bases = {u.name: self._baseline(proj, fp, u, text) for u in units}
+            self._check_edit_tricks(proj, fp, units, bases, text, updated)
 
             def check_landed(before: bool = False) -> None:
                 if not (_reads(p, text) if before else _holds(p, updated)):

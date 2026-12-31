@@ -13,7 +13,9 @@ Traits
   register use or instruction order.
 
 Things to try when registers differ (`r`)
-- Introduce or remove a temporary variable; reuse one variable for two values.
+- Put back a meaningful intermediate variable (a length, an element) or inline one back; check whether a merged
+  local was really two variables with separate lifetimes (guide `rules`: avoid dummy temporaries or reusing one
+  variable for unrelated values).
 - Change `int` to `s16`/`u8` (or back) for locals and parameters; signedness changes comparisons and
   extension instructions.
 - `for` vs `while` vs `do { } while` loops produce different block layouts. `do-while` has no
@@ -51,10 +53,10 @@ score is a useful clue, but only an exact linked-byte result is a match.
 ## Register lifetimes and shared tails
 
 KMC's allocator can change registers far beyond the line you edited. In measured large functions,
-moving a declaration or reusing a local changed the register map across hundreds of instructions.
-When one value dies before another is born, trying the same local for both can reproduce the ROM's
-register reuse. Conversely, two simultaneously live values need separate locals even if they have
-the same type. Check each path through a branch, not just the straight-line path.
+moving a declaration or separating lifetimes changed the register map across hundreds of instructions.
+Two simultaneously live values need separate locals even if they have the same type, and unrelated values
+belong in separate locals (guide `rules`); check declaration order, types, and scope boundaries before blaming
+a register difference on one variable. Check each path through a branch, not just the straight-line path.
 
 A shared epilogue or error tail is particularly sensitive to lifetime. If two branches carry
 different pointers to the same tail, the compiler may keep them in a common register, spill one,
@@ -64,10 +66,10 @@ one branch can help, but changing the apparent control flow just to improve a sc
 wrong decompilation.
 
 When a narrow value is extended more than once in the target, look at where the original value
-remains live. Reusing an already extended `int` may remove an instruction the ROM has; introducing
-a fresh narrow temporary may restore it. Pointer fields and global declarations need the correct
-types for the same reason: one incorrect type can alter loads, shifts, and branches throughout a
-large function.
+remains live. Choosing the right declared type (`int` vs `s16`/`u8`) or storing a meaningful named value at the
+point the original did often restores the target's extensions without dummy temporaries. Pointer fields and global
+declarations need the correct types for the same reason: one incorrect type can alter loads, shifts, and branches
+throughout a large function.
 
 ## Validate the result
 

@@ -1,6 +1,6 @@
 """Rewrites of C that keep its meaning but change what the compiler makes of it: statement and declaration order,
-casts, comparison forms, increment styles, `register`. The permuter (app/permute.py) tries them on near misses; the
-judge decides what matches, as for everything else."""
+casts, comparison forms, increment styles, dropping `register`. The permuter (app/permute.py) tries them on near
+misses; the judge decides what matches, as for everything else."""
 
 from __future__ import annotations
 
@@ -60,14 +60,15 @@ def _retype_local(lines, rng):
 
 
 def _toggle_register(lines, rng):
+    # only remove `register`, never add it: adding `register` steers allocation (fakematch.added discards it),
+    # while taking a stray `register` out moves towards plain C
     lo, hi = _body_bounds(lines)
-    cands = [i for i in range(lo, hi) if _DECL.match(lines[i])]
+    cands = [i for i in range(lo, hi) if (m := _DECL.match(lines[i])) and m.group(2)]
     if not cands:
         return None
     i = rng.choice(cands)
     m = _DECL.match(lines[i])
-    reg = "" if m.group(2) else "register "
-    lines[i] = f"{m.group(1)}{reg}{m.group(3)}{m.group(4)}{m.group(5)}{m.group(6)}"
+    lines[i] = f"{m.group(1)}{m.group(3)}{m.group(4)}{m.group(5)}{m.group(6)}"
     return lines
 
 

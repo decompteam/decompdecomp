@@ -9,8 +9,10 @@ Traits
   (`a = b; c = a;` vs `c = a = b;`) changes the output.
 - It reuses registers in a predictable order; extra temporaries often *don't* help, while reordering
   statements or changing where a variable is first assigned does.
-- Common idioms: `if (x) { } else { }` with empty blocks, `do { ... } while (0);` around a sequence,
-  re-reading a global instead of keeping it in a local, `*(&x)`.
+- IDO quirks: re-reading a global instead of keeping it in a local, or a macro that expanded to a block or
+  `do { ... } while (0)` in the original. If an empty `if (x) { }`, `do { ... } while (0);` or `*(&x)` makes a
+  function match, treat it as a fakematch clue (guide `rules`) and look for the macro, inline or removed debug
+  call it hides rather than leaving the trick in the body.
 
 Floats
 - IDO keeps float constants in .rodata (`lwc1 $f4, %lo(D_...)`) unless they're simple: writing `1.0f`

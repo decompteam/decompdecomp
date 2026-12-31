@@ -1345,7 +1345,7 @@ class Manager:
         console = consoles.get(ov.get("platform"))
         scratch = ov.get("origin") == "scratch"
         if ov.get("kind") == "fork":
-            guides = ["fork", "objdiff", *console.guides]
+            guides = ["fork", "objdiff", "rules", *console.guides]
             platform = ov.get("platform_name") or "its platform"
             what = tools.FORK_SCRATCH if scratch else tools.FORK_PUBLIC
             text = templates['initial_project'].format(title=ov["title"], what=what.format(platform=platform),
