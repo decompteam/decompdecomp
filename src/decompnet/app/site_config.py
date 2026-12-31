@@ -27,6 +27,7 @@ from collections import Counter
 from pathlib import Path
 
 from .. import __version__, toolchains
+from ..forks.project import replace_file
 from ..network import NetworkError
 
 DEFAULT_SITE_ORIGIN = "https://decompdecomp.xyz"
@@ -267,7 +268,7 @@ def _write_disk(path: Path, data: dict, fetched_at: float) -> None:
     payload = {**data, "_fetched_at": fetched_at}
     try:
         tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        replace_file(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -610,9 +611,18 @@ def showcase_submit_url(info: dict) -> str:
     return f"{origin}/projects?{urllib.parse.urlencode(params)}#submit"
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib follows a redirect with the same headers, to any host and to http:// too: the publish token would go
+    along, and the numbers wouldn't (the second request is a GET). Refused, a redirect is an HTTPError (#496)."""
+
+    def redirect_request(self, *args):
+        return None
+
+
 def _post_json_bytes(url: str, body: bytes, headers: dict[str, str], timeout: float) -> bytes:
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout, context=toolchains._tls()) as resp:
+    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=toolchains._tls()), _NoRedirects)
+    with opener.open(req, timeout=timeout) as resp:
         return resp.read(128 * 1024)
 
 

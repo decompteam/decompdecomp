@@ -51,7 +51,7 @@ function setup(file, marker, end, logId, buttonId, ranges = "") {
     S: { slug: "test", ov: { kind: "fork" } }, info: {}, box, body: box, n: get("compilerNotice"), log, inst: button,
     b: Object.assign(button, { dataset: { inst: "test" } }), a: { id: "test", name: "Test" }, ROOM_PORT: 6481,
     dialog: () => box, id: "test", proprietary: false, confirm: () => true, Blob, location: {},
-    esc: String, plural: () => "files", clock: () => "12:00", toast() {}, loadNav() {}, closeDialog() {}, rerender() {}, check() {},
+    esc: String, plural: () => "files", clock: () => "12:00", toast() {}, loadNav() {}, closeDialog() {}, openFromDialog() {}, rerender() {}, check() {},
     fields: () => ({}), joinProblem: () => "", exportOpen: () => true, cmdBox: () => "", wireCopies() {},
     renderHost() {}, renderTools() {}, renderStats() {}, renderSource() {}, renderProjectSettings() {},
     showAgentsPage() {}, loadState: async () => {}, refreshMap: async () => {},
@@ -147,6 +147,21 @@ async function main() {
         assert.equal(log._workStatus.textContent, "Stopped");
       }
     }
+  }
+  // A join says it's done once: the dialog's own message, or openFromDialog's link when the dialog was closed.
+  for (const closed of [false, true]) {
+    const { ctx, get, start, poll } = setup(...cases.find((c) => c[4] === "jGo"));
+    const toasts = [], opened = [];
+    ctx.toast = (html) => toasts.push(html);
+    ctx.openFromDialog = (...args) => opened.push(args);
+    get("dialog").hidden = closed;
+    const running = ctx.run();
+    start.resolve({ job: "job" });
+    poll.resolve({ state: "done", log: [], result: { slug: "test" } });
+    await running;
+    assert.equal(toasts.length, closed ? 0 : 1);
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0][3], !closed);
   }
   // Passive overview refreshes keep a pending check's panel and indicator intact.
   for (const caseIndex of [0, 7]) {

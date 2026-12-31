@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import re
 import struct
-import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import rabbitizer
 
-from ..hostenv import NO_WINDOW, console_python, stop_process_tree
+from ..hostenv import console_python
+from ..limits import run_cancellable
 from . import Picked, RomError
 
 _INSN = re.compile(r"^\s*/\* ([0-9A-F]+) ([0-9A-F]{8}) ([0-9A-F]{8}) \*/\s+(\S+)\s*(.*?)\s*$")
@@ -172,21 +172,9 @@ def _add_symbols(path: Path, lines: list[str]) -> None:
 
 
 def _splat(args: list[str], cwd: Path, log=print) -> str:
-    check_cancel = getattr(log, "check_cancel", lambda: None)
-    proc = subprocess.Popen([console_python(), "-m", "splat", *args], cwd=cwd, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW)
-    try:
-        while True:
-            check_cancel()
-            try:
-                stdout, stderr = proc.communicate(timeout=0.2)
-                break
-            except subprocess.TimeoutExpired:
-                continue
-    except BaseException:
-        stop_process_tree(proc)
-        raise
-    out = (stdout + stderr).strip()
+    check_cancel = getattr(log, "check_cancel", None)
+    proc = run_cancellable([console_python(), "-m", "splat", *args], check_cancel, cwd=cwd)
+    out = (proc.stdout + proc.stderr).strip()
     if proc.returncode != 0:
         lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
         reason = next((ln for ln in reversed(lines) if re.match(r"\w*(Error|Exception)\b|error:", ln)), lines[-1] if lines else "")

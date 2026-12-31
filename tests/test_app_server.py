@@ -1869,3 +1869,24 @@ def test_your_own_try_in_the_gui_is_not_held_to_an_agents_compile_limit(app, mon
     assert "left on this claim" not in net.stall_note(fn["id"], you.id)
     assert "last compile without a better score" not in net.stall_note(fn["id"], you.id)
     net.remove_project(slug)
+
+
+def test_settings_are_saved_while_a_reader_holds_the_file(tmp_path, monkeypatch):
+    """Windows refuses to move a file over one a reader or a scanner has open: the save is tried again for a moment,
+    as every other file the app replaces, instead of failing whatever was being set."""
+    from decompnet.app.support import Settings
+    from decompnet.forks import project
+
+    real, refused = project.os.replace, []
+
+    def replace(src, dst):
+        if not refused:
+            refused.append(dst)
+            raise PermissionError("in use")
+        real(src, dst)
+
+    monkeypatch.setattr(project.os, "replace", replace)
+    settings = Settings(tmp_path / "settings.json")
+    settings.data["budget"] = 3
+    settings.save()
+    assert refused and Settings(tmp_path / "settings.json").data["budget"] == 3

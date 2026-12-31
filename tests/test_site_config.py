@@ -422,7 +422,8 @@ def test_site_manifest_covers_all_consoles_and_matches_checked_in_file():
 
     manifest_file = Path(__file__).resolve().parent.parent / "site" / "consoles.json"
     assert manifest_file.is_file(), "site/consoles.json must be kept up to date via `python -m decompnet.consoles --write`"
-    assert json.loads(manifest_file.read_text(encoding="utf-8")) == manifest
+    assert json.loads(manifest_file.read_text(encoding="utf-8")) == manifest, (
+        "site/consoles.json is out of date: run `uv run python -m decompnet.consoles --write`")
 
 
 def test_api_state_update_check_now_opt_out_and_community_projects(tmp_path, monkeypatch):

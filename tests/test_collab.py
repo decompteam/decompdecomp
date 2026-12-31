@@ -2,8 +2,10 @@
 
 import json
 import re
+import shutil
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
@@ -16,6 +18,8 @@ from decompnet.store import Store
 
 from .test_app_engine import CLAMP, DAMAGE
 from .test_rom import built  # noqa: F401
+
+DEMO = Path(collab.__file__).parent / "static" / "demo" / "demo-quest-64.z64"
 
 
 @pytest.fixture(scope="module")
@@ -731,6 +735,43 @@ def test_a_git_projects_join_waits_to_be_let_in(built, tmp_path, monkeypatch):  
     threading.Timer(0.2, room.approve, ("eve", False)).start()
     with pytest.raises(NetworkError, match="didn't let you in"):
         collab._wait_to_be_let_in(client, "", slug, ask("eve"))
+
+
+@pytest.mark.skipif(not shutil.which("git"), reason="needs git")
+def test_a_git_projects_join_given_up_leaves_no_member(tmp_path, monkeypatch):
+    """Cancelled while it copied the project, a join left its member on the host for good, and the next try became
+    "kim2": this member had asked for the host's files, so it wasn't one that never connected (#80)."""
+    host, slug, room, code, client = _host(DEMO, tmp_path)
+    sha1 = json.loads(host.project_row(slug)["config"])["rom"]["sha1"]
+    hello = {"room": slug, "sha1": sha1, "title": "Game", "functions": 1, "matched": 0}
+    guest = RomNetwork(tmp_path / "kim.db", tmp_path / "kim")
+    during = []
+
+    def clone(dest, info, get_bundle, log=print):
+        dest.mkdir(parents=True)
+        with pytest.raises(Exception):  # (the stand-in's host has no git tree: it only has to know who asked)
+            get_bundle("")
+        during.append([m["name"] for m in room._members_now()])
+        raise RuntimeError("Cancelled.")
+
+    monkeypatch.setattr(collab.forkroom, "clone", clone)
+    monkeypatch.setattr(collab.forkroom, "game_identity", lambda path: sha1)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="Cancelled"):
+            collab._join_fork(guest, client, "", code, hello, "kim", DEMO, lambda *_: None, client, False)
+    assert during == [["kim"], ["kim"]] and room.members() == []
+    assert [p for p in guest.workspace.iterdir() if p.name[0] != "."] == []
+
+
+def test_a_member_with_work_stays_listed_after_leaving(tmp_path):
+    host, slug, room, code, client = _host(DEMO, tmp_path)
+    token, _ = room.join("kim", json.loads(host.project_row(slug)["config"])["rom"]["sha1"])
+    ask = lambda path, **data: client.post(f"/collab/{path}?room={slug}", json=data,  # noqa: E731
+                                           headers={"authorization": f"Bearer {token}"})
+    assert ask("claim", agent="claude-1").json()["function"]
+    assert ask("leave").status_code == 200
+    (member,) = room._members_now()
+    assert member["name"] == "kim" and member["agents"] == ["claude-1"] and member["working"] == []
 
 
 def test_better_attempts_reach_the_host_without_a_compile_there(built, tmp_path):  # noqa: F811

@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -202,7 +201,7 @@ def register(app: App) -> None:
         why = hostenv.open_folder(Path(net.project_row(slug)["root"]))
         return {"ok": why is None, "message": why}
 
-    def p_delete(slug, request, data):
+    def delete_project(slug: str, files: bool) -> None:
         manager.forget_project(slug)  # (it stopped every project's helpers)
         proj = net.project_row(slug)
         net.knowledge.forget(slug)
@@ -213,12 +212,27 @@ def register(app: App) -> None:
         net.remove_project(slug)
         if app.invalidate_map:
             app.invalidate_map(slug)
-        if data.get("files"):
-            shutil.rmtree(proj["root"], ignore_errors=True)
+        if files:
+            hostenv.remove_tree(proj["root"])
         if settings.data.get("last_project") == slug:
             settings.data["last_project"] = None
             settings.save()
+
+    def p_delete(slug, request, data):
+        delete_project(slug, bool(data.get("files")))
         return {"ok": True}
+
+    def undo_import(slug: str) -> None:
+        """Remove the project a cancelled import, fork or join had just made (Jobs.start's `undo`), with its folder:
+        "Import cancelled." and a project in the sidebar said two different things (#501)."""
+        if net.store.one("SELECT 1 FROM projects WHERE slug=?", slug) is None:
+            return  # (a failed join has removed it already)
+        if slug in net.links:
+            net.unlink(slug)  # (and the room's host is told)
+        net.stop_autopilot(slug)
+        delete_project(slug, files=True)
+
+    app.undo_import = undo_import
 
     def p_try(slug, request, data):
         """You, editing a function in the GUI: judged like an agent's attempt (and credited to "you")."""
@@ -393,46 +407,71 @@ def register(app: App) -> None:
             "auto_publish": bool(sc.get("auto_publish")),
             "include_models": bool(sc.get("include_models")),
             "last_published_at": str(sc.get("last_published_at") or ""),
+            "last_error": str(sc.get("last_error") or ""),
             "project_url": str(sc.get("project_url") or ""),
             "card_markdown": card_md,
             "badge_markdown": badge_md,
         }
 
-    def _record_showcase_publish(project_id: int, published_at: str, project_url: str) -> None:
+    showcase_locks: dict[int, threading.Lock] = {}
+
+    def _publish_showcase(project_id: int, *, site_slug: str = "", token: str = "", include_models: bool | None = None,
+                          automatic: bool = False) -> dict | None:
+        """Send a project's numbers now, with what's given here or else its settings.
+
+        One at a time per project, the numbers read once it's their turn: of two saves close together, the first
+        one's request could arrive last and put older numbers on the site (#496). `automatic`: a save asked, so the
+        settings are read again (the user may have turned it off meanwhile), and an error is kept for the panel."""
+        with showcase_locks.setdefault(project_id, threading.Lock()):
+            proj = net.store.one("SELECT * FROM projects WHERE id=?", project_id)
+            if proj is None:
+                return None
+            sc = net.cfg(proj).get("showcase")
+            sc = sc if isinstance(sc, dict) else {}
+            if automatic and not (sc.get("auto_publish") and sc.get("slug") and sc.get("token")):
+                return None
+            site_slug = site_slug or str(sc.get("slug") or "")
+            token = token or (sc.get("token") if isinstance(sc.get("token"), str) else "")
+            if not site_slug:
+                raise NetworkError("Enter your showcase project slug before publishing.")
+            if not token:
+                raise NetworkError("Enter your showcase publish token before publishing.")
+            if include_models is None:
+                include_models = bool(sc.get("include_models"))
+            snapshot = saves.build_showcase_snapshot(net, proj, include_models=include_models)
+            try:
+                result = site_config.publish_showcase(site_slug, token, snapshot)
+            except NetworkError as e:
+                if automatic:
+                    _record_showcase(project_id, site_slug, last_error=str(e))
+                raise
+            published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            _record_showcase(project_id, site_slug, last_published_at=published_at,
+                             project_url=result.get("url") or None, last_error=None)
+            return {**result, "ok": True, "last_published_at": published_at}
+
+    def _record_showcase(project_id: int, site_slug: str, **facts) -> None:
+        """Keep how a publish went, None removing a fact. Not when the project is linked to another slug by now."""
         with net.store.tx() as db:
             row = db.execute("SELECT config FROM projects WHERE id=?", (project_id,)).fetchone()
-            if row is None:
+            cfg = json.loads(row["config"]) if row is not None else {}
+            sc = cfg.get("showcase")
+            if not isinstance(sc, dict) or sc.get("slug") != site_slug:
                 return
-            cfg = json.loads(row["config"])
-            sc = dict(cfg.get("showcase") or {}) if isinstance(cfg.get("showcase"), dict) else {}
-            sc["last_published_at"] = published_at
-            if project_url:
-                sc["project_url"] = project_url
-            cfg["showcase"] = sc
+            cfg["showcase"] = {k: v for k, v in {**sc, **facts}.items() if v is not None}
             db.execute("UPDATE projects SET config=? WHERE id=?", (json.dumps(cfg), project_id))
 
     def _start_auto_publish(slug: str) -> bool:
         proj = net.store.one("SELECT * FROM projects WHERE slug=?", slug)
         if proj is None or not site_config.projects_enabled():
             return False
-        cfg = net.cfg(proj)
-        sc = cfg.get("showcase") if isinstance(cfg.get("showcase"), dict) else {}
-        sc_slug = str(sc.get("slug") or "")
-        raw_token = sc.get("token") if isinstance(sc.get("token"), str) else ""
-        if not (sc.get("auto_publish") and sc_slug and raw_token):
+        sc = net.cfg(proj).get("showcase")
+        if not (isinstance(sc, dict) and sc.get("auto_publish") and sc.get("slug") and sc.get("token")):
             return False
-        include_models = bool(sc.get("include_models"))
-        project_id = proj["id"]
 
         def _run() -> None:
             try:
-                latest = net.store.one("SELECT * FROM projects WHERE id=?", project_id)
-                if latest is None:
-                    return
-                snapshot = saves.build_showcase_snapshot(net, latest, include_models=include_models)
-                result = site_config.publish_showcase(sc_slug, raw_token, snapshot)
-                published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                _record_showcase_publish(project_id, published_at, result.get("url") or "")
+                _publish_showcase(proj["id"], automatic=True)
             except Exception as exc:  # never fails a local save when offline or misconfigured
                 log.info("%s: auto-publish to showcase skipped: %s", slug, exc)
 
@@ -481,15 +520,20 @@ def register(app: App) -> None:
                 sc = dict(cfg.get("showcase") or {}) if isinstance(cfg.get("showcase"), dict) else {}
                 if "showcase_slug" in data:
                     clean = str(data.get("showcase_slug") or "").strip().lower()
+                    if clean != sc.get("slug"):  # the last publish was to another page
+                        for key in ("last_published_at", "project_url", "last_error"):
+                            sc.pop(key, None)
                     if clean:
                         sc["slug"] = clean
                     else:
                         sc.pop("slug", None)
                 if data.get("clear_token"):
                     sc.pop("token", None)
+                    sc.pop("last_error", None)
                     sc["auto_publish"] = False
                 elif raw_token is not None:
                     sc["token"] = raw_token
+                    sc.pop("last_error", None)
                 if "auto_publish" in data and not data.get("clear_token"):
                     sc["auto_publish"] = bool(data["auto_publish"])
                 if "include_models" in data:
@@ -514,21 +558,10 @@ def register(app: App) -> None:
 
         def publish_now() -> dict:
             proj = _showcase_row(slug)
-            cfg = net.cfg(proj)
-            sc = cfg.get("showcase") if isinstance(cfg.get("showcase"), dict) else {}
-            site_slug = str(data.get("showcase_slug") or "").strip().lower() or str(sc.get("slug") or "")
-            token = str(data.get("token") or "").strip() or (sc.get("token") if isinstance(sc.get("token"), str) else "")
-            if not site_slug:
-                raise NetworkError("Enter your showcase project slug before publishing.")
-            if not token:
-                raise NetworkError("Enter your showcase publish token before publishing.")
-            include_models = (bool(data["include_models"]) if "include_models" in data
-                              else bool(sc.get("include_models")))
-            snapshot = saves.build_showcase_snapshot(net, proj, include_models=include_models)
-            result = site_config.publish_showcase(site_slug, token, snapshot)
-            published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            _record_showcase_publish(proj["id"], published_at, result.get("url") or "")
-            return {**result, "ok": True, "last_published_at": published_at}
+            return _publish_showcase(
+                proj["id"], site_slug=str(data.get("showcase_slug") or "").strip().lower(),
+                token=str(data.get("token") or "").strip(),
+                include_models=bool(data["include_models"]) if "include_models" in data else None) or {}
 
         try:
             return JSONResponse(await call(publish_now))

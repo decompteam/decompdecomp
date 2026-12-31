@@ -6,8 +6,10 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 KERNEL_RELEASE = Path("/proc/sys/kernel/osrelease")  # "...-microsoft-standard-WSL2" inside WSL
@@ -109,6 +111,25 @@ def stop_process_tree(proc: subprocess.Popen) -> None:
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
+
+
+def remove_tree(path: Path | str) -> None:
+    """Delete a folder with everything in it; what can't be deleted stays, without an error. For a project's folder:
+    git makes its object files read-only, and Windows refuses to delete those, or a file that a program just stopped
+    still has open. `rmtree(ignore_errors=True)` left them there without a word (a cancelled fork's folder, #505)."""
+    def make_writable(remove, at, error):
+        if remove in (os.unlink, os.rmdir) and isinstance(error, PermissionError) and not os.path.islink(at):
+            try:
+                os.chmod(at, stat.S_IWRITE)
+                remove(at)
+            except OSError:  # still open, perhaps: tried again below
+                pass
+
+    for wait in (0.1, 0.4, None):
+        shutil.rmtree(path, onexc=make_writable)
+        if wait is None or not os.path.exists(path):
+            return
+        time.sleep(wait)
 
 
 def open_folder(path: Path) -> str | None:

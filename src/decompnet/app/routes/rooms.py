@@ -241,7 +241,7 @@ def register(app: App) -> None:
             settings.data["last_project"] = slug
             settings.save()
             return {"slug": slug}
-        return JSONResponse({"job": jobs.start("join", work, meta=meta)})
+        return JSONResponse({"job": jobs.start("join", work, meta=meta, undo=app.undo_import)})
 
     @mcp.custom_route("/api/collab/reconnect", methods=["POST"])
     async def api_collab_reconnect(request: Request) -> Response:

@@ -32,7 +32,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
-from decompnet.hostenv import NO_WINDOW
+from decompnet.hostenv import NO_WINDOW, remove_tree
 
 from .. import toolchains
 from ..network import Agent, NetworkError, hash_token
@@ -47,6 +47,7 @@ NOT_MEMBER = "not a member of this room"
 EVENTS_PAGE = 500  # events per answer; a guest that's behind asks again at once
 LET_IN_WAIT = 30 * 60  # longest a git project's join waits to be let in: it needs the host's files before anything
 LET_IN_EVERY = 3  # seconds between its looks
+LEAVE_TIMEOUT = 10  # seconds to tell the host that a join was given up: it may be gone
 ROOM_QUIET = 15  # seconds without an answer from the host before the guest's screen says it's away
 HEARTBEAT_EVERY = 5  # independent of importing matches or rebuilding a source project
 HEARTBEAT_TIMEOUT = 10
@@ -206,10 +207,9 @@ class Room:
             # own is reused; a connected, removed or declined one keeps its place, and the name gets a number.
             reuse = db.execute(
                 "SELECT id, name FROM agents WHERE lower(name)=lower(?) AND owner IS NULL AND last_seen IS NULL "
-                "AND origin IN (?, ?)", (name, self.origin, self.origin + ":pending")).fetchone()
-            if reuse is not None and (
-                    db.execute("SELECT 1 FROM agents WHERE origin=? AND owner=?", (self.origin, reuse["name"])).fetchone()
-                    or db.execute("SELECT 1 FROM functions WHERE matched_agent_id=?", (reuse["id"],)).fetchone()):
+                "AND origin IN (?, ?, ?)",
+                (name, self.origin, self.origin + ":pending", self.origin + ":left")).fetchone()
+            if reuse is not None and self._has_work(db, reuse):
                 reuse = None
             base, n = name, 2
             if reuse is not None:
@@ -230,6 +230,21 @@ class Room:
                 self.net._event(db, self.proj["id"], None, "collab", f"{name} joined")
         self._members = (0.0, [])
         return token, name
+
+    def _has_work(self, db, member) -> bool:
+        """Whether a member (`id`, `name`) had an agent in this room or a match."""
+        return bool(db.execute("SELECT 1 FROM agents WHERE origin=? AND owner=?", (self.origin, member["name"])).fetchone()
+                    or db.execute("SELECT 1 FROM functions WHERE matched_agent_id=?", (member["id"],)).fetchone())
+
+    def leave(self, member: Agent) -> None:
+        """A member left: their claims are freed. One with no work of its own (a join cancelled while it copied the
+        project) leaves the list too, and the next join with that name takes its place, as in `join`."""
+        with self.net.store.tx() as db:
+            db.execute("DELETE FROM claims WHERE agent_id IN (SELECT id FROM agents WHERE owner=? AND origin=?)",
+                       (member.name, self.origin))
+            if not self._has_work(db, {"id": member.id, "name": member.name}):
+                db.execute("UPDATE agents SET origin=?, last_seen=NULL WHERE id=?", (self.origin + ":left", member.id))
+        self._members = (0.0, [])
 
     def member(self, request: Request) -> Agent:
         token = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
@@ -486,9 +501,7 @@ def host_app(net, rooms: dict[str, Room]) -> Starlette:
         return Response(data, media_type="application/octet-stream", status_code=200 if data else 204)
 
     def leave(room, member, d):
-        with net.store.tx() as db:
-            db.execute("DELETE FROM claims WHERE agent_id IN (SELECT id FROM agents WHERE owner=? AND origin=?)",
-                       (member.name, room.origin))
+        room.leave(member)
         return {"ok": True}
 
     async def landing(request: Request):
@@ -1150,7 +1163,7 @@ def join_room(net, link: str, name: str, rom: bytes | Path, log=print, client: h
         if slug not in before:  # the project was imported for this join and won't be linked now
             root = net.project_row(slug)["root"]
             net.remove_project(slug)
-            shutil.rmtree(root, ignore_errors=True)
+            remove_tree(root)
         raise
     if joined["name"].lower() != name.lower():
         log(f"the name {name} was taken in this room: you're {joined['name']}")
@@ -1233,8 +1246,14 @@ def _join_fork(net, http: httpx.Client, url: str, code: str, hello: dict, name: 
         try:
             forkroom.clone(dest, hello, get_bundle, log=log)
             forkroom.register_member(net, slug, dest, hello, hello["title"])
+            getattr(log, "created", lambda slug: None)(slug)
         except BaseException:
-            shutil.rmtree(dest, ignore_errors=True)
+            remove_tree(dest)
+            try:  # the host has us as a member already: not one who never came, whose name the next try can't have
+                http.post(f"{url}/collab/leave", params={"room": hello["room"]}, json={}, headers=headers,
+                          timeout=LEAVE_TIMEOUT)
+            except httpx.HTTPError:  # the host is gone, which may be why the join failed
+                pass
             raise
         info = {"url": url, "room": hello["room"], "token": joined["token"], "member": joined["name"],
                 "host_title": hello["title"], "head": forkroom.head(dest)}

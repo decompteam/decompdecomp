@@ -445,7 +445,7 @@ uv run pytest              # the tests
 | `src/decompnet/toolchains.py` | The pinned compilers and tools. |
 | `packaging/linux/` | `build.sh` makes the `.deb`, the `.rpm` and the AppImage; `.github/workflows/release.yml` runs it for each `v*` tag. |
 | `projects/demo-*/` | Homemade demo games for the tests. Each has its own `build.py`. |
-| `site/` | Redirect for the legacy `decomp.ndelic.com` Pages address and `public/install.sh`. The main site lives at [decompdecomp.xyz](https://decompdecomp.xyz) (`decompteam/decompdecomp-site`). |
+| `site/` | Three files read from here: `consoles.json` (the console list, sent to the website), `public/install.sh` (installs and updates fetch it) and `public/favicon.svg` (the Windows package's icon). The website lives at [decompdecomp.xyz](https://decompdecomp.xyz) (`decompteam/decompdecomp-site`). |
 
 The N64 demo game (`projects/demo-rom`) needs `ld.lld` and `llvm-objcopy` (Debian and Ubuntu: `apt install lld llvm`).
 

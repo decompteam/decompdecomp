@@ -7,6 +7,7 @@ let uploadingImport = null;        // { title, name, started } while uploading b
 let failedImportId = null;         // jid currently shown in #dropError (dismissed via #errBack)
 let dropDetached = false;          // user chose "Import another file" while an import runs in the sidebar
 let busyTimer = null;              // single 1s interval updating #busyTime while #dropBusy is shown
+const openedImports = new Set();   // imports whose end was already told here (a fork's dialog follows its job too)
 let attachToken = 0;               // guards async showImportJob/attachImportJob fetches against rapid navigation
 
 const SITE_NOTICE_KEY = "decomp-site-notice-dismissed";
@@ -107,11 +108,7 @@ async function loadHomeProjects() {
 async function showHome() {
   show("home");
   if (uploadingImport) {
-    $("dropIdle").hidden = true;
-    $("dropPicked").hidden = true;
-    $("dropError").hidden = true;
-    $("dropBusy").hidden = false;
-    startBusyTimer();
+    renderUpload();
   } else if (S.focusedImport) {
     const watcher = importWatchers.get(S.focusedImport);
     if (watcher && watcher.polling) renderBusyImport(watcher);
@@ -547,6 +544,7 @@ async function pickFile(file, extras = []) {
   }
   setupCompilers(info);
   S.focusedImport = null;
+  leaveImportPage();
   $("dropIdle").hidden = true;
   $("dropBusy").hidden = true;
   $("dropError").hidden = true;
@@ -660,6 +658,21 @@ function elapsedText(startedSec) {
   const s = Math.max(0, Math.round(Date.now() / 1000 - startedSec));
   return s >= 3 ? ` · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}` : "";
 }
+const onImportPage = () => location.hash.startsWith("#/import/");
+/* A new game starts from the home page's own address: on another import's, that import's progress took the panel. */
+function leaveImportPage() { if (onImportPage()) location.hash = "#/"; }
+/* A finished import's page gives its place in the history to the project: Back would only open the project again. */
+function openImported(slug) {
+  if (onImportPage()) location.replace(`#/p/${slug}`);
+  else location.hash = `#/p/${slug}`;
+}
+/* A fork, restore or join ended: its project opens if its dialog is still there. The user who went on to something
+   else keeps their place and gets a link, unless the import's own watcher says so (watchImportJob). */
+function openFromDialog(jid, slug, label, dialogOpen) {
+  if (openedImports.has(jid) || importWatchers.has(jid)) { if (dialogOpen) closeDialog(); return; }
+  if (dialogOpen) { closeDialog(); location.hash = `#/p/${slug}`; }
+  else toast(`Ready: <a class="link" href="#/p/${esc(slug)}">${esc(label)}</a>`, "match");
+}
 function isWatchingImport(jid) {
   if (!jid) return false;
   const h = location.hash || "#/";
@@ -673,7 +686,7 @@ function stopBusyTimer() {
 function updateBusyTime() {
   const el = $("busyTime");
   if (!el || $("dropBusy").hidden) { stopBusyTimer(); return; }
-  if (uploadingImport) { el.textContent = elapsedText(uploadingImport.started); return; }
+  if (uploadingImport && !onImportPage()) { el.textContent = elapsedText(uploadingImport.started); return; }
   const watcher = S.focusedImport && importWatchers.get(S.focusedImport);
   if (watcher && watcher.started) el.textContent = elapsedText(watcher.started);
   else stopBusyTimer();
@@ -753,7 +766,7 @@ async function attachImportJob(jid) {
     S.focusedImport = null;
     resetDrop();
     loadNav();
-    if (job.result?.slug) location.hash = `#/p/${job.result.slug}`;
+    if (job.result?.slug) openImported(job.result.slug);
     else if (location.hash === `#/import/${jid}`) location.hash = "#/";
     return;
   }
@@ -819,13 +832,14 @@ async function watchImportJob(jid, info = {}, alreadyFetched = false) {
       const watching = isWatchingImport(jid);
       const label = watcher.title || watcher.name || "Project";
       if (job.state === "done") {
+        openedImports.add(jid);
         if (S.focusedImport === jid) S.focusedImport = null;
         if (watching) stopBusyTimer();
         loadNav();
         const slug = job.result?.slug;
         if (watching) {
           resetDrop();
-          if (slug) location.hash = `#/p/${slug}`;
+          if (slug) openImported(slug);
         } else {
           toast(slug ? `Ready: <a class="link" href="#/p/${esc(slug)}">${esc(label)}</a>` : `Ready: ${esc(label)}`, "match");
           if (!$("home").hidden && !$("dropIdle").hidden) loadHomeProjects();
@@ -870,6 +884,23 @@ async function watchImportJob(jid, info = {}, alreadyFetched = false) {
   }
 }
 
+/* The panel of a game still being copied in: it has no job to show yet. */
+function renderUpload() {
+  const { title, sends } = uploadingImport;
+  $("dropIdle").hidden = true;
+  $("dropPicked").hidden = true;
+  $("dropError").hidden = true;
+  $("dropBusy").hidden = false;
+  $("busyTitle").textContent = title;
+  $("busyStep").textContent = "starting";
+  $("jobLog").textContent = "";
+  $("impUp").hidden = !sends;
+  $("impWork").hidden = sends;
+  if ($("busyCancel")) { $("busyCancel").hidden = true; $("busyCancel").disabled = false; $("busyCancel").textContent = "Cancel import"; }
+  if ($("busyOther")) $("busyOther").hidden = true;
+  startBusyTimer();
+}
+
 async function runImport(query, file, title, name = "", meta = {}) {
   const cleanTitle = (meta.title || "").trim() || name.replace(/\.[^.]*$/, "") || title.replace(/^\w+ |…$/g, "");
   const cleanPlat = (meta.platform_short || "").trim();
@@ -879,37 +910,33 @@ async function runImport(query, file, title, name = "", meta = {}) {
   dropDetached = false;
   S.focusedImport = null;
   failedImportId = null;
-  uploadingImport = { title, name, started: Date.now() / 1000 };
-  $("dropIdle").hidden = true;
-  $("dropPicked").hidden = true;
-  $("dropError").hidden = true;
-  $("dropBusy").hidden = false;
-  $("busyTitle").textContent = title;
-  $("busyStep").textContent = "starting";
-  $("jobLog").textContent = "";
-  $("impUp").hidden = !(file instanceof Blob);
-  $("impWork").hidden = file instanceof Blob;
-  if ($("busyCancel")) { $("busyCancel").hidden = true; $("busyCancel").disabled = false; $("busyCancel").textContent = "Cancel import"; }
-  if ($("busyOther")) $("busyOther").hidden = true;
-  startBusyTimer();
+  picked = null;  // it's on its way: kept, the home page showed its old progress for good once it had finished
+  uploadingImport = { title, name, started: Date.now() / 1000, sends: file instanceof Blob };
+  leaveImportPage();
+  renderUpload();
   let started;
   try {
     if (file instanceof Blob) {
       started = await uploadFile(`/api/import?${fullQuery}&name=${encodeURIComponent(name || file.name || "game.bin")}`, file,
-        (p) => { $("impUp").firstElementChild.style.width = (p * 100).toFixed(1) + "%"; $("busyTitle").textContent = p < 1 ? `Copying ${title.replace(/^\w+ /, "")} into decompdecomp… ${(p * 100).toFixed(0)}%` : title; });
+        (p) => { $("impUp").firstElementChild.style.width = (p * 100).toFixed(1) + "%"; if (!onImportPage()) $("busyTitle").textContent = p < 1 ? `Copying ${title.replace(/^\w+ /, "")} into decompdecomp… ${(p * 100).toFixed(0)}%` : title; });
     } else {
       started = await api(`/api/import?${fullQuery}`, { method: "POST", raw: file ?? new ArrayBuffer(0) });
     }
   } catch (e) {
     uploadingImport = null;
+    if ($("home").hidden || onImportPage()) {  // the panel shows another import, or isn't there
+      toast(`Couldn't import ${esc(name || cleanTitle)}: ${esc(e.message)}`, "err");
+      return;
+    }
     stopBusyTimer();
     $("impWork").hidden = true;
+    dropDetached = true;  // the error stays: another running import doesn't take the panel
     importFailed(name || cleanTitle, e, $("jobLog").textContent, null);
     return;
   }
   uploadingImport = null;
   const jid = started.job;
-  S.focusedImport = jid;
+  if (!onImportPage()) S.focusedImport = jid;  // else Cancel stopped this one while another was on screen
   const watcher = {
     id: jid, kind: "import", title: cleanTitle, heading: title, name: name || cleanTitle,
     started: Date.now() / 1000, job: null, cancelling: false, polling: false,
@@ -1179,8 +1206,7 @@ async function watchRestore(id) {
         restoreInput = { source: "", path: "", own: false };
         restoreJob = null; restoreError = "";
         toast(`Saved project opened: ${plural(job.result.matched || 0, "matched function")} back${job.result.lost && job.result.lost.length ? `; ${job.result.lost.length} no longer match` : ""}.`, "match");
-        if (S.dialogKind === "restore") closeDialog();
-        location.hash = `#/p/${job.result.slug}`;
+        openFromDialog(id, job.result.slug, job.meta?.title || "Saved project", S.dialogKind === "restore");
         return;
       }
       renderRestore();

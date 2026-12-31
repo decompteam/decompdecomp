@@ -521,7 +521,7 @@ def test_a_ghidra_without_its_decompiler_isnt_run(tc_root, monkeypatch):
     (where / toolchains.MANIFEST).write_text(json.dumps({"id": "ghidra", "parts": [
         {"url": part["url"], "sha256": part["sha256"]}], "commit": None}))
     assert toolchains.installed("ghidra") is None and not ghidra.available()
-    monkeypatch.setattr(ghidra.subprocess, "run", lambda *a, **kw: pytest.fail("Ghidra was run"))
+    monkeypatch.setattr(ghidra, "run_cancellable", lambda *a, **kw: pytest.fail("Ghidra was run"))
     program = tc_root / "game.exe"
     program.write_bytes(b"MZ" + bytes(64))
     with pytest.raises(ForkError, match="Ghidra isn't installed, or not all of it .*decompdecomp installs it"):

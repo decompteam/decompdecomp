@@ -719,10 +719,10 @@ function openJoin() {
       const { job } = await api(`/api/collab/join?${q}`, { method: "POST", raw: new Blob([]) });
       loadNav();
       const res = await followJob(job, log);
-      if ($("jLog") === log) closeDialog();
       loadNav();
-      location.hash = `#/p/${res.slug}`;
-      toast("Joined the room.", "match");
+      const dialogOpen = $("jLog") === log && !$("dialog").hidden;
+      if (dialogOpen) toast("Joined the room.", "match");  // (closed: it says so itself, with a link)
+      openFromDialog(job, res.slug, "Team room", dialogOpen);
     } catch (e) { loadNav(); showJobError(log, e.message); } finally { finish(); if ($("jLog") === log) check(); }
   };
 }
@@ -927,15 +927,15 @@ function openForkDialog(p) {
     $("forkGo").disabled = true;
     showJobError($("forkLog"), "");
     try {
+      const log = $("forkLog");
       const { job } = await api("/api/fork", { method: "POST", body: { repo: p.repo_url, name: p.name, platform: p.platform, version: p.version } });
       loadNav();
       $("forkWork").hidden = false;
-      const r = await followJob(job, $("forkLog"));
+      const r = await followJob(job, log);
       if ($("forkWork")) $("forkWork").hidden = true;
-      if ($("forkLog")) closeDialog();
       await loadState();
       loadNav();
-      location.hash = `#/p/${r.slug}`;
+      openFromDialog(job, r.slug, p.name, $("forkLog") === log && !$("dialog").hidden);
     } catch (e) { loadNav(); if ($("forkLog")) { $("forkWork").hidden = true; showJobError($("forkLog"), e.message); $("forkGo").disabled = !!$("forkOk") && !$("forkOk").checked; } }
   };
 }

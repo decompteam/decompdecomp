@@ -93,8 +93,11 @@ function renderNav() {
   const match = (text) => !navFilter || text.toLowerCase().includes(navFilter);
   const wantedImp = S.projects.length < NAV_FILTER_FROM || !navFilter ? importing
     : importing.filter((p) => match(`${p.title} ${p.platform_short || ""} ${p.step || ""}`));
-  const wanted = S.projects.length < NAV_FILTER_FROM || !navFilter ? S.projects
-    : S.projects.filter((p) => match(`${p.title} ${p.platform_short || ""} ${p.platform_name || ""}`));
+  // a project its import still works on (its compilers, its first check) has that row already
+  const unfinished = new Set(importing.filter((p) => p.state === "running" && p.slug).map((p) => p.slug));
+  const ready = unfinished.size ? S.projects.filter((p) => !unfinished.has(p.slug)) : S.projects;
+  const wanted = S.projects.length < NAV_FILTER_FROM || !navFilter ? ready
+    : ready.filter((p) => match(`${p.title} ${p.platform_short || ""} ${p.platform_name || ""}`));
   let html;
   if (!S.projects.length && !importing.length) html = `<p class="nav-empty">None yet: drop in a game.</p>`;
   else if (!wanted.length && !wantedImp.length) html = `<p class="nav-empty">No project matches.</p>`;

@@ -27,7 +27,7 @@ const ctx = {
   // what a picked game's facts need, past the copy check
   TRY_AND_TELL: "", hex8: String, platformName: () => "", platformStatus: () => null,
   platformStatusLabel: () => "", platformStatusNote: () => "", consoleOf: () => null,
-  setupCompilers() {}, updateAnalyse() {},
+  setupCompilers() {}, updateAnalyse() {}, leaveImportPage() {},
 };
 vm.createContext(ctx);
 const source = fs.readFileSync(path.join(__dirname, "../src/decompnet/app/static/js/home.js"), "utf8");
