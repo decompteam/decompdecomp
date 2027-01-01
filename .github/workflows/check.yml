@@ -24,14 +24,14 @@ jobs:
       - uses: astral-sh/setup-uv@v10.3.0
       - run: uv sync
       - run: uv run ruff check src tests projects
-      - uses: actions/setup-java@v5  # Ghidra runs on a Java 21+ JDK
-        with:
-          distribution: temurin
-          java-version: "21"
-      - name: Cache Ghidra (again when toolchains.toml changes)
+      # No setup-java here: the runner's default Java (17) is too old for Ghidra, so Ghidra's install brings the
+      # pinned JDK, as it does on a user's computer that has none
+      - name: Cache Ghidra and its JDK (again when toolchains.toml changes)
         uses: actions/cache@v6
         with:
-          path: ~/AppData/Local/decompnet/toolchains/ghidra
+          path: |
+            ~/AppData/Local/decompnet/toolchains/ghidra
+            ~/AppData/Local/decompnet/toolchains/jdk
           key: ghidra-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/decompnet/toolchains.toml') }}
       - name: Ghidra (on a Mac its decompiler is built), for tests/test_ghidra.py
         run: uv run python -c "from decompnet import toolchains; toolchains.install('ghidra')"
