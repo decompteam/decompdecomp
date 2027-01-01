@@ -94,7 +94,9 @@ def test_settings_are_parsed_once_per_version(tmp_path, monkeypatch):
     proj = tiny_game(net)
     parsed = []
     real = json.loads
-    monkeypatch.setattr(engine_core.json, "loads", lambda text, *a, **k: parsed.append(1) or real(text, *a, **k))
+    # (this project's settings only: threads of the tests before this one may still be parsing theirs)
+    monkeypatch.setattr(engine_core.json, "loads", lambda text, *a, **k: (
+        text == proj["config"] and parsed.append(1)) or real(text, *a, **k))
     first = net.cfg(proj)
     assert net.cfg(net._project("game")) is first and len(parsed) <= 1
     net._update_cfg("game", lambda cfg: cfg.__setitem__("instructions", "be brief"))

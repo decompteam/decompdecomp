@@ -286,6 +286,35 @@ def test_ghidra_without_a_jdk_runs_with_the_pinned_one(tc_root, monkeypatch):
     assert ghidra.java_home() is None and ghidra._env().get("JAVA_HOME") == os.environ.get("JAVA_HOME")  # its own
 
 
+def test_ghidra_on_windows_gets_a_windows_jdk_not_the_linux_one_in_wsl(tc_root, monkeypatch):
+    """The JDK had no Windows build, so Windows installed the Linux one for WSL. Ghidra, which runs on Windows itself,
+    was then available() and couldn't start: there was no java.exe. A computer that has the Linux one gets the
+    Windows one too."""
+    import zipfile
+
+    from decompnet.forks import ghidra
+
+    monkeypatch.setattr(toolchains, "current_platform", lambda: "windows-x86_64")
+    monkeypatch.setattr(toolchains.wsl, "wanted", lambda: True)
+    monkeypatch.setattr(toolchains, "jdk_version", lambda: 0)
+    jdk, installed = toolchains.get("jdk"), toolchains.installed
+    assert not jdk.via_wsl
+    linux = toolchains.path("jdk", linux=True)
+    linux.mkdir(parents=True)
+    (linux / toolchains.MANIFEST).write_text(json.dumps({"id": "jdk", "wsl": True}))
+    monkeypatch.setattr(toolchains, "installed", lambda tid, *a, **kw: {} if tid == "ghidra" else installed(tid, *a, **kw))
+    assert installed("jdk", linux=True) is not None and not ghidra.available()
+    [part] = jdk.parts_for()
+    downloads = toolchains.root() / ".downloads"
+    downloads.mkdir()
+    with zipfile.ZipFile(downloads / Path(part["url"]).name, "w") as z:
+        z.writestr(part["subdir"] + "/bin/java.exe", "")
+    monkeypatch.setattr(toolchains, "_sha256", lambda _: part["sha256"])
+    monkeypatch.setattr(toolchains, "_download", lambda *a: pytest.fail("nothing to download"))
+    toolchains.ensure("jdk", log=lambda _: None)
+    assert ghidra.available() and toolchains.binary("jdk") == ghidra.java_home() / "bin" / "java.exe"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="shell-script stand-ins for java")
 @pytest.mark.parametrize("version, javac, own", [
     ("27", True, True),        # a JDK newer than Ghidra's 21 (a Mac's Temurin 27): its own, and Ghidra ran on it
