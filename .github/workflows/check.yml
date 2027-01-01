@@ -74,11 +74,18 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Cache Ghidra (again when toolchains.toml changes)
+      # Only what an install holds: an edit to another tool in toolchains.toml once made every pull request save its own
+      # 560 MB Ghidra for each system
+      - name: Ghidra's fingerprint, for the cache key
+        id: ghidra
+        run: >-
+          uv run python -c "from decompnet import toolchains as t;
+          print('key=' + t.fingerprint(t.get('ghidra')))" >> "$GITHUB_OUTPUT"
+      - name: Cache Ghidra (again when its entry changes)
         uses: actions/cache@v6
         with:
           path: ~/Library/Application Support/decompnet/toolchains/ghidra
-          key: ghidra-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/decompnet/toolchains.toml') }}
+          key: ghidra-${{ runner.os }}-${{ runner.arch }}-${{ steps.ghidra.outputs.key }}
       - name: Ghidra (on a Mac its decompiler is built), for tests/test_ghidra.py
         run: uv run python -c "from decompnet import toolchains; toolchains.install('ghidra')"
       - name: Native WebKit and portable regressions, including N64 demo matching and rebuild
@@ -136,11 +143,16 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Cache Ghidra (again when toolchains.toml changes)
+      - name: Ghidra's fingerprint, for the cache key (see the macos job)
+        id: ghidra
+        run: >-
+          uv run python -c "from decompnet import toolchains as t;
+          print('key=' + t.fingerprint(t.get('ghidra')))" >> "$GITHUB_OUTPUT"
+      - name: Cache Ghidra (again when its entry changes)
         uses: actions/cache@v6
         with:
           path: ~/.local/share/decompnet/toolchains/ghidra
-          key: ghidra-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('src/decompnet/toolchains.toml') }}
+          key: ghidra-${{ runner.os }}-${{ runner.arch }}-${{ steps.ghidra.outputs.key }}
       - name: Ghidra (on a Mac its decompiler is built), for tests/test_ghidra.py
         run: uv run python -c "from decompnet import toolchains; toolchains.install('ghidra')"
       - run: uv run pytest -q -rs
