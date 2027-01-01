@@ -7,7 +7,7 @@ import threading
 
 import pytest
 
-from decompnet import store
+from decompnet import compiler, store
 from decompnet.app import cli, support, window
 
 
@@ -15,19 +15,42 @@ from decompnet.app import cli, support, window
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("DECOMP_HOME", str(tmp_path))
     monkeypatch.setenv("DECOMP_WINDOW", "0")
+    monkeypatch.setattr(window, "tell_desktop", lambda title, text: None)  # no real box
     (tmp_path / ".decomp").mkdir()
     return tmp_path / ".decomp"
 
 
 def test_a_second_launch_says_the_first_is_still_starting(home, monkeypatch, capsys):
     monkeypatch.setattr(cli, "STARTING_WAIT_SECONDS", 0.2)
-    first = cli._lock_home(home / "app.lock")
-    assert first is not None and cli._lock_home(home / "app.lock") is None
+    first = compiler._lock(home / "app.lock", create=True)
+    assert first is not None and compiler._lock(home / "app.lock", create=True) is None
     assert cli.run(argparse.Namespace(port=6464)) == 1
     assert "still starting" in capsys.readouterr().err
     assert not (home / "server.json").exists()
     first.close()
-    again = cli._lock_home(home / "app.lock")
+    again = compiler._lock(home / "app.lock", create=True)
+    assert again is not None
+    again.close()
+
+
+def test_a_second_launch_finds_the_first_once_it_is_up(home, monkeypatch, capsys):
+    first = compiler._lock(home / "app.lock", create=True)
+    answers = iter([None, None, {"port": 1, "secret": "s"}])
+    monkeypatch.setattr(cli, "replace_older", lambda path: next(answers))
+    monkeypatch.setattr(cli, "_call", lambda *a: {"window": True})
+    assert cli.run(argparse.Namespace(port=6464)) == 0
+    assert "already running" in capsys.readouterr().out
+    first.close()
+
+
+def test_a_failed_launch_lets_go_of_the_lock(home, monkeypatch):
+    def locked(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr("decompnet.app.engine.RomNetwork", locked)
+    with pytest.raises(sqlite3.OperationalError):
+        cli.run(argparse.Namespace(port=6464))
+    again = compiler._lock(home / "app.lock", create=True)
     assert again is not None
     again.close()
 

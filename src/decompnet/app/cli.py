@@ -119,30 +119,13 @@ def replace_older(state_file: Path, log=print) -> dict | None:
     return None
 
 
-def _lock_home(path: Path):
-    """The open lock file of a home no other copy is starting or running in, or None. The system lets go of it when
-    the process ends, however it ends: unlike server.json, it can't be left behind or answer late."""
-    f = path.open("a+b")
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        f.close()
-        return None
-    return f
-
-
 def _tell(title: str, why: str) -> None:
-    """Say why a launch ended: in the terminal, or, started from a shortcut with none (pythonw), in a message box."""
-    if sys.stderr is None:
-        window.tell_desktop(title, why)
-    else:
+    """Say why a launch ended: in the terminal, and on the desktop when nobody sees one (a shortcut or menu entry)."""
+    from .support import unseen
+    if sys.stderr is not None:
         print(why, file=sys.stderr)
+    if unseen():
+        window.tell_desktop(title, why)
 
 
 def _listen(start: int, exact: bool = False) -> socket.socket:
@@ -184,12 +167,26 @@ def _open_when_ready(port: int) -> None:
 
 
 def run(args, serve: bool = False) -> int:
+    held = []  # this home's lock, kept while the app runs
+    try:
+        return _run(args, serve, held)
+    finally:
+        _unlock(held)  # before an uncaught error is shown: its box mustn't keep the next launch waiting
+
+
+def _unlock(held: list) -> None:
+    while held:
+        held.pop().close()
+
+
+def _run(args, serve: bool, held: list) -> int:
     import uvicorn
 
+    from ..compiler import _lock
     from . import cleanup
     from .engine import RomNetwork
     from .server import build
-    from .support import file_log
+    from .support import file_log, unseen
 
     use_own_wine_prefix()
     home = home_dir()
@@ -208,8 +205,10 @@ def run(args, serve: bool = False) -> int:
     restarted = _restart_state()
     prev = None if restarted else replace_older(state_file)
     deadline = time.monotonic() + STARTING_WAIT_SECONDS
-    _held = None  # this home's lock, kept until run() ends
-    while prev is None and (_held := _lock_home(internal / "app.lock")) is None:
+    while prev is None:
+        if lock := _lock(internal / "app.lock", create=True):
+            held.append(lock)
+            break
         if time.monotonic() > deadline:
             why = (f"Another copy of {edition.NAME} is still starting, or has stopped answering. Wait a moment and "
                    "start it again, or end that copy first.")
@@ -250,6 +249,8 @@ def run(args, serve: bool = False) -> int:
     if not serve and window.wanted() and (why := window.missing()):
         log.error("no window: %s", why)
         print(why, file=sys.stderr)
+        if not restarted:
+            _unlock(held)
         window.tell_desktop(f"{edition.NAME} can't open its window", why)
         if not restarted:
             return 1
@@ -260,7 +261,8 @@ def run(args, serve: bool = False) -> int:
         sock = _listen(restarted["port"] if restarted else args.port, exact=bool(restarted))
     except SystemExit as e:  # not an "uncaught error": the hook that shows one (support.file_log) never sees it
         log.error("couldn't start: %s", e)
-        if sys.stderr is None:
+        if unseen():
+            _unlock(held)
             _tell(f"{edition.NAME} couldn't start", str(e))
         raise
     port = sock.getsockname()[1]
