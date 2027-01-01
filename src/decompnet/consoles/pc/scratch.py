@@ -3210,7 +3210,8 @@ def tool_args(kit_ids=()) -> list[str]:
     """configure.py arguments pointing at decompdecomp's pinned tools: every installed compiler pack, 6.0-7.1's
     last, as an older project's configure.py keeps only the last --msvc (its projects build with 6.0 to 7.1), and
     the compilers in the user's copies of the kits `kit_ids` (the console's Console.kits: --own). A user with no pack
-    installed still builds with those copies alone. Nothing about wine: a 2017 file finds it when it builds
+    installed still builds with those copies alone. wibo is downloaded and passed only when one of these compilers
+    runs through it, not for those wine runs. Nothing about wine: a 2017 file finds it when it builds
     (WindowsPC.build_env), so no configure.py, older or new, is given an argument it doesn't know."""
     own = kits.compilers(kit_ids)
     packs = [p for p in reversed(MSVC_PACKS) if toolchains.installed(p) is not None]
@@ -3218,7 +3219,8 @@ def tool_args(kit_ids=()) -> list[str]:
         raise ForkError("PC games are built with Microsoft Visual C++, which is proprietary: install it in Setup "
                         "(Visual C++) if you accept that, then try again")
     args = [arg for p in packs for arg in ("--msvc", str(toolchains.path(p)))]
-    if toolchains.get("wibo").supported and sys.platform != "win32":
+    needs_wibo = any(not toolchains.get(p).wine for p in packs) or any(c.runner == "wibo" for c in own)
+    if needs_wibo and toolchains.get("wibo").supported and sys.platform != "win32":
         toolchains.ensure("wibo", log=lambda *_: None)
         args += ["--wibo", str(toolchains.binary("wibo"))]
     return [*args, *own_compiler_args(own)]

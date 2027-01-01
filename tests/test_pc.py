@@ -2131,6 +2131,54 @@ def test_own_compilers_alone_need_no_downloaded_pack(tmp_path, monkeypatch):
                             "(Visual C++) if you accept that, then try again")
 
 
+def _fake_packs(tmp_path, monkeypatch, *packs) -> Path:
+    """A toolchains folder of the test's own with these packs installed (manifests only), on a Linux computer that
+    wibo supports. Returns the folder."""
+    where = tmp_path / "toolchains"
+    monkeypatch.setenv("DECOMPNET_TOOLCHAINS", str(where))
+    for tid in packs:
+        (where / tid).mkdir(parents=True)
+        (where / tid / toolchains.MANIFEST).write_text("{}")
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(toolchains, "get", lambda tid: type("T", (), {"supported": True})() if tid == "wibo"
+                        else toolchains.registry()[tid])
+    return where
+
+
+@pytest.mark.parametrize("pack, own", [(True, False), (False, True), (True, True)], ids=["pack", "own copy", "both"])
+def test_compilers_that_wine_runs_need_no_wibo(tmp_path, monkeypatch, pack, own):
+    """wibo was downloaded for every PC project off Windows, even one whose only compilers run through wine: 2017's
+    pack, or a 64-bit-hosted copy of the user's own."""
+    where = _fake_packs(tmp_path, monkeypatch, *(("msvc2015", "winsdk-10.0.17763") if pack else ()))
+    if own:
+        copy = make_vc(tmp_path / "vc", "19.44.35229.0", "VC/bin/Hostx64/x64")
+        toolchains.install("visualcpp", folder=copy, accept_license=True, log=lambda *_: None)
+    monkeypatch.setattr(toolchains, "ensure", lambda tid, **_: pytest.fail(f"{tid} was downloaded for nothing"))
+    monkeypatch.setattr(toolchains, "binary", lambda tid: pytest.fail(f"{tid} was asked for"))
+    args = scratch_pe.tool_args(("visualcpp",))
+    assert [args[i + 1] for i, a in enumerate(args) if a == "--msvc"] == ([str(where / "msvc2015")] if pack else [])
+    assert scratch_pe.own_versions(args) == ({"own-19.44.35229-x64"} if own else set())
+    assert "--wibo" not in args
+
+
+@pytest.mark.parametrize("packs, build", [(("msvc2005",), None), (("msvc2015", "winsdk-10.0.17763", "msvc2005"), None),
+                                          ((), "15.0.30411.1"), (("msvc2015", "winsdk-10.0.17763"), "15.0.30411.1")],
+                         ids=["2005's pack", "beside 2017's pack", "own copy", "own copy beside 2017's pack"])
+def test_a_compiler_that_wibo_runs_still_gets_it(tmp_path, monkeypatch, packs, build):
+    """One compiler that runs through wibo is enough, a pack's or the user's own. Windows runs them all itself."""
+    _fake_packs(tmp_path, monkeypatch, *packs)
+    if build:
+        copy = make_vc(tmp_path / "vc", build)
+        toolchains.install("visualcpp", folder=copy, accept_license=True, log=lambda *_: None)
+    asked = []
+    monkeypatch.setattr(toolchains, "ensure", lambda tid, **_: asked.append(tid))
+    monkeypatch.setattr(toolchains, "binary", lambda tid: Path("/x/wibo"))
+    args = scratch_pe.tool_args(("visualcpp",))
+    assert args[args.index("--wibo") + 1] == str(Path("/x/wibo")) and asked == ["wibo"]
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert "--wibo" not in scratch_pe.tool_args(("visualcpp",)) and asked == ["wibo"]
+
+
 def test_the_page_knows_which_versions_the_import_builds_with_the_users_own_copy(tmp_path, monkeypatch):
     """The drop zone asked for 2005 to 2010's pack for a 2012 game the import builds with the user's own 2012: the
     versions it's told (own_versions) are the ones own_copy takes, for every build but the packs' own (pack_builds)."""

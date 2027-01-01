@@ -22,6 +22,7 @@ from decompnet.consoles.nds import NDS, scratch
 from decompnet.forks import csource
 from decompnet.forks.project import ForkError, ForkProject
 from decompnet.network import NetworkError
+from tests.handmade import wibo_missing
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -1023,7 +1024,7 @@ def ds_demo(tmp_path_factory):
     missing = []
     for tool in NDS.demo_tools:
         try:
-            if toolchains.installed(tool) is None:
+            if wibo_missing() if tool == "wibo" else toolchains.installed(tool) is None:
                 missing.append(tool)
         except toolchains.ToolchainError:
             missing.append(tool)

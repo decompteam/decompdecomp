@@ -6,7 +6,6 @@ its compilers and packs are pinned toolchains, its guides exist, and the ids old
 
 import hashlib
 import json
-import os
 import struct
 from pathlib import Path
 
@@ -18,6 +17,7 @@ from decompnet.app.engine import RomNetwork
 from decompnet.app.twins import object_prints
 from decompnet.rom import RomError
 
+from .handmade import wibo_missing
 from .test_ps2_debug import (
     SHF_ALLOC,
     SHF_EXECINSTR,
@@ -207,6 +207,13 @@ WRONG = ("-v : v", "-v : v + 1")  # still compiles, other code
 DEMOS = [c for c in STARTABLE if c.demo]
 
 
+def test_wibo_is_missing_only_where_it_runs_the_compilers(monkeypatch):
+    for platform, installed, missing in (("win32", None, False), ("linux", None, True), ("linux", {}, False)):
+        monkeypatch.setattr("sys.platform", platform)
+        monkeypatch.setattr(toolchains, "installed", lambda tid, found=installed: found)
+        assert wibo_missing() is missing
+
+
 def _missing(console) -> list[str]:
     import shutil
 
@@ -216,8 +223,7 @@ def _missing(console) -> list[str]:
             return tc.supported and toolchains.installed(tool) is not None
         except toolchains.ToolchainError:  # a program on PATH, not a toolchain
             return shutil.which(tool) is not None
-    # (Windows runs the Windows compilers itself: wibo has no build for it, and every demo that names it was skipped)
-    missing = [t for t in console.demo_tools if not there(t) and not (t == "wibo" and os.name == "nt")]
+    missing = [t for t in console.demo_tools if (wibo_missing() if t == "wibo" else not there(t))]
     # Read the demo's own prerequisites, including consoles added after this test.
     build = ROOT / "projects" / getattr(console, "demo", "") / "build.py"
     if build.is_file() and "zlib-n64" in build.read_text() and not ZLIB.exists():
