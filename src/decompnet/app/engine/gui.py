@@ -321,14 +321,44 @@ class GuiMixin:
             "called_by": [syms.label(a) for a in sorted(x["called_by"].get(fn["vram"], ()))],
         }
 
+    def _compiles_by_agent(self, pid: int) -> list[dict]:
+        """Each agent's compiles in a project, and when its last one was.
+
+        The saved tries are counted from an index alone (CROSS JOIN: functions first, then each one's tries), and the
+        ones after them, in memory or saved meanwhile, on their own. One query of both read every try's row with its C:
+        1.5 s for a game with 1.4 million tries, asked every 8 s; now 0.17."""
+        newest = self.store.one("SELECT COALESCE(MAX(id), 0) AS id FROM attempts")["id"]
+        # Keep the + in +t.id: without it SQLite picks an index lacking agent and time, and reads every try's full row
+        # Performance workaround, not reported to the SQLite community: https://www.sqlite.org/optoverview.html#uplus
+        saved = self.store.all(
+            "SELECT a.name AS agent, u.compiles, u.last FROM (SELECT t.agent_id, COUNT(*) AS compiles, "
+            "MAX(t.created_at) AS last FROM functions f CROSS JOIN attempts t ON t.function_id=f.id "
+            "WHERE f.project_id=? AND +t.id<=? GROUP BY t.agent_id) u JOIN agents a ON a.id=u.agent_id", pid, newest)
+        after = self.store.all(
+            "SELECT a.name AS agent, 1 AS compiles, t.created_at AS last FROM attempts t JOIN functions f "
+            "ON f.id=t.function_id JOIN agents a ON a.id=t.agent_id WHERE f.project_id=? AND t.id>?", pid, newest,
+            tries=True)
+        out: dict[str, dict] = {}
+        for r in [*saved, *after]:
+            had = out.setdefault(r["agent"], {"agent": r["agent"], "compiles": 0, "last": r["last"]})
+            had["compiles"] += r["compiles"]
+            had["last"] = max(had["last"] or 0, r["last"] or 0) or None  # (a try can have no time)
+        return list(out.values())
+
+    def _before_newest_attempts(self, pid: int) -> int:
+        """The attempt id after which a project's newest LIVE_ATTEMPTS are, for a page that has none yet: found in an
+        index, so `live` reads those and not every try with its C (1.5 s for 1.4 million tries; now 0.004)."""
+        row = self.store.one(
+            "SELECT COALESCE(MIN(id) - 1, (SELECT MAX(id) FROM attempts), 0) AS id FROM (SELECT t.id FROM functions f "
+            f"CROSS JOIN attempts t ON t.function_id=f.id WHERE f.project_id=? ORDER BY t.id DESC LIMIT {LIVE_ATTEMPTS})",
+            pid)
+        return row["id"]
+
     def stats(self, slug: str) -> dict:
         """Who did what and how fast: the overview's numbers (asked every few seconds, not every second)."""
         pid = self._project(slug)["id"]
         now = time.time()
-        rows = self.store.all(
-            "SELECT a.name AS agent, COUNT(t.id) AS compiles, MAX(t.created_at) AS last FROM attempts t "
-            "JOIN functions f ON f.id=t.function_id JOIN agents a ON a.id=t.agent_id WHERE f.project_id=? GROUP BY a.id",
-            pid, tries=True)
+        rows = self._compiles_by_agent(pid)
         matched = {r["agent"]: r["n"] for r in self.store.all(
             "SELECT a.name AS agent, COUNT(*) AS n FROM functions f JOIN agents a ON a.id=f.matched_agent_id "
             "WHERE f.project_id=? AND f.status='matched' GROUP BY a.id", pid)}
@@ -358,7 +388,7 @@ class GuiMixin:
             "SELECT t.id, t.score, t.compiled, t.created_at, f.name AS function, f.n_insns, a.name AS agent "
             "FROM attempts t JOIN functions f ON f.id=t.function_id LEFT JOIN agents a ON a.id=t.agent_id "
             f"WHERE f.project_id=? AND t.id>? ORDER BY t.id DESC LIMIT {LIVE_ATTEMPTS}", proj["id"],
-            since_attempt, tries=True)
+            since_attempt or self._before_newest_attempts(proj["id"]), tries=True)
         claims = self.store.all(
             "SELECT f.id, f.name, f.n_insns, f.best_score, f.attempts, a.name AS agent, c.claimed_at FROM claims c "
             "JOIN functions f ON f.id=c.function_id JOIN agents a ON a.id=c.agent_id WHERE f.project_id=?", proj["id"])

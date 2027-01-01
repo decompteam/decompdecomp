@@ -6,6 +6,7 @@ import pytest
 from decompnet import network
 from decompnet.app.agents import Manager
 from decompnet.app.engine import RomNetwork
+from decompnet.app.engine.gui import LIVE_ATTEMPTS
 
 from .test_claims import _game
 from .test_repeats import _record
@@ -94,6 +95,89 @@ def test_the_live_view_shows_a_try_once_whether_it_is_saved_or_not(held, monkeyp
     net.store.save_tries()
     assert net.live("game")["attempts"] == live["attempts"]
     assert net.live("game", since_attempt=2)["attempts"] == []
+
+
+def _many_tries(net, pid, agent, n):
+    """`n` saved tries on f, and as many on a function of another project after them."""
+    with net.store.tx() as db:
+        other = db.execute("INSERT INTO projects(slug,name,root,config) VALUES('other','Other','/o','{}')").lastrowid
+        theirs = db.execute("INSERT INTO functions(project_id,name) VALUES(?,'theirs')", (other,)).lastrowid
+        mine = db.execute("SELECT id FROM functions WHERE project_id=? AND name='f'", (pid,)).fetchone()["id"]
+        db.executemany("INSERT INTO attempts(function_id,agent_id,score,compiled,source,created_at) VALUES(?,?,60,1,?,?)",
+                       [(fid, agent.id, "int f(){return 0;}", at) for fid in (mine, theirs) for at in range(1, n + 1)])
+    return other
+
+
+def test_the_counts_and_the_live_view_keep_to_the_project(held, monkeypatch):
+    """Saved tries, tries in memory and another project's tries after them: each once, and only where it belongs."""
+    net, pid, agent = held
+    monkeypatch.setattr(net, "overview", lambda slug: {})
+    other = _many_tries(net, pid, agent, LIVE_ATTEMPTS)
+    second, _ = net.local_agent("b")  # only has a try in memory
+    _record(net, agent, "f", 50, "int f(){return 2;}")
+    _record(net, second, "f", 70, "int f(){return 3;}")
+    assert len(net.store.unsaved) == 2
+
+    def seen():
+        counts = {r["agent"]: r["compiles"] for r in net.stats("game")["agents"]}
+        live = net.live("game")
+        return counts, [a["id"] for a in live["attempts"]], live["cut"]
+
+    in_memory = seen()
+    ids = [r["id"] for r in net.store.all("SELECT t.id FROM attempts t JOIN functions f ON f.id=t.function_id "
+                                          "WHERE f.project_id=? ORDER BY t.id", pid, tries=True)]
+    assert in_memory == ({"a": LIVE_ATTEMPTS + 2, "b": 1}, ids[-LIVE_ATTEMPTS:], True)
+    assert {r["compiles"] for r in net._compiles_by_agent(other)} == {LIVE_ATTEMPTS}
+    net.store.save_tries()
+    assert not net.store.unsaved and seen() == in_memory
+
+
+def test_a_project_whose_only_tries_are_in_memory_shows_them(tmp_path, monkeypatch):
+    net, pid = _game(tmp_path, [("f", 10, "matched")])
+    monkeypatch.setattr(net, "overview", lambda slug: {})
+    agent, _ = net.local_agent("a")
+    assert net.stats("game")["agents"] == [] and net.live("game")["attempts"] == []
+    _record(net, agent, "f", 50, "int f(){return 2;}")
+    assert net.store.unsaved and [a["score"] for a in net.live("game")["attempts"]] == [50]
+    assert [r["compiles"] for r in net.stats("game")["agents"]] == [1]
+
+
+def test_counting_compiles_never_reads_the_tries_rows(held, monkeypatch):
+    """Each row has a try's whole C: a game with 1.4 million of them took 1.5 s to count, every 8 s."""
+    net, pid, agent = held
+    _many_tries(net, pid, agent, 500)
+    asked = []
+    read = net.store._read
+    monkeypatch.setattr(net.store, "_read", lambda sql, args, single: asked.append((sql, args)) or read(sql, args, single))
+    net._compiles_by_agent(pid)
+    monkeypatch.undo()
+    plans = [[r["detail"] for r in net.store.all("EXPLAIN QUERY PLAN " + sql, *args)] for sql, args in asked]
+    counting = next(plan for (sql, _), plan in zip(asked, plans, strict=True) if "CROSS JOIN" in sql)
+    assert any("SEARCH t USING COVERING INDEX idx_attempts_fn_agent_time" in step for step in counting)
+
+
+def test_opening_a_project_costs_the_same_however_many_tries_it_has(held, monkeypatch):
+    """The page's first poll read every try with its C to send the newest 80: 1.5 s at 1.4 million. Counted in the
+    database's own steps, so a slow computer changes nothing."""
+    net, pid, agent = held
+    monkeypatch.setattr(net, "overview", lambda slug: {})
+
+    def steps():
+        ticks = []
+        conn = net.store._reader()
+        conn.set_progress_handler(lambda: ticks.append(1) and None, 100)
+        try:
+            net.live("game")
+        finally:
+            conn.set_progress_handler(None, 0)
+        return len(ticks)
+
+    _many_tries(net, pid, agent, LIVE_ATTEMPTS)
+    few = steps()
+    with net.store.tx() as db:
+        db.execute("INSERT INTO attempts(function_id,agent_id,score,compiled,source,created_at) SELECT a.function_id,"
+                   "a.agent_id,a.score,a.compiled,a.source,a.created_at FROM attempts a, attempts b LIMIT 20000")
+    assert steps() < 2 * few
 
 
 @pytest.mark.parametrize("how", ["release", "claim", "stopped", "quit"])
