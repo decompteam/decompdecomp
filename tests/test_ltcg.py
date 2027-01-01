@@ -30,6 +30,7 @@ from decompnet.app.engine import RomNetwork
 from decompnet.consoles.pc import scratch as scratch_pe
 from decompnet.consoles.pc.scratch import DIR32, REL32
 from decompnet.forks import ltcg, objdiff
+from tests.handmade import wibo_missing
 
 TOOLS = scratch_pe.TEMPLATE / "tools"
 DEMO = Path(__file__).resolve().parent.parent / "projects" / "demo-xbox"
@@ -729,7 +730,7 @@ def _installed(*tools) -> bool:
 def demo(tmp_path_factory):
     """The demo built with /GL and /LTCG (build.py ltcg). Wine is hidden from it and from the project's builds: wibo
     runs Visual C++ 7.1's linker."""
-    if not _installed("msvc", "objdiff-cli", "ghidra") or (sys.platform != "win32" and not _installed("wibo")):
+    if not _installed("msvc", "objdiff-cli", "ghidra") or wibo_missing():
         pytest.skip("the LTCG demo needs Visual C++ (msvc), wibo, Ghidra and objdiff")
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(wine, "find", lambda: None)
@@ -911,8 +912,7 @@ void start(void) { keep[0](1, 2); }
 def _pc_ltcg_ready() -> bool:
     from decompnet.forks import ghidra
 
-    return (_installed("msvc2005", "objdiff-cli") and ghidra.available()
-            and (sys.platform == "win32" or _installed("wibo")))
+    return _installed("msvc2005", "objdiff-cli") and ghidra.available() and not wibo_missing()
 
 
 @pytest.fixture(scope="module")

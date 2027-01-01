@@ -18,6 +18,7 @@ from decompnet.consoles.pc import scratch as pc
 from decompnet.consoles.xbox import XBOX, xdvdfs
 from decompnet.consoles.xbox import scratch as xbox
 from decompnet.forks.project import ForkError, ForkProject
+from tests.handmade import wibo_missing
 from tests.test_kits import make_xdk
 
 DEMO = Path(__file__).resolve().parent.parent / "projects" / "demo-xbox"
@@ -35,7 +36,7 @@ def _installed(*tools) -> bool:
 
 @pytest.fixture(scope="module")
 def demo():
-    if not _installed("msvc", "wibo"):
+    if not _installed("msvc") or wibo_missing():
         pytest.skip("the Xbox demo is built with Visual C++ 7.1 (the msvc pack) through wibo")
     key = DEMO / "build" / "demo.json"
     if not key.exists():

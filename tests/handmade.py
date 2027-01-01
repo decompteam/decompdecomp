@@ -13,11 +13,17 @@ import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from decompnet import scoring, seeds
+from decompnet import scoring, seeds, toolchains
 from decompnet.compiler import compile_source
 from decompnet.elfobj import extract_function, list_functions
 from decompnet.project import compiler_config
 from decompnet.store import Store
+
+
+def wibo_missing() -> bool:
+    """Whether a test of Windows compilers can't run for want of wibo. Windows runs them itself: wibo has no build
+    for it, so asking only whether wibo is installed skipped those tests there."""
+    return sys.platform != "win32" and toolchains.installed("wibo") is None
 
 
 def write_compiler(root: Path, flags: list[str]) -> str:
