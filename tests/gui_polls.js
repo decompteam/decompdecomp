@@ -224,6 +224,23 @@ const settle = async () => { for (let i = 0; i < SETTLE_TICKS; i++) await tick()
       const hex = [...h.slice(0, h.used)].map((b) => b.toString(16).padStart(2, "0")).join("");
       return [hex, ...pcVersion(h, h[0x3c])];
     }),
+    // programs other compilers built, and two Visual C++ did: [head as hex, whose, its platform, what the drop says]
+    pcOther: [[[2, 25], "This program must be run under Win32"], [[2, 18]], [[2, 30], "", false, "", 4], [[2, 56], "", false, "", 4], [[2, 50], "", true],
+              [[2, 50], "", false, ".exc"], [[3, 2], "", false, ".exc"], [[2, 50], "", false, ".code"],
+              [[2, 52], "", false, ".text\0  "],
+              [[2, 50]], [[2, 23]], [[6, 0], "", false, ".code"]].map(([linker, dos = "", x64 = false, section = ".text", windows = 0]) => {
+      const h = pcProgram([], linker, x64), file = { name: "game.exe", size: 0x400 };
+      h.set([...dos].map((c) => c.charCodeAt(0)), 0x40);
+      h[h[0x3c] + 64] = windows;
+      h.set([...section].map((c) => c.charCodeAt(0)), h.used + 40);
+      return [[...h].map((b) => b.toString(16).padStart(2, "0")).join(""), otherCompiler(h, h[0x3c]),
+              identifyHead(h, file)?.platform ?? null, notSupported(h, file)];
+    }),
+    // a program cut off right after its PE header's start: still called damaged
+    pcCut: (() => {
+      const h = pcProgram([], [2, 25]);
+      return notSupported(h.slice(0, h[0x3c] + 6), { name: "game.exe", size: h[0x3c] + 6 });
+    })(),
     // the version and the build a Rich header names, as the import reads them: by the linker's build, else the newest
     // build that compiled a tenth of the main version's files
     pcBuilds: [[[0x0b, 8447, 300], [0x13, 8447, 1]], [[0x0a, 8168, 95], [0x0b, 8447, 5], [0x5f, 3077, 20]],

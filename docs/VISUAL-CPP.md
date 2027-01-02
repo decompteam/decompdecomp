@@ -139,6 +139,33 @@ public repository, and the compilers in them carry Microsoft's signature.
 No public repository is known for 2022 (14.30 to 14.44) or 2026 (14.50). Your own copy builds those games. If you know
 one, please [open an issue](https://github.com/decompteam/decompdecomp/issues).
 
+One exception has been found: 2022's 14.43 (`cl.exe` 19.43.34809), in DiaoSuyu/MSVC (commit `edcf2c8c`). It is a whole
+Visual Studio, 1.5 GB to download, without a Windows SDK. Its 32-bit compiler's files carry Microsoft's signature. It
+hasn't been tried.
+
+The finished 2012 (Update 4, 17.00.61030) is public too, 32-bit only: the `compiler` branch of HaydnTrigg/Homeworld2Classic
+(commit `560df2dd`), with the Windows 8.0 SDK in its `windows-kits-8.0` branch. All 44 programs in its `bin` folder carry
+Microsoft's signature. It lacks three files that `/Zi` may need (`mspdbcore.dll`, `mspdbsrv.exe` and `msobj110.dll`);
+without `/Zi` it compiled a small C file through wibo on a Mac.
+
+## Before 6.0
+
+No pack has a Visual C++ older than 6.0. A game built with one says so at import, by its linker's version, and builds
+with your own copy, set up in Setup. These public repositories have them:
+
+| Visual C++ | `cl.exe` | Source |
+| :-- | :-- | :-- |
+| 2.0 | 9.00 | archaic-msvc/msvc200 |
+| 2.1, 2.2 | | archaic-msvc/msvc210, archaic-msvc/msvc220 |
+| 4.0 | 10.00 | archaic-msvc/msvc400 |
+| 4.1 | 10.10 | archaic-msvc/msvc410 |
+| 4.2 | 10.20 | archaic-msvc/msvc420 |
+| 5.0 | 11.00 | archaic-msvc/msvc500 |
+
+Microsoft didn't sign programs then, so no signature says these are Microsoft's. 2.0's were compared with a 1994 disc:
+every compiler file is the same. 2.0 was also tried for real, through wibo on a Mac: six of seven functions of a test
+program matched. The others haven't been tried.
+
 ## setup-msvc
 
 [setup-msvc](https://github.com/jaenster/setup-msvc/) is a GitHub Action that installs one Visual C++ compiler in a

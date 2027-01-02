@@ -327,6 +327,27 @@ function pcVersion(head, pe) {  // [version, build]; the build is null when only
   return [version, Math.max(...[...files].filter(([k, n]) => k.split(" ")[0] === version && n * 10 >= byVersion.get(version))
     .map(([k]) => +k.split(" ")[1]))];
 }
+/* The compiler that built a Windows program, when its headers show it wasn't Visual C++ (scratch.other_compiler, whose
+   answers tests/test_gui.py compares with these), else "": the drop asked for a Visual C++ pack no such program needs. */
+function otherCompiler(head, pe) {
+  if (pe + 0x44 > head.length) return "";  // (cut short)
+  const text = (a, b) => String.fromCharCode(...head.slice(a, b)), dv = new DataView(head.buffer);
+  const dos = text(0, pe), major = head[pe + 26], minor = head[pe + 27];
+  if (dos.includes("Rich", 0x80)) return "";
+  if (dos.includes("This program must be run under Win")) return "Borland C++ or Delphi";
+  const first = pe + 24 + dv.getUint16(pe + 20, true);
+  for (let i = 0; (major === 2 || major === 3) && i < dv.getUint16(pe + 6, true); i++) {
+    const name = text(first + 40 * i, first + 40 * i + 8).replace(/\0+$/, "");
+    if (name === ".exc") return "CodeWarrior";
+    if (name === ".code") return "PureBasic";
+    if (name === ".text\0  ") return "PowerBASIC";
+  }
+  if (major === 2 && minor === 18) return "Watcom C/C++";
+  const x64 = dv.getUint16(pe + 4, true) === 0x8664, windows = head[pe + 64];  // (4 from GNU ld, 0 or 1 from Microsoft's)
+  if (major !== 2 || (!x64 && ((minor >= 50 && minor !== 56) || windows < 4))) return "";
+  return minor === 56 || (minor >= 20 && minor < 50) ? "GCC (MinGW) or another compiler that uses GNU's linker"
+    : "a compiler other than Visual C++";
+}
 function pcPack(version) {
   const packs = consoleOf("pc")?.pack_by_version || {};
   return packs[version] ?? (packs[""] || "msvc");
@@ -391,7 +412,7 @@ function identifyHead(head, file) {
   const machine = pe && pe + 0x40 <= head.length && text(pe, pe + 4) === "PE\0\0" ? dv.getUint16(pe + 4, true) : 0;
   const pe32 = machine === 0x14c && dv.getUint16(pe + 24, true) === 0x10b;
   const pe64 = machine === 0x8664 && dv.getUint16(pe + 24, true) === 0x20b;
-  if (pe32 || pe64) {
+  if ((pe32 || pe64) && !otherCompiler(head, pe)) {
     const imageBase = pe64 ? dv.getUint32(pe + 52, true) * 2 ** 32 + dv.getUint32(pe + 48, true)
       : dv.getUint32(pe + 52, true);
     const dll = (dv.getUint16(pe + 22, true) & 0x2000) !== 0;  // (its header says so, whatever the file's name)
@@ -448,6 +469,9 @@ function notSupported(head, file) {
     const dv = new DataView(head.buffer), pe = head.length >= 0x40 ? dv.getUint32(0x3c, true) : 0;
     const machine = pe && pe + 6 <= head.length && text(pe, pe + 4) === "PE\0\0" ? dv.getUint16(pe + 4, true) : 0;
     if (machine === 0x14c || machine === 0x8664) {
+      const other = otherCompiler(head, pe);
+      if (other) return `That program was built with ${other}, and decompdecomp builds PC games with Visual C++ only, so `
+        + "none of its own code could match. If it's only the game's launcher, give the game's own .exe or .dll.";
       return "That Windows program's header is damaged: its optional header isn't a 32-bit or 64-bit program's. "
         + "Try a clean copy of the game's .exe or .dll.";
     }

@@ -65,7 +65,7 @@ class ImportMixin:
         if not confirmed:
             raise NetworkError("confirm that this is your own legally obtained copy of the game")
         if isinstance(data, Path) and data.is_dir():  # a PC game (its .exe and DLLs), or the folder a game's file is in
-            data = consoles.game_in(data)
+            data = consoles.game_in(data, log)
             name = data.name  # (a ROM is titled by its file, not by the folder it's in)
             log(f"the game's file in that folder: {data.name}")
         console = consoles.identify(data)

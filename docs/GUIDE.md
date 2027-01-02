@@ -239,9 +239,9 @@ different build, which is planned.
   matches). 64-bit games start too, and build with Visual C++ 2017's 64-bit compiler, the only 64-bit one decompdecomp
   has (a game built with another says so, unless your own x64 copy has it: your own copies build 64-bit games too):
   their functions come from the program's
-  own table (.pdata), not a guess. Programs for other processors (ARM), 64-bit games built mostly with /GL and
-  protected ones aren't started, and the import says why; 32-bit games built with /GL start in harness mode (each unit
-  gets a driver skeleton in `harness/`, and once its `HarnessEntry` is written the unit compiles with /GL and links
+  own table (.pdata), not a guess. Programs for other processors (ARM), ones another compiler built (Borland C++,
+  Delphi, MinGW's GCC, Watcom, CodeWarrior, PureBasic, PowerBASIC), 64-bit games built mostly with /GL and protected ones aren't
+  started, and the import says why; 32-bit games built with /GL start in harness mode (each unit gets a driver skeleton in `harness/`, and once its `HarnessEntry` is written the unit compiles with /GL and links
   with /LTCG, as Xbox LTCG games do; until then it builds plain). One built mostly with /GL is refused, with why, if
   you say it wasn't. Visual C++ 2017 (32- and 64-bit) runs through wine on Linux and macOS, which you
   install, and so does the linker of a 2010 game built with /GL. decompdecomp never removes or gets around DRM. A game
