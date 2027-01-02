@@ -205,6 +205,15 @@ def test_zst_archives_need_no_zstd_command(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("tmp*"))  # no leftovers
 
 
+def test_visual_cpp_71_has_the_windows_headers_under_its_own():
+    """7.1's pack had no windows.h. The Windows SDK has a ComDef.h too, so Visual C++'s headers are copied over it, its
+    comdef.h under both spellings (on Linux they're two files)."""
+    part = next(p for p in toolchains.get("msvc").parts if p.get("into") == "7.1" and "subdir" in p)
+    assert [(src, to) for src, to in part["keep"].items() if to.startswith("Include")] == [
+        ("Vc7/PlatformSDK/Include", "Include"), ("Vc7/include", "Include"),
+        ("Vc7/include/comdef.h", "Include/ComDef.h")]
+
+
 def test_keep_takes_only_what_a_build_needs_and_merges_folders(tmp_path):
     """Visual C++ 2010's archive is a whole install (700 MB unpacked): its compiler and headers go where the project
     looks for them, the Windows SDK's headers with Visual C++'s, and nothing else is unpacked."""

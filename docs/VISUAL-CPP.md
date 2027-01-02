@@ -66,6 +66,9 @@ SP6, but the programs they build say which one it was: 8799 is SP4, 8966 SP5, 90
 
 `src/decompnet/toolchains.toml` pins where each one comes from, with its checksum.
 
+A source file can include each one's C and C++ headers and the Windows headers of its time (`windows.h`), but not MFC's
+or ATL's (`afxwin.h`, `atlbase.h`).
+
 The packs up to 2010 run through wibo on Linux and macOS, and so do the linkers of .NET 2002 to 2008 for games built
 with `/GL`; 2010's linker needs wine for such a game. wibo can't run Visual C++ 2017, so its pack runs through
 wine there, which you install yourself; installing the pack says how. Windows runs every pack natively. The 2017 pack
