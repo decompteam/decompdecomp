@@ -67,6 +67,9 @@ def source_title(source: str, fallback: str) -> str:
     return tail or fallback
 
 
+SERVING = False  # `decomp serve`: no desktop box, which nobody may be there to click, so a failure ends the process
+
+
 def unseen() -> bool:
     """Nobody reads stderr: pythonw has none, and a Linux menu entry or the Finder app has one nobody sees."""
     return sys.stderr is None or (sys.platform != "win32" and not sys.stderr.isatty())
@@ -94,7 +97,7 @@ def file_log(path: Path) -> logging.Logger:
 
     def uncaught(kind, value, tb):
         logger.critical("uncaught error", exc_info=(kind, value, tb))
-        if unseen() and not issubclass(kind, KeyboardInterrupt):  # the app would just vanish
+        if not SERVING and unseen() and not issubclass(kind, KeyboardInterrupt):  # the app would just vanish
             from . import window
 
             window.tell_desktop("decompdecomp stopped with an error", f"{value}\n\nThe log says more: {path}")

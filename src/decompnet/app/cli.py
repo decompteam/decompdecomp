@@ -119,12 +119,12 @@ def replace_older(state_file: Path, log=print) -> dict | None:
     return None
 
 
-def _tell(title: str, why: str) -> None:
+def _tell(title: str, why: str, box: bool = True) -> None:
     """Say why a launch ended: in the terminal, and on the desktop when nobody sees one (a shortcut or menu entry)."""
     from .support import unseen
     if sys.stderr is not None:
         print(why, file=sys.stderr)
-    if unseen():
+    if box and unseen():  # no box under `decomp serve`: it waits for a click
         window.tell_desktop(title, why)
 
 
@@ -183,12 +183,13 @@ def _run(args, serve: bool, held: list) -> int:
     import uvicorn
 
     from ..compiler import _lock
-    from . import cleanup
+    from . import cleanup, support
     from .engine import RomNetwork
     from .server import build
     from .support import file_log, unseen
 
     use_own_wine_prefix()
+    support.SERVING = serve
     home = home_dir()
     internal = home / ".decomp"
     internal.mkdir(parents=True, exist_ok=True)
@@ -205,6 +206,7 @@ def _run(args, serve: bool, held: list) -> int:
     restarted = _restart_state()
     prev = None if restarted else replace_older(state_file)
     deadline = time.monotonic() + STARTING_WAIT_SECONDS
+    (internal / "app.lock").open("a+b").close()  # a file that can't be opened says why, not "another copy"
     while prev is None:
         if lock := _lock(internal / "app.lock", create=True):
             held.append(lock)
@@ -213,7 +215,7 @@ def _run(args, serve: bool, held: list) -> int:
             why = (f"Another copy of {edition.NAME} is still starting, or has stopped answering. Wait a moment and "
                    "start it again, or end that copy first.")
             log.error(why)
-            _tell(f"{edition.NAME} is already starting", why)
+            _tell(f"{edition.NAME} is already starting", why, box=not serve)
             return 1
         time.sleep(READY_POLL_SECONDS)
         prev = None if restarted else replace_older(state_file)
@@ -261,7 +263,7 @@ def _run(args, serve: bool, held: list) -> int:
         sock = _listen(restarted["port"] if restarted else args.port, exact=bool(restarted))
     except SystemExit as e:  # not an "uncaught error": the hook that shows one (support.file_log) never sees it
         log.error("couldn't start: %s", e)
-        if unseen():
+        if unseen() and not serve:
             _unlock(held)
             _tell(f"{edition.NAME} couldn't start", str(e))
         raise

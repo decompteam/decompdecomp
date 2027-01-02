@@ -1,5 +1,6 @@
 """A second launch while the first is starting, and a launch that fails (issue #507)."""
 import argparse
+import io
 import json
 import sqlite3
 import sys
@@ -9,6 +10,11 @@ import pytest
 
 from decompnet import compiler, store
 from decompnet.app import cli, support, window
+
+
+@pytest.fixture(autouse=True)
+def not_serving(monkeypatch):
+    monkeypatch.setattr(support, "SERVING", False)
 
 
 @pytest.fixture
@@ -86,3 +92,69 @@ def test_the_database_waits_for_another_process(tmp_path, monkeypatch):
     monkeypatch.setattr(store.sqlite3, "connect", lambda *a, **k: seen.update(k) or real(*a, **k))
     store.Store(tmp_path / "decomp.db").conn.close()
     assert seen["timeout"] == store.BUSY_WAIT_SECONDS > 5
+
+
+def _lock_is_free(home):
+    f = compiler._lock(home / "app.lock", create=True)
+    if f:
+        f.close()
+    return f is not None
+
+
+def _broken_database(monkeypatch):
+    def locked(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr("decompnet.app.engine.RomNetwork", locked)
+
+
+def test_the_lock_is_free_while_the_error_is_still_being_handled(home, monkeypatch):
+    _broken_database(monkeypatch)
+    try:
+        cli.run(argparse.Namespace(port=6464))
+    except sqlite3.OperationalError:  # the traceback keeps run()'s frame, as it does under the excepthook
+        assert _lock_is_free(home)
+
+
+@pytest.mark.parametrize("failing", ["window", "port"])
+def test_the_lock_is_free_while_a_box_is_shown(home, monkeypatch, failing):
+    free = []
+    monkeypatch.setattr(window, "tell_desktop", lambda title, text: free.append(_lock_is_free(home)))
+    monkeypatch.setattr(support, "unseen", lambda: True)
+    if failing == "window":
+        monkeypatch.setattr(window, "wanted", lambda: True)
+        monkeypatch.setattr(window, "missing", lambda: "no window here")
+        assert cli.run(argparse.Namespace(port=6464)) == 1
+    else:
+        def taken(*a, **k):
+            raise SystemExit("no free port")
+
+        monkeypatch.setattr(cli, "_listen", taken)
+        with pytest.raises(SystemExit):
+            cli.run(argparse.Namespace(port=6464))
+    assert free == [True]
+
+
+def test_a_failed_serve_with_no_terminal_asks_for_no_box(home, monkeypatch):
+    said = []
+    monkeypatch.setattr(window, "tell_desktop", lambda title, text: said.append(text))
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    monkeypatch.setattr(threading, "excepthook", threading.excepthook)
+    monkeypatch.setattr(support, "unseen", lambda: True)
+    _broken_database(monkeypatch)
+    with pytest.raises(sqlite3.OperationalError) as failed:
+        cli.run(argparse.Namespace(port=6464), serve=True)
+    sys.excepthook(failed.type, failed.value, failed.tb)
+    assert said == []
+
+
+def test_a_menu_launch_on_linux_has_nobody_reading_stderr(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(sys, "stderr", io.StringIO())
+    assert support.unseen()
+
+
+def test_a_lock_that_cannot_be_opened_says_why(home):
+    (home / "app.lock").mkdir()
+    with pytest.raises(OSError):
+        cli.run(argparse.Namespace(port=6464))
