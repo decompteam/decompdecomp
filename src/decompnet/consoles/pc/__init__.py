@@ -169,11 +169,11 @@ class WindowsPC(Console):
 
         return "game.dll" if is_dll(data) else "game.exe"
 
-    def program_in(self, folder: Path) -> Path | None:
+    def program_in(self, folder: Path, log=print) -> Path | None:
         """A PC game is a folder: its .exe, and the DLLs of its own create takes along (scratch.find_modules)."""
         from .scratch import program_in
 
-        return program_in(folder)
+        return program_in(folder, log)
 
     def default_compiler(self, info: dict, splat_guess: str) -> str:
         return ""  # the program's Rich header says which Visual C++ built it (scratch.guess_compiler)

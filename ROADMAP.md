@@ -99,11 +99,16 @@ Where to start on a gap:
   given by path; a dropped .exe comes alone (a browser doesn't hand over the folder), a project made before can't take
   its DLLs in yet (Reimport analyses the programs a project has), a project restored or cloned asks only for the .exe
   (`ForkProject.needs` names one file: the DLLs go in `orig/` by hand, as its README says), and a game whose .exe
-  can't start (for ARM, a 64-bit game built mostly with /GL, protected) can't bring its DLLs either: each starts as a
-  project of its own, and nothing merges such projects. Visual C++
+  can't start (for ARM, not built with Visual C++, a 64-bit game built mostly with /GL, protected) can't bring its
+  DLLs either: each starts as a project of its own, and nothing merges such projects. Visual C++
   2017 inlines a file's small functions into their callers, defined before them or after: a project's file that holds
   two of the original's (about 4 KiB of functions each) needs `split_file` where the second starts before its callers
   match (the guide says so).
+- **Windows PC programs LCC built** are still said to be Visual C++ 2.0's: as far as is known its linker writes 2.55, in
+  Visual C++ 2.x's own range, so `other_compiler` (`consoles/pc/scratch.py`) can't tell them by the version. Detect It
+  Easy knows some by the first bytes of the code at their entry point, which no program on Visual C++ 2.0's own disc
+  has. It needs a real LCC program to check it on, and the page's copy of the check (`otherCompiler` in `home.js`) has
+  only the file's first 37 KiB, where the entry point may not be.
 - **Windows PC debug symbols** (`consoles/pc/debuginfo.py`): Ghidra's function boundaries stay Ghidra's, though a
   PDB gives each function's size; CodeView embedded in the program (NB09, NB11: Visual C++ 4-5 with /PDB:NONE)
   and Visual C++ 4's 16-bit type records aren't read; a class's methods aren't written into its struct (C++ calls a
@@ -980,6 +985,11 @@ app stops: a list of the paired browsers, with a way to end one, would suit a se
 
 ## Later
 
+- **PC compilers other than Visual C++ (#410).** The import names Borland C++ or Delphi, Watcom, CodeWarrior and GCC
+  (MinGW), and refuses their programs, as it has none of these compilers. The archaic-toolchains organisation on GitHub
+  has Borland C++ 5.0 and 5.5, Watcom 10.5 to 11.0 and 2.0, and Intel C++ 5.0.1, and nolffan/toolchains has Intel C++
+  from 2.4 on, which a pack could pin. Each also
+  needs its own flags, name mangling, runtime library and object format (Borland's and Watcom's is OMF, not COFF).
 - **Unpairing one browser under `decomp serve`.** A paired browser's session lasts until the app stops; there's
   no way yet to end one session (a lost laptop) and keep the others.
 - **Padding by processor (x86).** Retiring a pure-padding split head (editing.py `_cut`) asks the processor

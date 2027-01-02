@@ -443,6 +443,18 @@ def test_the_drop_zone_reads_old_visual_cpp_linkers_as_the_import_does(gui):
     assert [b for _, _, b in gui["checks"]["pcBuilds"]] == [8447, 8168, 8447]
 
 
+def test_the_drop_zone_refuses_a_program_another_compiler_built_as_the_import_does(gui):
+    """The drop asked for a Visual C++ pack before a Borland C++ program could go on, and none builds it."""
+    from decompnet.consoles.pc import scratch
+
+    seen = gui["checks"]["pcOther"]
+    for head, other, platform, said in seen:
+        assert other == (scratch.describe(bytes.fromhex(head)).other or ""), head
+        assert platform == (None if other else "win32") and (f"built with {other}, " in said) == bool(other), said
+    assert [bool(other) for _, other, _, _ in seen] == [True] * 9 + [False] * 3
+    assert "header is damaged" in gui["checks"]["pcCut"]
+
+
 def test_a_pc_game_using_the_users_own_compiler_never_requires_a_pack_download(gui):
     """A 32-bit or 64-bit Visual C++ program built with a user's own copy asks for no pack download, whether the user
     picks the copy explicitly or lets decompdecomp pick it (including old linkers without a Rich header)."""

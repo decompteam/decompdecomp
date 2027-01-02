@@ -198,7 +198,7 @@ class Console:
         """PROJECT mode: what a game sent as bytes is called on disk."""
         return "game.bin"
 
-    def program_in(self, folder: Path) -> Path | None:
+    def program_in(self, folder: Path, log=print) -> Path | None:
         """The game's file in a folder the user pointed at, when this console's games are folders (a PC game's .exe
         and its DLLs); None: not one of its games."""
         return None
@@ -796,12 +796,12 @@ def identify(file: bytes | Path) -> Console:
                    "consoles, continue a public decomp")
 
 
-def game_in(folder: Path) -> Path:
+def game_in(folder: Path, log=print) -> Path:
     """The game's file in a folder the user pointed at: a PC game's program (Console.program_in: its folder holds its
     DLLs too), else the one file directly in it that is a game of any console, as if the user had picked that file
     (#316: the folder holding a GameCube disc image, and an extracted disc's sys folder with its main.dol, were
     refused). A RomError says what it holds instead: several games, which only the user can tell apart, or none."""
-    found = next((path for console in startable() if (path := console.program_in(folder)) is not None), None)
+    found = next((path for console in startable() if (path := console.program_in(folder, log)) is not None), None)
     if found is not None:
         return found
     games = []

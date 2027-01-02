@@ -21,7 +21,7 @@ once: VISUAL_STUDIO and RELEASES name a product by the version and build number 
 SP1"). The import names a game's compiler from the same tables (consoles/pc/scratch.py, Build.compiler), so a copy
 and a game built with it are named by the same product (a copy can say more: 2005's SP1, which no Rich header
 does). 2015 and newer run through wine on Linux and macOS (wine.py, as
-the msvc2015 pack's), older ones through wibo (unverified for 2.x to 5.0: no copy has been tried). Their Windows SDK
+the msvc2015 pack's), older ones through wibo (2.0 was tried; unverified for 4.x and 5.0: no copy has been). Their Windows SDK
 headers are found beside the copy (Windows Kits) when they are there; verify says when not.
 """
 

@@ -5306,6 +5306,20 @@ def test_the_games_own_dlls_are_found_and_the_others_left_out_with_why(tmp_path)
         [(1, scratch_pe.DIR32, "_func_10011010", 0)], [(1, scratch_pe.DIR32, "_func_10011000", 0)]]
 
 
+def test_a_dll_another_compiler_built_is_left_out_and_the_game_still_starts(tmp_path):
+    """Each program is described alone: a Visual C++ game keeps its own DLLs, and one of Watcom's beside them doesn't
+    come along."""
+    top = _game_folder(tmp_path)
+    dll = bytearray((top / "engine.dll").read_bytes())
+    at = struct.unpack_from("<I", dll, 0x3C)[0]
+    dll[at + 26:at + 28] = bytes((2, 18))
+    (top / "engine.dll").write_bytes(dll)
+    found, left_out = scratch_pe.find_modules(top / "game.exe", scratch_pe.read_pe((top / "game.exe").read_bytes()))
+    assert "data/logic.dll" in [m.rel for m in found] and "engine.dll" not in [m.rel for m in found]
+    assert "left out, it was built with Watcom C/C++, and decompdecomp builds PC games with Visual C++ only, so none " \
+        "of its own code could match: engine.dll" in scratch_pe.left_out_lines(left_out)
+
+
 # a function at 0x401000 that reads the word at 0x403000, compares eax with the number 0x00402000 (in the image),
 # masks with 0x403000's address, and returns the address of a byte inside the function at 0x401020; its base
 # relocation table lists the first, third and fourth of these fields (BY_TABLE_RELOCS: offsets in .text)
@@ -5910,6 +5924,50 @@ def test_a_copys_compiler_build_is_read_as_the_rich_header_reads_it(build, versi
     """c2.dll's file version is cl.exe's (the msvc packs' 6.0 to 2010 say 12.0 to 16.0): a copy matches a game's
     Rich header only as its Visual C++ version."""
     assert scratch_pe.rich_version(build) == version
+
+
+@pytest.mark.parametrize("program, other", [
+    (dict(linker=(2, 25), stub=0xC0, dos=b"This program must be run under Win32"), "Borland C++ or Delphi"),
+    (dict(linker=(5, 0), stub=0xC0, dos=b"This program must be run under Win32"), "Borland C++ or Delphi"),
+    (dict(linker=(2, 18)), "Watcom C/C++"),
+    (dict(linker=(2, 25), windows=4), "GCC (MinGW)"), (dict(linker=(2, 30), windows=4), "GCC (MinGW)"),
+    (dict(linker=(2, 56), windows=4), "GCC (MinGW)"),
+    (dict(linker=(2, 56), machine=0x8664), "GCC (MinGW)"),
+    (dict(linker=(2, 50), machine=0x8664), "a compiler other than Visual C++"),
+    (dict(linker=(2, 50), sections=(".text", ".rdata", ".exc")), "CodeWarrior"),
+    (dict(linker=(3, 2), sections=(".text", ".exc")), "CodeWarrior"),
+    (dict(linker=(2, 50), sections=(".code", ".text")), "PureBasic"),
+    (dict(linker=(2, 52), sections=(".text\0  ", ".data\0  ")), "PowerBASIC")])
+def test_a_program_another_compiler_built_is_refused_not_called_visual_cpp(tmp_path, program, other):
+    """A Borland C++ program was said to be Visual C++ 2.0's, by its linker's 2.25, and to match once the user had a
+    copy of it: nothing of it can. The import says who built it, before it asks for any compiler."""
+    program = dict(program)
+    dos, windows = program.pop("dos", b""), program.pop("windows", 0)
+    data = bytearray(_windows_program(**program))
+    data[0x50:0x50 + len(dos)] = dos
+    data[struct.unpack_from("<I", data, 0x3C)[0] + 24 + 40] = windows
+    built = scratch_pe.describe(bytes(data))
+    assert built.version is None and built.other.startswith(other)
+    game = tmp_path / "game.exe"
+    game.write_bytes(data)
+    with pytest.raises(ForkError, match=f"built with {re.escape(other)}.*Visual C\\+\\+ only.*launcher"):
+        scratch_pe.game_info(game)
+    # of a folder, the game is the program it can start, though another is bigger: the log says so, as that may be it
+    said = []
+    (tmp_path / "real.exe").write_bytes(_windows_program(linker=(6, 0), sections=(".text",)))
+    assert scratch_pe.program_in(tmp_path, said.append).name == "real.exe"
+    assert len(said) == 1
+    assert said[0].startswith(f"game.exe is bigger than real.exe, but it can't start: it was built with {other}")
+
+
+@pytest.mark.parametrize("program", [
+    dict(linker=(2, 2)), dict(linker=(2, 23)), dict(linker=(2, 42)),  # (Microsoft's own, of 1993 and 1994)
+    dict(linker=(2, 50)), dict(linker=(2, 52)), dict(linker=(2, 55)), dict(linker=(2, 60)), dict(linker=(3, 0)),
+    dict(linker=(6, 0), sections=(".code", ".exc")),  # (a game can name its sections so itself)
+    dict(linker=(2, 25), rich=[(0x0B, 8966, 148)])])  # (a Rich header is Visual C++'s, whatever the linker's version)
+def test_a_program_visual_cpp_can_have_built_is_not_refused(program):
+    built = scratch_pe.describe(_windows_program(**program))
+    assert built.other is None and built.version in ("2.0", "4.0", "6.0") and built.blockers() == []
 
 
 @pytest.mark.parametrize("linker, version", [((2, 50), "2.0"), ((3, 0), "4.0"), ((4, 10), "4.1"), ((4, 20), "4.2"),

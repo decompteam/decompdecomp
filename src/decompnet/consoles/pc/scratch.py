@@ -109,6 +109,13 @@ MSVC_PACKS = ("msvc", "msvc2005", "msvc2015")
 FIRST_YEAR = 1998  # Visual C++ 6.0's, whose name (VISUAL_STUDIO) has no year
 KIT = "visualcpp"  # the kit PC games take: the user's own Visual C++ copies
 LINKER_VERSION_AT = 2  # in the optional header: the linker's major and minor version, a byte each
+OS_VERSION_AT = 40  # in the optional header: the Windows version it asks for, 4 from GNU ld, 0 or 1 from early Visual C++
+# what other compilers leave in a program that Visual C++ doesn't (other_compiler): the DOS stub of Borland's linkers
+# ("...under Win32"; Visual C++'s says "cannot be run in DOS mode"), a sign learned from Detect It Easy's rules
+# (github.com/horsicq/Detect-It-Easy, db/PE), with thanks; and sections, CodeWarrior's exception tables,
+# PureBasic's code, and PowerBASIC's names, which end in a zero and spaces
+BORLAND_STUB = b"This program must be run under Win"
+OTHER_SECTIONS = {".exc": "CodeWarrior", ".code": "PureBasic", ".text\0  ": "PowerBASIC"}
 # DRM and packers, by the sections they add to a program, as Detect It Easy's rules find them (github.com/horsicq/
 # Detect-It-Easy, db/PE) and Steamless finds Steam's (github.com/atom0s/Steamless: a ".bind" section)
 WRAPPER_SECTIONS = {".bind": "SteamStub (Steam's DRM)", ".securom": "SecuROM", ".dsstext": "SecuROM",
@@ -459,6 +466,7 @@ class Build:
     wrapper: str | None = None  # the DRM or packer it's recognised by
     own: kits.OwnCompiler | None = None  # the user's own Visual C++ that builds it, when the packs' don't (own_copy)
     damaged: bool = False  # its headers say more than the file holds (headers_fit): it looks cut short or damaged
+    other: str | None = None  # the compiler that isn't Visual C++ its headers show (other_compiler)
 
     @property
     def compiler(self) -> str:
@@ -541,6 +549,9 @@ class Build:
         if self.machine not in (X86, X64):
             out.append(f"it's a {self.machine} program, and decompdecomp starts PC games from 32-bit x86 and 64-bit "
                        "x64 ones, the processors Visual C++ games were built for")
+        if self.other:
+            out.append(f"it was built with {self.other}, and decompdecomp builds PC games with Visual C++ only, so none "
+                       "of its own code could match")
         if self.packed:
             out.append(f"it's compressed with {self.wrapper}, so its code only appears when it runs, and decompdecomp "
                        "reads a program as it is on disk")
@@ -643,6 +654,29 @@ def is_windows_program(head: bytes) -> bool:
     return _pe_header(head) is not None
 
 
+def other_compiler(data: bytes, sections: list[str]) -> str | None:
+    """The compiler that built a program without a Rich header, when its headers show it wasn't Visual C++; None: they
+    don't. Every linker version 2.x was read as Visual C++ 2.0's: a Delphi, Watcom or MinGW program was said to need a
+    copy of it. Visual C++ 2.0's linker is 2.50, and Microsoft's before it, of 1993 and 1994, are 2.2 to 2.42, among
+    GNU ld's numbers: those ask for Windows 0.x or 1.0. home.js otherCompiler is the same for the drop zone."""
+    at = _pe_header(data)
+    if BORLAND_STUB in data[:at]:
+        return "Borland C++ or Delphi"
+    linker = at + OPTIONAL_HEADER_AT + LINKER_VERSION_AT
+    major, minor = data[linker:linker + 2].ljust(2, b"\0")
+    if major in (2, 3) and (name := next((OTHER_SECTIONS[s] for s in sections if s in OTHER_SECTIONS), None)):
+        return name
+    x64 = struct.unpack_from("<H", data, at + MACHINE_AT)[0] == X64_MACHINE
+    if major == 2 and minor == 18:  # (Watcom's wlink always writes it)
+        return "Watcom C/C++"
+    windows = data[at + OPTIONAL_HEADER_AT + OS_VERSION_AT:][:1]
+    if major != 2 or (not x64 and (minor >= 50 and minor != 56 or windows < b"\4")):
+        return None
+    if minor == 56 or 20 <= minor < 50:  # (GNU ld wrote 2.56, still in binutils 2.19; later its own version)
+        return "GCC (MinGW) or another compiler that uses GNU's linker"
+    return "a compiler other than Visual C++"
+
+
 def describe(data: bytes) -> Build:
     """What the program's headers say about how it was built: its processor, the Visual C++ that compiled most of it
     (the Rich header's compilers, counted by file; without one, the linker's version), how much of it was built for
@@ -681,6 +715,9 @@ def describe(data: bytes) -> Build:
     first = at + OPTIONAL_HEADER_AT + opt_size
     names = [data[first + SECTION_HEADER_BYTES * i:first + SECTION_HEADER_BYTES * i + 8].rstrip(b"\0").decode("latin-1")
              for i in range(count)]
+    other = None if rich else other_compiler(data, names)
+    if other:
+        version = None
     known = {**WRAPPER_SECTIONS, **PACKER_SECTIONS}
     wrapper = next((known[name] for name in names if name in known), None)
     if wrapper is None and len(names) >= DENUVO_MIN_SECTIONS and \
@@ -689,7 +726,7 @@ def describe(data: bytes) -> Build:
     # (a copy of the user's own is read for the program's target, x86 or x64: kits/visualcpp.py reads both)
     machine = MACHINES.get(machine_id, f"machine type {machine_id:#x}")
     return Build(machine, version, number, whole, sum(files.values()), wrapper,
-                 own_copy(version, number, "x64" if machine == X64 else "x86"), not headers_fit(data))
+                 own_copy(version, number, "x64" if machine == X64 else "x86"), not headers_fit(data), other)
 
 
 def program_compilers(data: bytes) -> list[tuple[str, int, str, bool]]:
@@ -721,7 +758,8 @@ def game_info(path: Path, ltcg: bool | None = None) -> dict:
     data = path.read_bytes()
     built = describe(data)
     if why := built.blockers(ltcg):
-        raise ForkError(f"decompdecomp can't start this program: {'; and '.join(why)}.")
+        launcher = " If it's only the game's launcher, give the game's own .exe or .dll." if built.other else ""
+        raise ForkError(f"decompdecomp can't start this program: {'; and '.join(why)}.{launcher}")
     pe = read_pe(data)
     stem = re.sub(r"[^a-z0-9]+", "", path.stem.lower()) or "game"
     version = built.pack_version
@@ -870,10 +908,10 @@ def exports(pe: PE) -> dict[int, str]:
     return out
 
 
-def program_in(folder: Path) -> Path | None:
+def program_in(folder: Path, log=print) -> Path | None:
     """The game's program in a folder the user pointed at: the biggest x86 or x64 .exe in it decompdecomp can start
     (a launcher, a tool or an uninstaller is smaller than the game), else the biggest it can't (whose import then says
-    why); None: no Windows program in it."""
+    why); None: no Windows program in it. The log names the biggest when it can't start: that may be the game."""
     found = []
     for path in sorted(folder.glob("*")):
         if path.suffix.lower() == ".exe" and path.is_file():
@@ -881,8 +919,15 @@ def program_in(folder: Path) -> Path | None:
                 head = f.read(PE_PROBE_BYTES)
             if is_windows_program(head):
                 data = path.read_bytes()
-                found.append((not is_pe(head) or bool(describe(data).blockers()), -len(data), path))
-    return min(found)[2] if found else None
+                why = describe(data).blockers()
+                found.append((not is_pe(head) or bool(why), -len(data), path, why))
+    if not found:
+        return None
+    chosen = min(found)[2]
+    _, _, biggest, why = min(found, key=lambda program: program[1])
+    if biggest != chosen and why:
+        log(f"{biggest.name} is bigger than {chosen.name}, but it can't start: {'; and '.join(why)}")
+    return chosen
 
 
 def _others(path: Path) -> str | None:
