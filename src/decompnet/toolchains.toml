@@ -1098,7 +1098,7 @@ name = "Microsoft Visual C++ 6.0, .NET 2002 (7.0) and .NET 2003 (7.1) for PC"
 kind = "compiler-pack"
 platform = "PC"
 license = "proprietary"
-source = "the decomp community's archives, as decomp.me uses them (OmniBlade/decomp.me msvcwin9x, roblabla/MSVC-7.0-Portable)"
+source = "the decomp community's archives, as decomp.me uses them (OmniBlade/decomp.me msvcwin9x, roblabla/MSVC-7.0-Portable), and archaic-msvc's 7.1 (msvc710)"
 description = "The compilers most Windows games of 1998-2005 were built with: Visual C++ 6.0, .NET 2002 (7.0) and .NET 2003 (7.1). Windows programs, run through wibo on Linux and macOS."
 [[msvc.parts]]
 url = "https://github.com/OmniBlade/decomp.me/releases/download/msvcwin9x/msvc6.0.tar.gz"
@@ -1110,8 +1110,11 @@ sha256 = "9b995af7ff4b31f7d8cc91194f54e21a0a07ff6be360a94e9aa3686649b3f072"
 file = "msvc7.0-portable.tar.gz"
 into = "7.0"
 [[msvc.parts]]
-url = "https://github.com/OmniBlade/decomp.me/releases/download/msvcwin9x/msvc7.0.tar.gz"  # holds 7.1 (13.10.3077)
-sha256 = "49eba7f9f72644f6f872a4176baeac544e8b5dfb2be1f47bb4d439b1136ffeac"
+url = "https://github.com/archaic-msvc/msvc710/archive/2932d76fe417b0bc49010b26d4be2e5b743cc4be.tar.gz"  # 13.10.3077
+sha256 = "487051441db67665baede52f82b06205e927d3530ca0e0a9401bd57802e21adf"
+subdir = "msvc710-2932d76fe417b0bc49010b26d4be2e5b743cc4be"
+# (the Windows SDK's headers first, so Visual C++'s own win; its ComDef.h would stay beside comdef.h on Linux)
+keep = { "Vc7/bin" = "Bin", "Vc7/PlatformSDK/Include" = "Include", "Vc7/include" = "Include", "Vc7/include/comdef.h" = "Include/ComDef.h" }
 into = "7.1"
 # 7.1's archive has no C runtime: wibo brings its own on Linux and macOS, but on Windows cl.exe needs msvcr71.dll and
 # its compiler passes (c1, c1xx) msvcp71.dll beside them, or Windows stops it with "MSVCR71.dll was not found" (7.0's
