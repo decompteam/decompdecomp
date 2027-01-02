@@ -28,6 +28,7 @@ from . import edition, sessions, tray, window
 PORTS_TO_TRY = 50
 OLD_COOKIE = "decomp_live"  # 1.0.2 and older took the secret in this cookie
 HEALTH_TIMEOUT_SECONDS = 1.5
+STARTING_WAIT_SECONDS = 60  # how long a second launch waits for a copy that is still starting
 QUIT_WAIT_SECONDS = 10
 QUIT_POLL_SECONDS = 0.1
 SHUTDOWN_GRACE_SECONDS = 3  # a signal's stop gives requests still running this long, then ends them (server_config)
@@ -118,6 +119,15 @@ def replace_older(state_file: Path, log=print) -> dict | None:
     return None
 
 
+def _tell(title: str, why: str, box: bool = True) -> None:
+    """Say why a launch ended: in the terminal, and on the desktop when nobody sees one (a shortcut or menu entry)."""
+    from .support import unseen
+    if sys.stderr is not None:
+        print(why, file=sys.stderr)
+    if box and unseen():  # no box under `decomp serve`: it waits for a click
+        window.tell_desktop(title, why)
+
+
 def _listen(start: int, exact: bool = False) -> socket.socket:
     """A listening socket on 127.0.0.1, on the first free port from `start`, kept open and handed to the server: two
     instances starting at the same moment can't both pick the same port. `exact`: that port or nothing (a restart
@@ -157,14 +167,29 @@ def _open_when_ready(port: int) -> None:
 
 
 def run(args, serve: bool = False) -> int:
+    held = []  # this home's lock, kept while the app runs
+    try:
+        return _run(args, serve, held)
+    finally:
+        _unlock(held)  # before an uncaught error is shown: its box mustn't keep the next launch waiting
+
+
+def _unlock(held: list) -> None:
+    while held:
+        held.pop().close()
+
+
+def _run(args, serve: bool, held: list) -> int:
     import uvicorn
 
-    from . import cleanup
+    from ..compiler import _lock
+    from . import cleanup, support
     from .engine import RomNetwork
     from .server import build
-    from .support import file_log
+    from .support import file_log, unseen
 
     use_own_wine_prefix()
+    support.SERVING = serve
     home = home_dir()
     internal = home / ".decomp"
     internal.mkdir(parents=True, exist_ok=True)
@@ -180,6 +205,20 @@ def run(args, serve: bool = False) -> int:
     state_file = internal / "server.json"
     restarted = _restart_state()
     prev = None if restarted else replace_older(state_file)
+    deadline = time.monotonic() + STARTING_WAIT_SECONDS
+    (internal / "app.lock").open("a+b").close()  # a file that can't be opened says why, not "another copy"
+    while prev is None:
+        if lock := _lock(internal / "app.lock", create=True):
+            held.append(lock)
+            break
+        if time.monotonic() > deadline:
+            why = (f"Another copy of {edition.NAME} is still starting, or has stopped answering. Wait a moment and "
+                   "start it again, or end that copy first.")
+            log.error(why)
+            _tell(f"{edition.NAME} is already starting", why, box=not serve)
+            return 1
+        time.sleep(READY_POLL_SECONDS)
+        prev = None if restarted else replace_older(state_file)
     if prev and serve:  # one app per home: `decomp serve` again shows a fresh link to the running one
         try:
             code, why = _call(prev, "/api/pair", {}).get("code"), "it gave no code"
@@ -212,19 +251,29 @@ def run(args, serve: bool = False) -> int:
     if not serve and window.wanted() and (why := window.missing()):
         log.error("no window: %s", why)
         print(why, file=sys.stderr)
+        if not restarted:
+            _unlock(held)
         window.tell_desktop(f"{edition.NAME} can't open its window", why)
         if not restarted:
             return 1
         # an update from 1.0.2 landed here: quitting would stop the helpers mid-work; they carry on, and `decomp`
         # opens the window once the packages are in (Window.open looks again)
 
-    sock = _listen(restarted["port"] if restarted else args.port, exact=bool(restarted))
+    try:
+        sock = _listen(restarted["port"] if restarted else args.port, exact=bool(restarted))
+    except SystemExit as e:  # not an "uncaught error": the hook that shows one (support.file_log) never sees it
+        log.error("couldn't start: %s", e)
+        if unseen() and not serve:
+            _unlock(held)
+            _tell(f"{edition.NAME} couldn't start", str(e))
+        raise
     port = sock.getsockname()[1]
     secret = restarted["secret"] if restarted else secrets.token_urlsafe(24)
-    state_file.write_text(json.dumps({"port": port, "secret": secret, "pid": os.getpid()}), encoding="utf-8")
-    os.chmod(state_file, 0o600)
     cleanup.old_registrations(internal)
     net = RomNetwork(internal / "decomp.db", home)
+    # only once the database is open: a launch that fails leaves the file of a running copy as it was
+    state_file.write_text(json.dumps({"port": port, "secret": secret, "pid": os.getpid()}), encoding="utf-8")
+    os.chmod(state_file, 0o600)
     pair = sessions.Sessions() if serve else None
     from . import tui  # (no Textual yet: tui/__init__.py imports it only when there's a terminal to show it in)
 
